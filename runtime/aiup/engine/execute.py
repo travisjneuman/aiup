@@ -8,8 +8,20 @@ and after the change (macOS ``mutation_authoritative_preflight``); caches are
 never trusted for a mutation.
 
 Provider hooks used here: ``lock_held`` before any step, ``explain_exit``
-for every finished step, ``forget`` after every step that ran. An action
-without steps is never a success (``plan.empty_result``).
+for every finished step, ``forget`` after every step that ran, and
+``after_change`` (notes and a PATH step) after a working install or update.
+An action without steps is never a success (``plan.empty_result``).
+
+When a step of an install or update fails, the version is read again
+before any fallback runs and after the last failure: a version that moved
+up counts as updated, with a warning, and no fallback runs. A vendor
+install script that would run as a fallback runs only with a terminal, as an
+interactive step on that terminal (never in a parallel lane). With a
+terminal no step gets an idle limit: a prompt there prints nothing to the
+pipe. Install scripts must come from the catalog URL's host
+(``net.installer_host_ok``); a Windows run that is elevated, or cannot tell,
+keeps them in a folder only Administrators and SYSTEM can open. Log lines
+and notes go through ``redact``.
 """
 
 from __future__ import annotations
@@ -21,27 +33,35 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 from aiup.errors import AiupError
 from aiup.model import Installed, Step, Target
 from aiup.paths import ensure_dir, private_mkdir, refuse_symlink
+from aiup.platform import proc
+from aiup.versions import scheme_for, version_cmp
 
-from aiup.engine import host
 from aiup.engine.channels import Copy, channel_label, hook_for, retire_label, write_method
 from aiup.engine.lanes import Gate, Sink
 from aiup.engine.latest import forget
-from aiup.engine.net import NetError
+from aiup.engine.net import HostRefused, NetError
 from aiup.engine.plan import Job, empty_result, plan_note
 from aiup.engine.privilege import (NEEDS_TERMINAL, SUDO_NEEDS_TERMINAL, PrivilegeDecision, confirm_step, decide,
                                    sudo_password_refused, wrapped_argv)
 from aiup.engine.report import INTERRUPTED_NOTE, Row, log_warning, row_for
 
+try:
+    from aiup.redact import redact
+except ImportError:  # an older runtime without the redaction rules
+    def redact(text: str) -> str:
+        return text
+
 if TYPE_CHECKING:
     from aiup.engine.context import Context
     from aiup.engine.report import Progress, Report
+    from aiup.platform.proc import StepResult
     from aiup.providers.base import Provider
 
 FILE_PLACEHOLDER = "{file}"
@@ -49,6 +69,7 @@ FILE_PLACEHOLDER = "{file}"
 EXIT_RESULTS = frozenset({"failed", "deferred", "cancelled", "skipped", "unchanged", "self-updated"})
 METADATA_TTL = 900.0
 STEP_GRACE = 5.0
+_BOMS = (b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")
 
 
 @dataclass
@@ -77,9 +98,16 @@ class Outcome:
     result: str          # completed | failed | deferred | cancelled | skipped | ok, or a provider's exit reading
     note: str = ""       # with "ok": notes the steps left (a restart is needed ...)
     after: str = ""
+    warning: bool = False   # the row gets a warning (a step failed after the version moved up)
+    detail: str = ""        # a failed step's reading: "exit 1", "timed out after 60 minutes" ...
 
 
 _OK = Outcome("ok")
+
+
+def _log(sink: Sink, text: str) -> None:
+    """One redacted line in the job's log."""
+    sink.log.write(redact(text))
 
 
 def failure_note(label: str, detail: str, tool: str) -> str:
@@ -105,7 +133,7 @@ def execute_job(state: RunState, job: Job, sink: Sink, in_lane: bool) -> Row:
     row = row_for(job.tool, job.category, job.channel, job.before)
     row.start = sink.size()
     began = time.monotonic()
-    sink.log.write("========== TOOL START: " + job.tool + " ==========")
+    _log(sink, "========== TOOL START: " + job.tool + " ==========")
     try:
         outcome, before = _work(state, job, sink, in_lane)
     except KeyboardInterrupt:
@@ -116,10 +144,13 @@ def execute_job(state: RunState, job: Job, sink: Sink, in_lane: bool) -> Row:
     row.result = outcome.result
     row.note = _join(plan_note(job), outcome.note) if outcome.result == "completed" else outcome.note
     marker = {"completed": "DONE", "cancelled": "INTERRUPTED"}.get(outcome.result, outcome.result.upper())
-    sink.log.write("========== TOOL " + marker + ": " + job.tool + " ==========")
+    _log(sink, "========== TOOL " + marker + ": " + job.tool + " ==========")
     row.end = sink.size()
     row.duration = int(time.monotonic() - began)
-    warning = log_warning(sink.path, row.start, row.end, job.tool) if outcome.result != "cancelled" else ""
+    if outcome.warning:
+        row.warning = True
+    warning = (log_warning(sink.path, row.start, row.end, job.tool, job.channel)
+               if outcome.result != "cancelled" else "")
     if warning:
         row.warning = True
         row.note = _join(row.note, warning)
@@ -152,21 +183,45 @@ def _work(state: RunState, job: Job, sink: Sink, in_lane: bool) -> Tuple[Outcome
         return refreshed, before
     retire_first = hook_for(job.tool).retire_first and bool(job.retire)
     if retire_first:
-        removed = retire_copies(state, job, job.retire, sink, in_lane)
+        removed = retire_copies(state, job, job.retire, sink, in_lane, stop_on_failure=True)
         if removed.result != "ok":
-            note = removed.note or ("Could not remove the copy from " + retire_label(job.retire)
-                                    + "; nothing was installed.")
+            note = removed.note if removed.result == "cancelled" else (
+                "Could not remove the copy from " + retire_label(job.retire) + "; nothing was installed."
+                + (" " + removed.note if removed.note else ""))
             return Outcome(_result_of(removed), note), before
-    ran = run_steps(state, job.tool, provider, action.steps, job.op, job.explicit, sink, in_lane)
+    moved = _moved_up(ctx, provider, target, job.op, live) if job.op in ("install", "update") else None
+    ran = run_steps(state, job.tool, provider, action.steps, job.op, job.explicit, sink, in_lane,
+                    version_check=moved)
     if ran.result != "ok":
         return ran, before
     if not provider.targeted_update:
         with state.lock:
             state.upgraded.add(provider.name)
     done = _after_success(state, job, provider, target, sink, in_lane, retire_first)
-    if ran.note:
-        done = Outcome(done.result, _join(done.note, ran.note), done.after)
+    if ran.note or ran.warning:
+        done = Outcome(done.result, _join(done.note, ran.note), done.after, warning=done.warning or ran.warning)
     return done, before
+
+
+def _moved_up(ctx: "Context", provider: "Provider", target: Target, op: str,
+              live: Optional[Installed]) -> Callable[[], str]:
+    """A check for run_steps: the installed version now when it moved up since ``live``, else "".
+
+    For an install with nothing there before, any copy that now reads a
+    version counts. An unreadable version on either side never counts.
+    """
+    def check() -> str:
+        if ctx.dry_run:
+            return ""
+        now = _installed(ctx, provider, target)
+        if now is None or not now.version:
+            return ""
+        if live is None:
+            return now.version if op == "install" else ""
+        if not live.version or live.version == "unknown":
+            return ""
+        return now.version if version_cmp(now.version, live.version, scheme_for(target.channel)) > 0 else ""
+    return check
 
 
 def _result_of(outcome: Outcome) -> str:
@@ -185,17 +240,37 @@ def _after_success(state: RunState, job: Job, provider: "Provider", target: Targ
         # Install methods are kept per catalog tool; a package's manager is part of its id.
         write_method(ctx, job.tool, target.channel)
     forget(ctx, job.tool, target.channel)
-    note = ""
+    note = _after_change(state, job, provider, target, after, sink, in_lane)
     if job.retire and not retired:
         removed = retire_copies(state, job, job.retire, sink, in_lane)
         if removed.result == "ok":
-            note = "Removed the copy from " + retire_label(job.retire) + "."
+            note = _join(note, "Removed the copy from " + retire_label(job.retire) + ".")
         elif removed.result == "cancelled":
-            note = "Installed; Ctrl-C stopped the removal of the copy from " + retire_label(job.retire) + "."
+            note = _join(note, "Installed; Ctrl-C stopped the removal of the copy from "
+                         + retire_label(job.retire) + ".")
         else:
-            note = ("Installed; could not remove the copy from " + retire_label(job.retire)
-                    + ". aiup logs " + job.tool + " shows why.")
+            note = _join(note, "Installed; could not remove the copy from " + retire_label(job.retire) + "."
+                         + (" " + removed.note if removed.note else ""))
     return Outcome("completed", note, after.version or "unknown")
+
+
+def _after_change(state: RunState, job: Job, provider: "Provider", target: Target, after: Installed,
+                  sink: Sink, in_lane: bool) -> str:
+    """A provider's ``after_change`` notes; its steps (PATH setup) run but never fail the job."""
+    hook: Optional[Callable[..., Tuple[str, Sequence[Step]]]] = getattr(provider, "after_change", None)
+    if hook is None:
+        return ""
+    try:
+        note, steps = hook(state.ctx, target, after, job.op)
+    except (NotImplementedError, OSError, ValueError):
+        return ""
+    if steps:
+        ran = run_steps(state, job.tool, provider, tuple(steps), job.op, job.explicit, sink, in_lane)
+        if ran.result != "ok":
+            _log(sink, "PATH setup did not finish (" + ran.result + "); the " + job.op + " itself worked.")
+        elif ran.note:
+            note = _join(note, ran.note)
+    return str(note or "")
 
 
 def _installed(ctx: "Context", provider: "Provider", target: Target) -> Optional[Installed]:
@@ -243,7 +318,7 @@ def _refresh(state: RunState, job: Job, provider: "Provider", sink: Sink, in_lan
     if ran.result == "ok" and not ctx.dry_run:
         stamps.touch(provider.name)
     if ran.result == "failed":
-        sink.log.write("Metadata refresh failed for " + provider.name + "; going on with the cached lists.")
+        _log(sink, "Metadata refresh failed for " + provider.name + "; going on with the cached lists.")
         return _OK
     return ran
 
@@ -251,40 +326,62 @@ def _refresh(state: RunState, job: Job, provider: "Provider", sink: Sink, in_lan
 # ----- retiring old copies ------------------------------------------------------------
 
 
-def retire_copies(state: RunState, job: Job, copies: Sequence[Copy], sink: Sink, in_lane: bool) -> Outcome:
-    """Remove each old copy with its own manager's remove action."""
-    ctx = state.ctx
+def retire_copies(state: RunState, job: Job, copies: Sequence[Copy], sink: Sink, in_lane: bool,
+                  stop_on_failure: bool = False) -> Outcome:
+    """Remove each old copy with its own manager's remove action.
+
+    Every copy is tried, even after one fails, unless ``stop_on_failure``
+    (copies removed before an install: the first failure stops there and
+    nothing more is installed). The outcome is ``ok`` only when all of them
+    went; otherwise its note gives each copy's reason, and its result is the
+    first one that was not ``ok`` (Ctrl-C stops at once).
+    """
+    reasons: List[str] = []
+    first = ""
     for target, installed in copies:
-        provider = ctx.provider(target.channel)
-        if provider is None:
-            return Outcome("failed", channel_label(target.channel) + " is not available to remove the old copy.")
-        try:
-            action = provider.remove(ctx, target)
-        except (NotImplementedError, OSError, ValueError) as exc:
-            return Outcome("failed", "Could not plan the removal from " + channel_label(target.channel)
-                           + ": " + str(exc)[:160])
-        sink.log.write("Removing the copy from " + channel_label(target.channel)
-                       + (" at " + installed.path if installed.path else ""))
-        if not action.steps:
-            # Never counted as removed: the copy is still there.
-            note = action.note or "nothing to run"
-            sink.log.write("NOT REMOVED: " + note)
-            return Outcome(empty_result(action), "The copy from " + channel_label(target.channel)
-                           + " stays: " + note)
-        held = lock_note(ctx, provider)
-        if held:
-            return Outcome("deferred", held)
-        ran = run_steps(state, job.tool, provider, action.steps, "remove", job.explicit, sink, in_lane)
-        if ran.result != "ok":
+        if state.interrupted:
+            return Outcome("cancelled", INTERRUPTED_NOTE)
+        where = channel_label(target.channel) + (" at " + installed.path if installed.path else "")
+        ran = _retire_one(state, job, target, where, sink, in_lane)
+        if ran.result == "cancelled":
             return ran
-    return _OK
+        if ran.result != "ok":
+            first = first or ran.result
+            reasons.append(where + ": " + (ran.note or ran.result).rstrip("."))
+            if stop_on_failure:
+                break
+    if not reasons:
+        return _OK
+    return Outcome(first, "; ".join(reasons) + ".")
+
+
+def _retire_one(state: RunState, job: Job, target: Target, where: str, sink: Sink, in_lane: bool) -> Outcome:
+    ctx = state.ctx
+    provider = ctx.provider(target.channel)
+    if provider is None:
+        return Outcome("failed", channel_label(target.channel) + " is not available to remove it")
+    try:
+        action = provider.remove(ctx, target)
+    except (NotImplementedError, OSError, ValueError) as exc:
+        return Outcome("failed", "could not plan the removal: " + str(exc)[:160])
+    _log(sink, "Removing the copy from " + where)
+    if not action.steps:
+        # Never counted as removed: the copy is still there.
+        note = action.note or "nothing to run"
+        _log(sink, "NOT REMOVED: " + note)
+        return Outcome(empty_result(action), "it stays: " + note)
+    held = lock_note(ctx, provider)
+    if held:
+        return Outcome("deferred", held)
+    return run_steps(state, job.tool, provider, action.steps, "remove", job.explicit, sink, in_lane)
 
 
 # ----- steps ----------------------------------------------------------------------------
 
 
 def run_steps(state: RunState, tool: str, provider: "Provider", steps: Sequence[Step], op: str,
-              explicit: bool, sink: Sink, in_lane: bool) -> Outcome:
+              explicit: bool, sink: Sink, in_lane: bool,
+              version_check: Optional[Callable[[], str]] = None) -> Outcome:
     """Run steps in order. ``on_fail="next"`` makes the following step a fallback.
 
     When a step with ``on_fail="next"`` fails, the next step runs; when it
@@ -293,16 +390,30 @@ def run_steps(state: RunState, tool: str, provider: "Provider", steps: Sequence[
     ``confirm`` asks its question first; no (the default) skips the action,
     no terminal defers it. Returns ``ok`` (with any notes the steps left), or
     the failed, deferred, skipped or cancelled outcome.
+
+    ``version_check`` (installs and updates) returns the new version when the
+    installed one moved up. It runs after every failed step, before any
+    fallback: a version that moved up makes the step count as done, with a
+    warning ("hermes update exited 1 after updating."), and no fallback runs.
+    A fallback that downloads an install script runs only with a terminal;
+    without one the tool is deferred. With one it runs as an interactive step
+    (stdin, stdout and stderr on the terminal, under the exclusive gate), so
+    a prompt in the script reaches the person; its output is not logged. A
+    parallel lane never uses the terminal, so there the tool is deferred
+    with ``NEEDS_TERMINAL``.
     """
+    steps = list(steps)
     index, count = 0, len(steps)
     notes: List[str] = []
+    warned = False
+    on_terminal = -1    # index of a fallback install script that runs on the terminal
     while index < count:
         if state.interrupted:
             return Outcome("cancelled", INTERRUPTED_NOTE)
         step = steps[index]
         decision = decide(step, provider, op, explicit, state.ctx, tool)
         if not decision.allowed:
-            sink.log.write("DEFERRED: " + step.label + ": " + decision.defer_note)
+            _log(sink, "DEFERRED: " + step.label + ": " + decision.defer_note)
             return Outcome("deferred", decision.defer_note)
         if in_lane and (decision.wrap or step.interactive or step.privilege != "none" or step.confirm):
             # Lanes never prompt; lane_for keeps such jobs in the main lane.
@@ -311,7 +422,21 @@ def run_steps(state: RunState, tool: str, provider: "Provider", steps: Sequence[
             refused = _confirm(state, step, sink)
             if refused is not None:
                 return refused
+        if index == on_terminal:
+            _log(sink, "In the terminal now: " + step.label + "; its output is not captured in this log.")
+            if state.progress is not None:
+                state.progress.clear()
         outcome = run_one(state, tool, step, decision, sink, in_lane, provider, op)
+        if index == on_terminal:
+            _log(sink, "Back from the terminal: " + step.label + " (" + ("finished" if outcome.result == "ok"
+                 else outcome.detail or outcome.result) + "); its output is not in this log.")
+        if outcome.result == "failed" and version_check is not None:
+            moved = version_check()
+            if moved:
+                _log(sink, "The version moved up to " + moved + " although " + step.label + " failed; "
+                     + "aiup counts it as updated and runs no fallback.")
+                outcome = Outcome("ok", _moved_note(step.label, outcome.detail, op))
+                warned = True
         if outcome.result == "ok":
             if outcome.note:
                 notes.append(outcome.note)
@@ -320,11 +445,45 @@ def run_steps(state: RunState, tool: str, provider: "Provider", steps: Sequence[
                 index += 1
             continue
         if outcome.result == "failed" and step.on_fail == "next" and index + 1 < count:
-            sink.log.write("Trying the next way: " + steps[index + 1].label)
+            following = steps[index + 1]
+            if following.download and not state.ctx.dry_run:
+                if not state.ctx.interactive:
+                    _log(sink, "DEFERRED: " + following.label + ": the install script runs only from a terminal")
+                    return Outcome("deferred", step.label + " failed; the install script runs only from a"
+                                   " terminal. Run aiup only " + tool + " in a terminal.")
+                if in_lane:
+                    _log(sink, "DEFERRED: " + following.label + ": the install script needs the terminal, which a"
+                         " parallel lane never uses. aiup only " + tool + " runs it.")
+                    return Outcome("deferred", NEEDS_TERMINAL)
+                _tell(state, step.label + " failed; running the install script from " + following.download
+                      + " in this terminal.")
+                # PowerShell's -NonInteractive would make Read-Host fail even with the terminal.
+                argv = tuple(word for word in following.argv if word != "-NonInteractive")
+                steps[index + 1] = replace(following, argv=argv, interactive=True)
+                on_terminal = index + 1
+            _log(sink, "Trying the next way: " + following.label)
             index += 1
             continue
         return outcome
-    return Outcome("ok", _join(*dict.fromkeys(notes))) if notes else _OK
+    note = _join(*dict.fromkeys(notes))
+    return Outcome("ok", note, warning=warned) if note or warned else _OK
+
+
+def _moved_note(label: str, detail: str, op: str) -> str:
+    """``hermes update exited 1 after updating.``"""
+    done = "installing" if op == "install" else "updating"
+    if detail.startswith("exit "):
+        return label + " exited " + detail[len("exit "):] + " after " + done + "."
+    return label + " " + (detail or "failed") + ", but the " + ("install" if op == "install" else "update") \
+        + " went through."
+
+
+def _tell(state: RunState, line: str) -> None:
+    """One line on the terminal, above the progress line."""
+    if state.progress is not None:
+        state.progress.note("  " + line)
+    else:
+        state.ctx.say("  " + line)
 
 
 def _confirm(state: RunState, step: Step, sink: Sink) -> Optional[Outcome]:
@@ -334,12 +493,12 @@ def _confirm(state: RunState, step: Step, sink: Sink) -> Optional[Outcome]:
     answer = confirm_step(state.ctx, step.confirm)
     if answer == "yes":
         if state.ctx.dry_run:
-            sink.log.write("DRY-RUN: would ask: " + step.confirm)
+            _log(sink, "DRY-RUN: would ask: " + step.confirm)
         return None
     if answer == "no-terminal":
-        sink.log.write("DEFERRED: " + step.label + ": needs a yes in a terminal: " + step.confirm)
+        _log(sink, "DEFERRED: " + step.label + ": needs a yes in a terminal: " + step.confirm)
         return Outcome("deferred", "aiup asks first (" + step.confirm + "); run aiup in a terminal")
-    sink.log.write("SKIPPED: " + step.label + ": answered no to: " + step.confirm)
+    _log(sink, "SKIPPED: " + step.label + ": answered no to: " + step.confirm)
     return Outcome("skipped", "Answered no to: " + step.confirm + " Nothing changed.")
 
 
@@ -349,7 +508,7 @@ def run_one(state: RunState, tool: str, step: Step, decision: PrivilegeDecision,
     ctx = state.ctx
     argv, env = wrapped_argv(decision, step)
     if ctx.dry_run:
-        line = "DRY-RUN: " + step.label
+        line = redact("DRY-RUN: " + step.label)
         sink.log.write(line)
         if ctx.verbose:
             ctx.say("  " + line)
@@ -359,21 +518,39 @@ def run_one(state: RunState, tool: str, step: Step, decision: PrivilegeDecision,
         if step.download:
             try:
                 folder, path = download_installer(ctx, step.download)
+            except HostRefused as exc:
+                _log(sink, "FAILED: download " + step.download + ": " + str(exc)[:300])
+                return Outcome("failed", str(exc)[:300], detail="refused redirect")
             except (NetError, OSError, AiupError) as exc:
-                sink.log.write("FAILED: download " + step.download + ": " + str(exc)[:300])
-                return Outcome("failed", failure_note("download " + step.download, "no installer", tool))
-            argv = tuple(str(path) if part == FILE_PLACEHOLDER else part for part in argv)
+                _log(sink, "FAILED: download " + step.download + ": " + str(exc)[:300])
+                return Outcome("failed", failure_note("download " + step.download, "no installer", tool),
+                               detail="no installer")
+            argv, env = _with_file(argv, env, step, str(path))
         return _launch(state, tool, step, decision, argv, env, sink, in_lane, provider, op)
     finally:
         if folder is not None:
             shutil.rmtree(str(folder), ignore_errors=True)
 
 
+def _with_file(argv: Tuple[str, ...], env: Dict[str, str], step: Step,
+               path: str) -> Tuple[Tuple[str, ...], Dict[str, str]]:
+    """Put the downloaded file's path where the step says ``{file}``.
+
+    That is an argv part, a step variable, or, under sudo, the ``NAME={file}``
+    pair ``wrapped_argv`` put on the command line.
+    """
+    pairs = {name + "=" + FILE_PLACEHOLDER: name + "=" + path
+             for name, value in step.env.items() if value == FILE_PLACEHOLDER}
+    argv = tuple(path if part == FILE_PLACEHOLDER else pairs.get(part, part) for part in argv)
+    env = {name: (path if value == FILE_PLACEHOLDER else value) for name, value in env.items()}
+    return argv, env
+
+
 def _launch(state: RunState, tool: str, step: Step, decision: PrivilegeDecision, argv: Tuple[str, ...],
             env: Dict[str, str], sink: Sink, in_lane: bool, provider: Optional["Provider"] = None,
             op: str = "") -> Outcome:
     ctx = state.ctx
-    sink.log.write("START: " + step.label)
+    _log(sink, "START: " + step.label)
     progress = None if in_lane else state.progress
     on_tick: Optional[Callable[[float], None]] = None
     if progress is not None:
@@ -381,39 +558,49 @@ def _launch(state: RunState, tool: str, step: Step, decision: PrivilegeDecision,
     with _hold(state, step, decision, in_lane) as allowed:
         if not allowed:
             return Outcome("cancelled", INTERRUPTED_NOTE)
+        # Called directly (not host.run_step) for the per-step idle timeout and
+        # process-tree containment. Only a step that may never prompt leaves
+        # aiup's process group: sudo, UAC, AUR reviews and Ctrl-C need it.
+        # With a terminal there is no idle limit: a child's own prompt there
+        # (an installer's sudo on /dev/tty) writes nothing to the pipe.
+        contain = bool(step.timeout or step.idle_timeout)
+        idle = None if ctx.interactive else step.idle_timeout
+        detach = (contain and not ctx.interactive and not step.interactive and not decision.wrap
+                  and step.privilege == "none")
         try:
-            result = host.run_step(argv, sink.path, echo=sys.stderr if ctx.verbose and not in_lane else None,
+            result = proc.run_step(argv, str(sink.path), echo=sys.stderr if ctx.verbose and not in_lane else None,
                                    timeout=step.timeout, env=env or None, interactive=step.interactive,
-                                   cancel=state.cancel, on_tick=on_tick, grace=STEP_GRACE,
-                                   stdout_to_stderr=ctx.json_output)
+                                   cancel=state.cancel, on_tick=on_tick, tick_seconds=1.0, grace=STEP_GRACE,
+                                   new_group=detach, stdout_to_stderr=ctx.json_output,
+                                   idle_timeout=idle, contain=contain)
         finally:
             forget_provider(provider)
     if result.interrupted or (in_lane and state.interrupted and not result.ok(step.ok_codes)):
         state.cancel.set()
-        sink.log.write("INTERRUPTED: " + step.label)
+        _log(sink, "INTERRUPTED: " + step.label)
         return Outcome("cancelled", INTERRUPTED_NOTE)
     meaning = _explain(provider, op, result.returncode if not result.timed_out and not result.error else None)
     if result.ok(step.ok_codes):
-        sink.log.write("DONE: " + step.label + (" (" + meaning[1] + ")" if meaning and meaning[1] else ""))
+        _log(sink, "DONE: " + step.label + (" (" + meaning[1] + ")" if meaning and meaning[1] else ""))
         return Outcome("ok", meaning[1]) if meaning and meaning[1] else _OK
     helper = step.privilege == "helper-sudo" and not ctx.interactive
     if sudo_password_refused(decision.wrap, result.tail, helper):
-        sink.log.write("DEFERRED: " + step.label + ": sudo needs a password and there is no terminal")
+        _log(sink, "DEFERRED: " + step.label + ": sudo needs a password and there is no terminal")
         return Outcome("deferred", SUDO_NEEDS_TERMINAL)
     if step.privilege == "polkit" and not ctx.interactive and _polkit_refused(result.tail):
-        sink.log.write("DEFERRED: " + step.label + ": polkit needs approval and there is no terminal")
+        _log(sink, "DEFERRED: " + step.label + ": polkit needs approval and there is no terminal")
         return Outcome("deferred", NEEDS_TERMINAL)
-    detail = _detail(result.returncode, result.timed_out, result.error)
-    sink.log.write("FAILED: " + step.label + " (" + detail + ")" + (": " + result.error if result.error else ""))
+    detail = _detail(result, step)
+    _log(sink, "FAILED: " + step.label + " (" + detail + ")" + (": " + result.error if result.error else ""))
     if meaning is not None:
         kind, note = meaning
         if kind and kind != "failed":
-            sink.log.write("aiup reads " + detail + " as " + kind + (": " + note if note else ""))
-            return Outcome(kind, note)
+            _log(sink, "aiup reads " + detail + " as " + kind + (": " + note if note else ""))
+            return Outcome(kind, note, detail=detail)
         if note:
             return Outcome("failed", "Failed: {} ({}: {}). aiup logs {} shows the output.".format(
-                step.label, detail, note, tool))
-    return Outcome("failed", failure_note(step.label, detail, tool))
+                step.label, detail, note, tool), detail=detail)
+    return Outcome("failed", failure_note(step.label, detail, tool), detail=detail)
 
 
 _POLKIT_MARKERS = ("not authorized", "org.freedesktop.flatpak", "polkit", "authentication is required")
@@ -449,12 +636,22 @@ def forget_provider(provider: Optional["Provider"]) -> None:
         pass
 
 
-def _detail(code: Optional[int], timed_out: bool, error: str) -> str:
-    if timed_out:
+def _detail(result: "StepResult", step: Step) -> str:
+    """``exit 1``, ``could not start``, ``timed out after 60 minutes`` ..."""
+    if result.timed_out:
+        if result.stalled and step.idle_timeout:
+            return "timed out after " + _minutes(step.idle_timeout) + " without output"
+        if step.timeout:
+            return "timed out after " + _minutes(step.timeout)
         return "timed out"
-    if error or code is None:
+    if result.error or result.returncode is None:
         return "could not start"
-    return "exit " + str(code)
+    return "exit " + str(result.returncode)
+
+
+def _minutes(seconds: float) -> str:
+    count = max(1, int(round(seconds / 60.0)))
+    return "1 minute" if count == 1 else str(count) + " minutes"
 
 
 @contextmanager
@@ -493,16 +690,83 @@ def _new_private_folder(base: Path, prefix: str) -> Path:
     raise OSError("could not create a private folder in " + str(base))
 
 
-def download_installer(ctx: "Context", url: str) -> Tuple[Path, Path]:
-    """Download an install script into a new private folder. Returns (folder, file)."""
+def _admin_only_folder() -> Path:
+    """A new folder under the Windows Temp folder that only Administrators and SYSTEM can open."""
+    from aiup.platform import winacl
+
+    base = Path(winacl.system_temp())
+    for _ in range(20):
+        folder = base / ("aiup-installer-" + secrets.token_hex(8))
+        try:
+            winacl.admin_only_dir(str(folder))
+        except FileExistsError:
+            continue
+        return folder
+    raise OSError("could not create an admin-only folder in " + str(base))
+
+
+def _elevated_or_unknown(ctx: "Context") -> bool:
+    """True when aiup runs elevated, or when asking the platform failed."""
+    try:
+        return bool(ctx.platform.is_elevated())
+    except Exception:  # noqa: BLE001  any failure means "cannot tell"
+        return True
+
+
+def _installer_folder(ctx: "Context") -> Path:
+    """Where an install script waits to run: admin-only when Windows aiup runs elevated or cannot tell.
+
+    When that folder cannot be made, the download is refused (OSError); the
+    user's cache is never the fallback for a run that may be elevated.
+    """
+    if ctx.os_name == "windows" and _elevated_or_unknown(ctx):
+        # The user's cache is writable by the same user's normal-rights
+        # processes, which could swap the file before the elevated run.
+        return _admin_only_folder()
     base = ctx.dirs.cache / "downloads"
     refuse_symlink(base)
     ensure_dir(base)
-    folder = _new_private_folder(base, "installer-")
-    name = "installer.ps1" if ctx.os_name == "windows" else "installer.sh"
-    path = folder / name
+    return _new_private_folder(base, "installer-")
+
+
+def _utf8_powershell(raw: Path, path: Path) -> None:
+    """Copy ``raw`` to ``path``, adding a UTF-8 byte order mark when the script needs one.
+
+    Windows PowerShell 5.1 reads a .ps1 without a mark as the ANSI code
+    page, which garbles any non-ASCII text in a UTF-8 script.
+    """
+    body = raw.read_bytes()
+    if not body.startswith(_BOMS):
+        try:
+            body.decode("ascii")
+        except UnicodeDecodeError:
+            try:
+                body.decode("utf-8")
+                body = _BOMS[0] + body
+            except UnicodeDecodeError:
+                pass   # not UTF-8: PowerShell's own reading is the best guess
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(str(path), flags, 0o600), "wb") as handle:
+        handle.write(body)
+    raw.unlink()
+
+
+def download_installer(ctx: "Context", url: str) -> Tuple[Path, Path]:
+    """Download an install script into a new private folder. Returns (folder, file).
+
+    The download must end on the URL's own host or an allowed redirect host
+    (``net.installer_host_ok``); anything else raises :class:`HostRefused`.
+    """
+    folder = _installer_folder(ctx)
+    windows = ctx.os_name == "windows"
+    path = folder / ("installer.ps1" if windows else "installer.sh")
     try:
-        ctx.net.download(url, path)
+        if windows:
+            raw = folder / "download"
+            ctx.net.download(url, raw, pin=True)
+            _utf8_powershell(raw, path)
+        else:
+            ctx.net.download(url, path, pin=True)
     except BaseException:
         shutil.rmtree(str(folder), ignore_errors=True)
         raise

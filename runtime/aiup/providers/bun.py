@@ -4,7 +4,9 @@ Keep-policy updates only, like pnpm: an existing bun global package is
 updated with ``bun add -g pkg@latest``; bun is never picked for a new install.
 Versions are read from bun's global folder
 (``${BUN_INSTALL:-~/.bun}/install/global``), with ``bun pm ls -g`` as the
-fallback.
+fallback. A global whose spec in that folder's package.json is a link, a
+folder, a tarball or git (or whose folder is a link) is never replaced with
+the registry package.
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ from typing import TYPE_CHECKING, Dict, Iterable, Optional, Tuple
 from aiup.engine.cache import read_json
 from aiup.engine.net import clean_version
 from aiup.model import Action, Installed, Latest, Ownership, PackageRecord, Step, Target
-from aiup.providers.base import Provider
+from aiup.providers.base import Provider, local_spec
 from aiup.providers.script import (
     ALL_OSES, batch_args_safe, empty_action, env_dir, home, path_inside, read_command, real_path, which,
 )
@@ -29,6 +31,8 @@ _JSON_MAX = 1024 * 1024
 _LS_LINE = re.compile(r"^[\s│├└─|`+\\-]*((?:@[^@\s/]+/)?[^@\s]+)@(\S+)\s*$")
 _SELF = frozenset({"bun", "bunx", "bun.exe", "bunx.exe"})
 NO_NEW_INSTALLS = "aiup does not make new bun installs; new npm tools go into aiup's own npm folder."
+LOCAL_NOTE = ("{} is linked or was installed from a folder, a tarball or git, not from the npm registry. "
+              "aiup leaves it alone; update it the way you installed it.")
 
 
 def bun_home(ctx: "Context") -> Path:
@@ -46,11 +50,37 @@ def _version_from_folder(ctx: "Context", package: str) -> Optional[str]:
     return clean_version(data.get("version")) if isinstance(data, dict) else None
 
 
-def explicit_packages(ctx: "Context") -> Tuple[str, ...]:
-    """Packages installed on request (the global project's ``dependencies``)."""
+def _dependencies(ctx: "Context") -> Dict[str, str]:
+    """The global project's ``dependencies``: name -> spec ("" when not a string)."""
     data = read_json(global_dir(ctx) / "package.json", _JSON_MAX)
     deps = data.get("dependencies") if isinstance(data, dict) else None
-    return tuple(sorted(str(name) for name in deps)) if isinstance(deps, dict) else ()
+    if not isinstance(deps, dict):
+        return {}
+    return {str(name): spec if isinstance(spec, str) else "" for name, spec in deps.items()}
+
+
+def explicit_packages(ctx: "Context") -> Tuple[str, ...]:
+    """Packages installed on request (the global project's ``dependencies``)."""
+    return tuple(sorted(_dependencies(ctx)))
+
+
+def is_local(ctx: "Context", package: str) -> bool:
+    """True for a global from a link, a folder, a tarball or git (its spec, or a linked folder).
+
+    An ``npm:`` alias counts too: ``bun add -g name@latest`` would replace it
+    with another package.
+    """
+    spec = _dependencies(ctx).get(package, "")
+    if local_spec(spec) or spec.lower().startswith("npm:"):
+        return True
+    folder = global_dir(ctx).joinpath("node_modules", *package.split("/"))
+    try:
+        if folder.is_symlink():
+            return True
+        return os.path.normcase(real_path(str(folder))) != os.path.normcase(
+            os.path.join(real_path(str(folder.parent)), folder.name)) and folder.exists()
+    except (OSError, ValueError):
+        return False
 
 
 def parse_pm_ls(text: str) -> Dict[str, str]:
@@ -93,6 +123,8 @@ class BunProvider(Provider):
     def update(self, ctx: "Context", target: Target) -> Action:
         if self._version(ctx, target.package) is None:
             return empty_action(target, "update", NO_NEW_INSTALLS)
+        if is_local(ctx, target.package):
+            return empty_action(target, "update", LOCAL_NOTE.format(target.package))
         return self._run(ctx, target, "update", ("add", "-g", target.package + "@latest"))
 
     def remove(self, ctx: "Context", target: Target) -> Action:
@@ -118,6 +150,10 @@ class BunProvider(Provider):
             path = str(global_dir(ctx).joinpath("node_modules", *name.split("/")))
             records.append(PackageRecord(self.name, name, version, "user", True, (path,)))
         return tuple(records)
+
+    def extras(self, ctx: "Context") -> Iterable[PackageRecord]:
+        """Registry globals only: linked and local packages are left alone."""
+        return tuple(r for r in self.inventory(ctx) if not is_local(ctx, r.name))
 
     def _bun(self, ctx: "Context") -> Optional[str]:
         return which(ctx, "bun") or which(ctx, "bun", str(bun_home(ctx) / "bin"))

@@ -145,17 +145,22 @@ class WindowsPlatform(Platform):
     # ----- privileges and sessions ------------------------------------------
 
     def is_elevated(self) -> bool:
-        """Token elevation of this process (TokenElevation), else IsUserAnAdmin."""
+        """Token elevation of this process (TokenElevation), else IsUserAnAdmin.
+
+        Raises OSError when neither can be read, so callers choose: most treat
+        it as not elevated (engine.host.is_elevated), while the installer
+        download folder treats it as elevated and stays admin-only.
+        """
         api = _win32()
         if api is None:
-            return False
+            raise OSError("cannot tell whether this process is elevated")
         elevated = _token_elevated(api)
         if elevated is not None:
             return elevated
         try:
             return bool(api.shell32.IsUserAnAdmin())
-        except (OSError, AttributeError):
-            return False
+        except (OSError, AttributeError) as exc:
+            raise OSError("cannot tell whether this process is elevated") from exc
 
     def desktop_session(self) -> bool:
         """False over SSH and in session 0 (services, some scheduled tasks)."""

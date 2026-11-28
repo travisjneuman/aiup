@@ -6,7 +6,9 @@ output capped, a wall-clock limit (macOS ``bounded_provider_capture``).
 ``run_step`` is for the commands an update runs: output streams to the run
 log line by line (and to the terminal with ``echo``), the caller gets a tick
 for its heartbeat, Ctrl-C gives the child a grace period and then stops its
-whole tree, and a timeout stops the tree too (macOS ``run_with_heartbeat``).
+whole tree, and a timeout or a no-output limit stops the tree too (macOS
+``run_with_heartbeat``). Step children get a fixed set of "do not ask"
+variables (``step_env_defaults``) and their logged lines are redacted.
 
 ``decode_output`` turns raw bytes into text: UTF-8 first, then on Windows
 the console's original code page, the OEM code page and the ANSI code page,
@@ -34,6 +36,12 @@ import threading
 import time
 from dataclasses import dataclass
 from typing import IO, Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
+
+try:
+    from aiup.redact import redact
+except ImportError:  # an older runtime without the redaction module still runs
+    def redact(text: str) -> str:
+        return text
 
 _WINDOWS = sys.platform == "win32"
 
@@ -80,10 +88,11 @@ class StepResult:
     argv: Tuple[str, ...]
     returncode: Optional[int]     # None when the command did not start
     duration: float
-    timed_out: bool = False
+    timed_out: bool = False       # stopped by ``timeout`` or ``idle_timeout``
     interrupted: bool = False     # Ctrl-C or the cancel event stopped it
     error: str = ""
     tail: Tuple[str, ...] = ()    # last lines of output, already decoded and cleaned
+    stalled: bool = False         # with timed_out: stopped because it printed nothing for idle_timeout
 
     def ok(self, ok_codes: Sequence[int] = (0,)) -> bool:
         """True when the step ran to the end with an accepted exit code."""
@@ -128,9 +137,52 @@ def resolve_argv(argv: Sequence[str], env: Optional[Mapping[str, str]] = None) -
     return args
 
 
-def child_env(extra: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
-    """aiup's environment plus ``extra``. Child Python on Windows runs in UTF-8 mode."""
+# Variables every step child gets unless the user already set them. They ask
+# installers and package managers not to wait for answers (stdin is closed)
+# and child Python to write UTF-8. Interactive steps keep a person at the
+# terminal, so they get only the UTF-8 pair. npm needs nothing here: with
+# stdin closed it cannot ask, and npm_config_yes would override the user's
+# own .npmrc.
+_STEP_QUIET_ENV: Mapping[str, str] = {
+    "CI": "1",
+    "NONINTERACTIVE": "1",
+    "PIP_NO_INPUT": "1",
+}
+_STEP_UTF8_ENV: Mapping[str, str] = {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+_APT_COMMANDS = frozenset({"apt", "apt-get", "aptitude", "dpkg", "unattended-upgrade"})
+
+
+def step_env_defaults(argv: Sequence[str], interactive: bool) -> Dict[str, str]:
+    """The fixed variables for one step's child (see ``_STEP_QUIET_ENV``).
+
+    ``DEBIAN_FRONTEND=noninteractive`` is added when apt or dpkg is in the
+    command line. sudo resets the environment, so a sudo step only keeps
+    what its provider passes through ``Step.env``.
+    """
+    env: Dict[str, str] = dict(_STEP_UTF8_ENV)
+    if interactive:
+        return env
+    env.update(_STEP_QUIET_ENV)
+    names = {os.path.basename(str(arg)).lower() for arg in argv}
+    if names & _APT_COMMANDS:
+        env["DEBIAN_FRONTEND"] = "noninteractive"
+    return env
+
+
+def child_env(extra: Optional[Mapping[str, str]] = None,
+              defaults: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """aiup's environment plus ``extra``. Child Python on Windows runs in UTF-8 mode.
+
+    ``defaults`` fill only names that neither aiup's environment nor
+    ``extra`` set, so a value the user chose always wins. Windows compares
+    the names without case, as Windows itself does (``Ci`` is ``CI``).
+    """
     env = dict(os.environ)
+    taken = {_env_name(key) for key in env}
+    taken.update(_env_name(key) for key in (extra or {}))
+    for key, value in (defaults or {}).items():
+        if _env_name(key) not in taken:
+            env[key] = value
     if extra:
         for key, value in extra.items():
             if not key or "=" in key or "\0" in key or "\0" in value:
@@ -139,6 +191,11 @@ def child_env(extra: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
     if _WINDOWS:
         env.setdefault("PYTHONUTF8", "1")
     return env
+
+
+def _env_name(key: str) -> str:
+    """An environment variable name as the OS compares it."""
+    return key.upper() if _WINDOWS else key
 
 
 def _popen_flags(new_group: bool) -> Dict[str, Any]:
@@ -414,12 +471,15 @@ def run_step(
     grace: float = 5.0,
     new_group: bool = False,
     stdout_to_stderr: bool = False,
+    idle_timeout: Optional[float] = None,
+    contain: bool = False,
 ) -> StepResult:
     """Run one step of an action and log its output.
 
     Non-interactive steps get stdin closed; stdout and stderr are merged,
-    decoded and cleaned line by line, appended to ``log_path`` and, when
-    ``echo`` is given, written to it too (``--verbose`` passes stderr).
+    decoded and cleaned line by line, redacted, appended to ``log_path``
+    and, when ``echo`` is given, written to it too (``--verbose`` passes
+    stderr). Every step child gets ``step_env_defaults``.
 
     Interactive steps (sudo prompts, AUR reviews) use the real terminal for
     stdin, stdout and stderr, so their output is not logged; the log gets
@@ -432,11 +492,17 @@ def run_step(
     seconds for the child and then stops its tree; the result then has
     ``interrupted=True`` and KeyboardInterrupt is not raised again, so the
     caller must check it. A second Ctrl-C during the wait stops the tree at
-    once. ``timeout`` stops the tree when it passes.
+    once. ``timeout`` stops the tree when it passes; ``idle_timeout`` stops
+    it when a non-interactive step prints nothing for that long (the result
+    then has ``stalled=True`` too).
 
     By default the child stays in aiup's process group so terminal Ctrl-C
-    and sudo prompts reach it (section 9.1). ``new_group=True`` detaches it.
-    The caller writes its own START and DONE lines around the step.
+    and sudo prompts reach it (section 9.1). ``new_group=True`` detaches it
+    (its own session on Linux and macOS). ``contain=True`` makes a stop
+    reach everything the child started, even after its parent exited: on
+    Windows a Job Object, on Linux and macOS a ``killpg`` of the child's own
+    group (only with ``new_group``). A step that ends by itself leaves what
+    it started running. The caller writes its own START and DONE lines.
     """
     start = time.monotonic()
     args_tuple = tuple(str(arg) for arg in argv)
@@ -445,34 +511,40 @@ def run_step(
     except OSError as exc:
         return StepResult(args_tuple, None, 0.0, error="cannot write the log: " + _error_text(exc))
 
+    holder: Optional[_Tree] = None
     try:
         try:
             args = resolve_argv(argv, env)
+            environment = child_env(env, step_env_defaults(args, interactive))
             if interactive:
                 _log_line(log, "(interactive step: its output went to the terminal and is not logged)")
                 out = _stderr_fd() if stdout_to_stderr else None
-                proc = subprocess.Popen(args, stdout=out, env=child_env(env), cwd=cwd, **_popen_flags(new_group))
+                proc = subprocess.Popen(args, stdout=out, env=environment, cwd=cwd, **_popen_flags(new_group))
             else:
                 proc = subprocess.Popen(
                     args,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
-                    env=child_env(env),
+                    env=environment,
                     cwd=cwd,
                     **_popen_flags(new_group),
                 )
         except (ProcError, OSError) as exc:
             message = _error_text(exc)
-            _log_line(log, "aiup: " + message)
+            _log_line(log, redact("aiup: " + message))
             return StepResult(args_tuple, None, time.monotonic() - start, error=message)
 
+        holder = _Tree(proc, new_group, contain)
+        activity = _Activity()
         tail: Deque[str] = collections.deque(maxlen=TAIL_LINES)
         reader: Optional[threading.Thread] = None
         if not interactive:
-            reader = _start_thread(_pump_lines, proc.stdout, log, echo, tail)
+            reader = _start_thread(_pump_lines, proc.stdout, log, echo, tail, activity)
 
-        timed_out, interrupted = _supervise(proc, start, timeout, cancel, on_tick, tick_seconds, grace)
+        timed_out, interrupted, stalled = _supervise(
+            holder, start, timeout, None if interactive else idle_timeout, activity,
+            cancel, on_tick, tick_seconds, grace)
 
         if reader is not None:
             reader.join(timeout=5.0)
@@ -484,54 +556,112 @@ def run_step(
             timed_out=timed_out,
             interrupted=interrupted,
             tail=tuple(tail),
+            stalled=stalled,
         )
     finally:
+        if holder is not None:
+            holder.release()
         _close_quietly(log)
 
 
+class _Activity:
+    """When a step's child last wrote output (a float write is atomic in CPython)."""
+
+    def __init__(self) -> None:
+        self.last = time.monotonic()
+
+    def touch(self) -> None:
+        self.last = time.monotonic()
+
+
+class _Tree:
+    """A step's child and how to stop everything it started."""
+
+    def __init__(self, proc: "subprocess.Popen[Any]", new_group: bool, contain: bool) -> None:
+        self.proc = proc
+        self.job: Any = None
+        # With its own session, the child's pid is its process group id. The
+        # group outlives the child while anything it started is still in it.
+        self.group = proc.pid if (contain and new_group and not _WINDOWS) else 0
+        if contain and _WINDOWS:
+            from aiup.platform.winjob import contain as job_for
+
+            self.job = job_for(proc.pid)
+
+    def stop(self) -> None:
+        """Stop the whole tree now, then reap the child."""
+        from aiup.platform import current
+
+        if self.job is not None:
+            self.job.terminate()
+        # No poll() before this: the child is not reaped yet (a zombie at
+        # worst on POSIX, a held handle on Windows), so its pid and its group
+        # id cannot have been reused by another process.
+        current().kill_tree(self.proc.pid, grace=0.5)
+        if self.group:
+            # Reaches daemons the child left in its group after it exited.
+            try:
+                os.killpg(self.group, signal.SIGKILL)
+            except (OSError, AttributeError):
+                pass
+        _stop_now(self.proc)
+
+    def release(self) -> None:
+        """Forget the tree without stopping it (the step ended by itself or was stopped)."""
+        if self.job is not None:
+            self.job.release()
+            self.job = None
+
+
 def _supervise(
-    proc: "subprocess.Popen[Any]",
+    tree: _Tree,
     start: float,
     timeout: Optional[float],
+    idle_timeout: Optional[float],
+    activity: _Activity,
     cancel: Optional[threading.Event],
     on_tick: Optional[Callable[[float], None]],
     tick_seconds: float,
     grace: float,
-) -> Tuple[bool, bool]:
-    """Wait for a step's child. Returns (timed_out, interrupted)."""
+) -> Tuple[bool, bool, bool]:
+    """Wait for a step's child. Returns (timed_out, interrupted, stalled)."""
+    proc = tree.proc
     next_tick = start + max(0.2, tick_seconds)
     try:
         while True:
             try:
                 proc.wait(timeout=0.2)
-                return False, False
+                return False, False, False
             except subprocess.TimeoutExpired:
                 pass
             now = time.monotonic()
             if cancel is not None and cancel.is_set():
-                _stop_gracefully(proc, grace)
-                return False, True
+                _stop_gracefully(tree, grace)
+                return False, True, False
             if timeout is not None and now - start >= timeout:
-                _stop_now(proc)
-                return True, False
+                tree.stop()
+                return True, False, False
+            if idle_timeout is not None and now - activity.last >= idle_timeout:
+                tree.stop()
+                return True, False, True
             if on_tick is not None and now >= next_tick:
                 next_tick = now + max(0.2, tick_seconds)
                 on_tick(now - start)
     except KeyboardInterrupt:
-        _stop_gracefully(proc, grace)
-        return False, True
+        _stop_gracefully(tree, grace)
+        return False, True, False
 
 
-def _stop_gracefully(proc: "subprocess.Popen[Any]", grace: float) -> None:
+def _stop_gracefully(tree: _Tree, grace: float) -> None:
     """Give the child ``grace`` seconds to finish, then stop its tree."""
     try:
-        proc.wait(timeout=max(0.0, grace))
+        tree.proc.wait(timeout=max(0.0, grace))
         return
     except subprocess.TimeoutExpired:
         pass
     except KeyboardInterrupt:
         pass
-    _stop_now(proc)
+    tree.stop()
 
 
 def _open_log(log_path: str) -> IO[bytes]:
@@ -549,8 +679,13 @@ def _log_line(log: IO[bytes], text: str) -> None:
         pass
 
 
-def _pump_lines(stream: Optional[IO[bytes]], log: IO[bytes], echo: Optional[IO[str]], tail: Deque[str]) -> None:
-    """Split a step's output into lines; log, echo and remember each kept one."""
+def _pump_lines(stream: Optional[IO[bytes]], log: IO[bytes], echo: Optional[IO[str]], tail: Deque[str],
+                activity: Optional[_Activity] = None) -> None:
+    """Split a step's output into lines; log, echo and remember each kept one.
+
+    Any bytes count as output for ``idle_timeout``, so a progress bar that
+    redraws one line keeps the step alive.
+    """
     if stream is None:
         return
     buffer = b""
@@ -559,6 +694,8 @@ def _pump_lines(stream: Optional[IO[bytes]], log: IO[bytes], echo: Optional[IO[s
             chunk = _read_chunk(stream)
             if not chunk:
                 break
+            if activity is not None:
+                activity.touch()
             buffer += chunk
             while True:
                 cut = buffer.find(b"\n")
@@ -599,6 +736,8 @@ def _emit_line(raw: bytes, log: IO[bytes], echo: Optional[IO[str]], tail: Deque[
     line = clean_line(_decode_bytes(raw))
     if line is None:
         return
+    # Installer output can echo a token or a URL with a password in it.
+    line = redact(line)
     _log_line(log, line)
     tail.append(line)
     if echo is not None:

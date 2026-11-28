@@ -31,6 +31,12 @@ from aiup.versions import scheme_for, version_cmp
 from aiup.engine.cache import atomic_write_json, remove_quietly
 from aiup.engine.context import RunLog
 
+try:
+    from aiup.redact import redact
+except ImportError:  # an older runtime without the redaction rules
+    def redact(text: str) -> str:
+        return text
+
 if TYPE_CHECKING:
     from aiup.engine.context import Context
 
@@ -115,14 +121,21 @@ def remap(result: str, before: str, after: str, scheme: str = "generic") -> str:
 
 _WARN_LINE = re.compile(r"\s*(?:==>\s*)?(?:npm\s+)?(?:warn(?:ing)?\b|error\b|err!)", re.I)
 _WARN_IGNORE = re.compile(r"already installed|not upgrading|not linked because \S+ is already linked", re.I)
+# "shadowed by other commands" lines, ignored only for the channels whose
+# after_change note already names the copy that runs first on PATH.
+_SHADOW_LINE = re.compile(r"\bshadowed by\b", re.I)
+_SHADOW_NOTED_CHANNELS = frozenset({"vendor", "script"})
 _ALLOW_SCRIPTS_NOTICE = re.compile(
     r"(?m)^.*allow-scripts setting is being ignored because --allow-scripts was passed.*\n?")
 _HELD_SCRIPTS = re.compile(r"install-scripts\s+(@?[^@\s]+)@\S+\s+\(")
 _UNNEEDED_SCRIPTS = ("@google/genai", "protobufjs")
 
 
-def log_warning(path: Path, start: int, end: int, tool: str) -> str:
-    """The warning note for one tool's part of the log, or "" (``update_report_warnings``)."""
+def log_warning(path: Path, start: int, end: int, tool: str, channel: str = "") -> str:
+    """The warning note for one tool's part of the log, or "" (``update_report_warnings``).
+
+    ``channel`` is the row's channel; see ``warning_from_text``.
+    """
     if end <= start:
         return ""
     try:
@@ -131,14 +144,20 @@ def log_warning(path: Path, start: int, end: int, tool: str) -> str:
             text = handle.read(min(end - start, 8 * 1024 * 1024)).decode("utf-8", "replace")
     except OSError:
         return ""
-    return warning_from_text(_ANSI.sub("", text), tool)
+    return warning_from_text(_ANSI.sub("", text), tool, channel)
 
 
-def warning_from_text(text: str, tool: str) -> str:
-    """The warning rules on already-cleaned log text."""
+def warning_from_text(text: str, tool: str, channel: str = "") -> str:
+    """The warning rules on already-cleaned log text.
+
+    "shadowed by" lines count except for vendor and script rows, where the
+    engine adds its own "runs first on PATH" note.
+    """
     text = _ALLOW_SCRIPTS_NOTICE.sub("", text)
+    shadow_noted = channel in _SHADOW_NOTED_CHANNELS
     lines = [line.strip() for line in text.splitlines()
-             if _WARN_LINE.match(line) and not _WARN_IGNORE.search(line)]
+             if _WARN_LINE.match(line) and not _WARN_IGNORE.search(line)
+             and not (shadow_noted and _SHADOW_LINE.search(line))]
     if not lines:
         return ""
     held = list(dict.fromkeys(_HELD_SCRIPTS.findall(text)))
@@ -209,7 +228,7 @@ class Report:
         """Store a finished tool and save the run file (``update_report_record``)."""
         row.before = clean(row.before).replace("\t", " ")
         row.after = clean(row.after).replace("\t", " ")
-        row.note = clean(row.note).replace("\t", " ")
+        row.note = redact(clean(row.note).replace("\t", " "))
         if self.ctx.dry_run and self.mode == "update":
             # Only a change that would run is "planned"; skipped, held, deferred
             # and failed tools keep their result and note.
@@ -534,7 +553,7 @@ class Progress:
         if now - self._last_beat < self.ctx.config.heartbeat_seconds:
             return
         self._last_beat = now
-        self.report.log.write("still working: {} ({}s elapsed)".format(step_label, int(elapsed)))
+        self.report.log.write(redact("still working: {} ({}s elapsed)".format(step_label, int(elapsed))))
         if not self.live:
             return
         from aiup.engine import host

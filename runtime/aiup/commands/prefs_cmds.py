@@ -1,6 +1,9 @@
 """aiup preferences, exclude, include, hold, unhold, group set/remove, settings
 (macOS: the ``preferences`` helper and the settings branch of main).
 
+``aiup settings extras MANAGER auto|report|off`` sets one package lane
+(design doc section 6.8); ``aiup settings extras`` lists them all.
+
 Edits print "Preferences saved."; with --dry-run they print the change as
 macOS does ("DRY-RUN: preferences exclude TOOL") and write nothing. ``group
 run`` and ``group check`` go to the update and check modules.
@@ -39,6 +42,9 @@ def run(args: "Args", ctx: Optional["Context"]) -> int:
     if command == "settings" and not args.subcommand:
         _show_settings(ctx, ids)
         return EXIT_OK
+    if command == "settings" and args.subcommand == "extras" and not words:
+        _show_extras(ctx, load_preferences(ctx.dirs, ids))
+        return EXIT_OK
     action, shown, change = _edit(args, ctx, catalog, ids, words)
     if ctx.dry_run:
         out = _common.stdout()
@@ -73,6 +79,11 @@ def _edit(args: "Args", ctx: "Context", catalog: "Catalog", ids: IdRules,
             name = words[0] if words else ""
             return "group-remove", [name], lambda p: prefs_engine.remove_group(p, name)
         raise UsageError("expected: aiup group set NAME TOOLS… | run NAME | check NAME | remove NAME")
+    if command == "settings" and args.subcommand == "extras":
+        if len(words) != 2:
+            raise UsageError("expected: aiup settings extras MANAGER auto|report|off")
+        manager, mode = words[0], words[1]
+        return "extras", [manager, mode], lambda p: prefs_engine.set_extras(p, manager, mode, ctx.os_name)
     if command == "settings":
         key, value = args.subcommand, words[0]
         return key, [value], lambda p: prefs_engine.set_setting(p, key, value, ctx.os_name)
@@ -101,6 +112,31 @@ def _show_settings(ctx: "Context", ids: IdRules) -> None:
                       "Change with: aiup settings aur review|trust. review: the AUR helper shows each build "
                       "script before it builds. trust: updates of AUR packages you already have skip those "
                       "prompts. New AUR installs always ask."))
+    lanes = _lane_values(ctx, prefs)
+    if lanes:
+        cards.append(("Package managers in a plain run · " + lanes,
+                      "Change with: aiup settings extras MANAGER auto|report|off. auto: a plain run updates "
+                      "the packages you installed with it. report: it lists their updates and changes nothing. "
+                      "off: aiup leaves them alone. A command two lanes could update is updated once: by "
+                      "the catalog tool when its copy is the one that runs first, otherwise by the package "
+                      "manager."))
     cards.append(("Tool exclusions, holds and groups",
-                  "View all values: aiup preferences. Exclude a package with its pkg:<manager>:<name> ID."))
+                  "View all values: aiup preferences. Exclude a package with its pkg:<manager>:<name> ID. "
+                  "To skip a whole package manager: aiup settings extras MANAGER off."))
     _common.cards("settings", cards)
+
+
+def _lane_values(ctx: "Context", prefs: Preferences) -> str:
+    """``npm auto, gem report, ...`` for every package lane on this OS."""
+    return ", ".join("{} {}".format(lane, prefs_engine.lane_mode(prefs.extras, ctx.os_name, lane))
+                     for lane in prefs_engine.extras_lanes(ctx.os_name))
+
+
+def _show_extras(ctx: "Context", prefs: Preferences) -> None:
+    """One line per package lane: ``npm  auto``, with (default) when unchanged."""
+    out = _common.stdout()
+    for lane in prefs_engine.extras_lanes(ctx.os_name):
+        mode = prefs_engine.lane_mode(prefs.extras, ctx.os_name, lane)
+        default = prefs_engine.extras_default(ctx.os_name, lane)
+        out.write("{:<12} {}{}\n".format(lane, mode, " (default)" if mode == default else ""))
+    out.flush()

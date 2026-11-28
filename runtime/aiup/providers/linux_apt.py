@@ -13,6 +13,10 @@
   terminal, because apt can remove other packages with it.
 - aiup never adds a repository or PPA. A package with no candidate is
   reported as not in a configured repository.
+- ``aiup check`` lists pending updates with ``apt list --upgradable`` from
+  the local lists (it never runs ``apt-get update``). After ``aiup system``,
+  ``/var/run/reboot-required`` and ``needrestart -b -r l`` (list only) say
+  whether a reboot or service restarts are due. aiup restarts nothing.
 """
 
 from __future__ import annotations
@@ -23,7 +27,8 @@ from typing import TYPE_CHECKING, Dict, Iterable, List, Mapping, NamedTuple, Opt
 from aiup.model import Action, Installed, Latest, Ownership, PackageRecord, Step, Target
 from aiup.providers.base import Provider
 from aiup.providers._linux import (
-    INVENTORY_MAX_BYTES, LOCKED_NOTE, Memo, asking_remove, is_linux, mtime_of, posix_lock_held, run_c, system_step, which,
+    INVENTORY_MAX_BYTES, LOCKED_NOTE, Memo, asking_remove, distro_ids, is_linux, mtime_of, posix_lock_held, run_c,
+    system_step, which,
 )
 
 if TYPE_CHECKING:
@@ -43,6 +48,11 @@ MEMO_TTL = 300.0
 NONINTERACTIVE_ENV = {"DEBIAN_FRONTEND": "noninteractive"}
 # Keep the local copy of a changed config file and install the package's copy
 # beside it, without asking (only used without a terminal).
+REBOOT_REQUIRED = "/var/run/reboot-required"
+REBOOT_PACKAGES = REBOOT_REQUIRED + ".pkgs"
+NEEDRESTART_PATHS = ("/usr/sbin/needrestart", "/sbin/needrestart")
+NEEDRESTART_TIMEOUT = 60.0
+PACKAGES_SHOWN = 5
 CONFFILE_OPTIONS = ("-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold")
 _MEMO = Memo()
 
@@ -208,6 +218,59 @@ def dpkg_owners(ctx: "Context", paths: Sequence[str]) -> Dict[str, str]:
     return found
 
 
+def parse_upgradable(text: str, native: str) -> List[Tuple[str, str, str]]:
+    """``apt list --upgradable``: [(package, installed, candidate)].
+
+    Lines look like ``name/suite 1.2-1 amd64 [upgradable from: 1.1-3]``. A
+    foreign-architecture package is named ``name:arch``, as in the status file.
+    """
+    rows: List[Tuple[str, str, str]] = []
+    marker = "[upgradable from:"
+    for line in text.splitlines():
+        if marker not in line:
+            continue
+        head, _, tail = line.partition(marker)
+        parts = head.split()
+        if len(parts) < 2 or "/" not in parts[0]:
+            continue
+        name = parts[0].split("/", 1)[0]
+        arch = parts[2] if len(parts) >= 3 else ""
+        if arch and arch not in ("all", native):
+            name = name + ":" + arch
+        rows.append((name, tail.strip().rstrip("]").strip(), parts[1]))
+    return rows
+
+
+def _reboot_packages() -> List[str]:
+    """Package names in ``/var/run/reboot-required.pkgs``, once each, in file order."""
+    names: List[str] = []
+    for line in _read_text(REBOOT_PACKAGES, 64 * 1024).splitlines():
+        name = line.strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _needrestart(ctx: "Context") -> Optional[Dict[str, List[str]]]:
+    """``needrestart -b -r l`` (batch, list only: it restarts nothing) as {KEY: [values]}, or None.
+
+    It runs as the user, so it sees the kernel state but only the processes
+    the user can read; system services can be missing from its list.
+    """
+    program = which(ctx, "needrestart") or next((p for p in NEEDRESTART_PATHS if os.path.isfile(p)), None)
+    if program is None:
+        return None
+    result = run_c(ctx, (program, "-b", "-r", "l"), timeout=NEEDRESTART_TIMEOUT)
+    if result.code != 0:
+        return None
+    found: Dict[str, List[str]] = {}
+    for line in result.out.splitlines():
+        key, sep, value = line.partition(":")
+        if sep and key.startswith("NEEDRESTART-"):
+            found.setdefault(key[len("NEEDRESTART-"):].strip(), []).append(value.strip())
+    return found
+
+
 def _apt_argv(ctx: "Context", words: Sequence[str]) -> List[str]:
     """``apt-get`` argv, with ``-y`` and the config-file options only without a terminal."""
     argv: List[str] = ["apt-get"]
@@ -346,3 +409,59 @@ class AptProvider(Provider):
     def lock_held(self, ctx: "Context") -> str:
         """``LOCKED_NOTE`` while dpkg or apt holds one of its locks."""
         return LOCKED_NOTE if posix_lock_held(LOCK_FILES) else ""
+
+    def pending_system_updates(self, ctx: "Context") -> Tuple[Optional[List[Tuple[str, str, str]]], str]:
+        """Upgradable packages from the local lists: ([(name, installed, candidate)], note).
+
+        ``apt list --upgradable`` reads the lists as the last ``apt-get
+        update`` left them; this never refreshes them. The list is None when
+        it cannot be read.
+        """
+        if not self.available(ctx):
+            return None, ""
+        if which(ctx, "apt") is None:
+            return None, "Pending system updates can't be listed without the apt command."
+        result = run_c(ctx, ("apt", "list", "--upgradable"), timeout=30.0, max_bytes=INVENTORY_MAX_BYTES)
+        if result.code != 0:
+            return None, "apt list --upgradable did not answer."
+        return (parse_upgradable(result.out, native_arch(ctx)),
+                "From the local package lists as of the last apt-get update; aiup system refreshes them first.")
+
+    def reboot_status(self, ctx: "Context") -> Optional[Tuple[Optional[bool], str, Tuple[str, ...]]]:
+        """(needed, reason, services) after a system upgrade. Reads only; restarts nothing.
+
+        ``/var/run/reboot-required`` (and its ``.pkgs`` list) first, then
+        needrestart when it is installed: its kernel and CPU microcode status
+        and the services it lists. Ubuntu writes the reboot file for every
+        package that asks; plain Debian may not, so there without
+        needrestart aiup says it cannot tell.
+        """
+        if not self.available(ctx):
+            return None
+        reasons: List[str] = []
+        if os.path.exists(REBOOT_REQUIRED):
+            names = _reboot_packages()
+            if names:
+                more = " and {} more".format(len(names) - PACKAGES_SHOWN) if len(names) > PACKAGES_SHOWN else ""
+                reasons.append("packages ask for it (" + ", ".join(names[:PACKAGES_SHOWN]) + more + ")")
+            else:
+                reasons.append("a package asked for it")
+        status = _needrestart(ctx)
+        services: Tuple[str, ...] = ()
+        kernel_known = False
+        if status is not None:
+            services = tuple(dict.fromkeys(name for name in status.get("SVC", []) if name))
+            kernel = (status.get("KSTA") or [""])[0]
+            kernel_known = kernel in ("1", "2", "3")
+            if kernel in ("2", "3"):
+                running = (status.get("KCUR") or [""])[0]
+                newer = (status.get("KEXP") or [""])[0]
+                detail = " (" + running + " running, " + newer + " installed)" if running and newer else ""
+                reasons.append("a newer kernel is installed" + detail)
+            if (status.get("UCSTA") or [""])[0] == "2":
+                reasons.append("new CPU microcode is waiting")
+        if reasons:
+            return True, "; ".join(reasons), services
+        if kernel_known or "ubuntu" in distro_ids(ctx):
+            return False, "", services
+        return None, "install needrestart so aiup can check the kernel", services

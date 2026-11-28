@@ -8,8 +8,11 @@
 - detected: everything else (``det:<source>:<key>``).
 
 Findings name the same tool installed more than once: a copy hidden behind
-another on PATH, two managers holding one tool, version drift between
-copies, and one Flatpak installed for both the user and the system. Copies
+another on PATH (which one runs first), two managers holding one tool,
+version drift between copies, one Flatpak installed for both the user and
+the system, and a command two update lanes would both update ("covered
+twice": the plan uses only the first owner in ``owners.OWNER_ORDER``; a
+catalog tool counts only with a copy here that PATH runs first). Copies
 that are meant to sit side by side are never flagged: rustup proxies and
 other companions, a link and its target, version manager shims, and Node
 globals of a version that is not on PATH.
@@ -43,7 +46,7 @@ VERSION_MANAGERS = frozenset(("nvm", "fnm", "n", "mise", "asdf", "volta", "proto
 class Finding:
     """One duplicate-install observation."""
 
-    kind: str                   # "shadowed" | "duplicate" | "scope-twin"
+    kind: str                   # "shadowed" | "duplicate" | "scope-twin" | "covered-twice"
     identity: str
     message: str
     items: Tuple[str, ...]      # item ids involved
@@ -67,7 +70,7 @@ def _covered_tools(ctx: "Context") -> Dict[Tuple[str, str], str]:
     out: Dict[Tuple[str, str], str] = {}
     for entry_id, entry in owners.catalog_index(ctx).entries.items():
         for target in entry.targets_for(ctx.os_name):
-            out.setdefault((target.channel, target.package), entry_id)
+            out.setdefault((target.channel, owners.package_key(target.channel, target.package)), entry_id)
     return out
 
 
@@ -97,7 +100,7 @@ def package_items(ctx: "Context", include_slow: bool = False) -> List[InventoryI
                 if not rec.name or not rec.explicit or row_id in seen:
                     continue
                 seen.add(row_id)
-                tool = covered.get((manager, rec.name), "")
+                tool = covered.get((manager, owners.package_key(manager, rec.name)), "")
                 out.append(InventoryItem(
                     id=row_id, name=rec.name, version=rec.version or "",
                     population="managed" if tool else "package", source=manager, paths=tuple(rec.paths),
@@ -142,8 +145,8 @@ def command_findings(ctx: "Context", item: InventoryItem) -> List[Finding]:
         if first.version and copy.version and first.version != copy.version:
             drift = " The versions differ ({} and {}).".format(first.version, copy.version)
         if copy.on_path and first.on_path:
-            message = "{0}: the copy from {1} at {2} is used. The copy from {3} at {4} is hidden behind it.{5}".format(
-                item.name, _who(first), first.path, _who(copy), copy.path, drift)
+            message = ("{0}: the copy from {1} at {2} runs first. The copy from {3} at {4} is hidden "
+                       "behind it.{5}").format(item.name, _who(first), first.path, _who(copy), copy.path, drift)
             kind = "shadowed"
         else:
             message = "{0}: another copy from {1} is at {2}.{3}".format(item.name, _who(copy), copy.path, drift)
@@ -198,12 +201,80 @@ def scope_findings(items: Sequence[InventoryItem]) -> List[Finding]:
     return out
 
 
+def covered_twice_findings(ctx: "Context", items: Sequence[InventoryItem]) -> List[Finding]:
+    """A command that two update lanes would both update (design 8.4).
+
+    Only lanes a plain run updates count (``aiup settings extras``), and a
+    catalog tool only when it has a copy here. The plan queues the command
+    once, through the first owner; the finding says which one and which
+    copies it leaves alone. When a catalog tool's copy is hidden behind a
+    package's copy, the package lane keeps the command, and the finding says
+    which copy runs first.
+    """
+    from aiup.engine.prefs import extras_lanes
+
+    lanes = [lane for lane in extras_lanes(ctx.os_name) if ctx.settings.extras_mode(ctx.os_name, lane) != "off"]
+    order = {lane: i for i, lane in enumerate(lanes)}
+    rows: List[Tuple[int, InventoryItem, owners.Claim]] = []
+    for item in items:
+        manager = item.owner.manager if item.owner is not None else ""
+        if item.kind != "package" or item.tool or manager not in order or item.scope != "user":
+            continue
+        commands = owners.package_commands(ctx, manager, item.name, item.paths)
+        if commands:
+            rows.append((order[manager], item, owners.Claim(manager, item.name, commands, tuple(item.paths))))
+    if not rows:
+        return []
+    rows.sort(key=lambda row: row[0])
+    ids = {(c.lane, c.name): i.id for _, i, c in rows}
+    package_claims = [c for _, _, c in rows]
+    claims = owners.resolve_claims(ctx, package_claims)
+    out: List[Finding] = []
+    for command in sorted(set(claims.contested) | set(claims.hidden)):
+        ranked = claims.contested.get(command, ())
+        shadowed = claims.hidden.get(command, ())
+        running = claims.on_path.get(command, "")
+        sentences: List[str] = []
+        others = [c for c in ranked[1:] if (c.lane, c.name) != (ranked[0].lane, ranked[0].name)] if ranked else []
+        if others:
+            winner = ranked[0]
+            sentences.append("{} and {} would both update it. aiup updates it through {} only.".format(
+                owners.claim_label(winner), " and ".join(owners.claim_label(c) for c in others),
+                owners.claim_label(winner)))
+            if running and not shadowed:
+                sentences.append("The copy that runs first is {}.".format(running))
+        if shadowed:
+            mine = [c for c in package_claims if command in c.commands]
+            holder = next((c for c in mine if owners.holds(c, running)), None)
+            where = " and ".join("{} at {}".format(owners.claim_label(c), c.paths[0]) for c in shadowed)
+            if holder is not None:
+                sentences.append("The copy from {} at {} runs first, so aiup updates it through {}. {} {} a copy "
+                                 "too; PATH runs it only when the first one is gone.".format(
+                                     owners.claim_label(holder), running, owners.claim_label(holder),
+                                     where[:1].upper() + where[1:], "have" if len(shadowed) > 1 else "has"))
+            else:
+                sentences.append("{} {} a copy, but the copy that runs first is {}. aiup keeps updating {} "
+                                 "for it.".format(where[:1].upper() + where[1:],
+                                                  "have" if len(shadowed) > 1 else "has", running or "another one",
+                                                  " and ".join(owners.claim_label(c) for c in mine)))
+        if not sentences:
+            continue
+        message = command + ": " + " ".join(sentences)
+        involved_claims = list(ranked) + [c for c in package_claims if command in c.commands and c not in ranked]
+        involved = tuple(dict.fromkeys(ids[(c.lane, c.name)] for c in involved_claims if (c.lane, c.name) in ids))
+        listed = [running] + [c.paths[0] for c in list(ranked) + list(shadowed) if c.paths]
+        paths = tuple(dict.fromkeys(p for p in listed if p))
+        out.append(Finding("covered-twice", command, message, involved, paths))
+    return out
+
+
 def findings(ctx: "Context", items: Sequence[InventoryItem]) -> List[Finding]:
     out: List[Finding] = []
     for item in items:
         out.extend(command_findings(ctx, item))
     out.extend(manager_findings(ctx, items))
     out.extend(scope_findings(items))
+    out.extend(covered_twice_findings(ctx, items))
     return out
 
 

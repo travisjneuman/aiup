@@ -13,6 +13,13 @@ Evidence order, cheapest first, stopping at the first exact answer:
    (``pacman -Qo``, ``dpkg-query -S``; ``rpm -qf`` in batches);
 4. Windows: the longest Uninstall ``InstallLocation`` that holds the file
    ("strong", never "exact").
+
+One owner per command (design 8.4): when more than one lane could update a
+command, :func:`resolve_claims` picks one, in :data:`OWNER_ORDER`. The plan
+queues only that one; the others become a "covered-twice" finding. The
+catalog counts only for a tool with a copy here that PATH runs first; when
+its copy is hidden behind a package's copy, the package lane keeps the
+command and the finding says which copy runs first.
 """
 
 from __future__ import annotations
@@ -20,8 +27,9 @@ from __future__ import annotations
 import importlib
 import os
 import re
+import shutil
 import threading
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -29,6 +37,7 @@ from aiup.detect import files
 from aiup.detect.items import ACTIONABLE, InventoryItem, Owner, fact
 from aiup.errors import AiupError
 from aiup.model import Action, Ownership, Step, Target
+from aiup.platform.base import split_path
 
 if TYPE_CHECKING:
     from aiup.catalog import Catalog
@@ -618,6 +627,37 @@ _IDENTITY_ALIASES: Dict[str, str] = {
 }
 
 
+# Managers whose catalog cells may name a tap or bucket (``tap/formula``).
+_TAPPED = frozenset(("brew", "scoop"))
+# Managers whose package names compare like PyPI names.
+_PYPI_NAMES = frozenset(("uv", "pipx"))
+_NODE_NAMES = frozenset(("npm", "pnpm", "bun"))
+_PYPI_CUT = re.compile(r"[\[<>=!~;@ ]")
+
+
+def package_key(manager: str, package: str) -> str:
+    """A package name for comparing catalog targets with package records.
+
+    Lower case; a tap or bucket dropped for brew and Scoop; PyPI extras and
+    version specifiers dropped and the name normalized for uv and pipx
+    (``markitdown[all]`` is ``markitdown``); ``@version`` dropped for Node
+    managers and Go; ``_`` read as ``-`` for cargo, as crates.io does.
+    """
+    key = package.strip().lower()
+    if manager in _TAPPED:
+        return key.rsplit("/", 1)[-1]
+    if manager in _PYPI_NAMES:
+        return re.sub(r"[-_.]+", "-", _PYPI_CUT.split(key, 1)[0].strip())
+    if manager in _NODE_NAMES:
+        at = key.find("@", 1)
+        return key[:at] if at > 0 else key
+    if manager == "go":
+        return key.split("@", 1)[0].rstrip("/")
+    if manager == "cargo":
+        return key.split("@", 1)[0].replace("_", "-")
+    return key
+
+
 @dataclass(frozen=True)
 class CatalogIndex:
     entries: Mapping[str, "CatalogEntry"]
@@ -666,7 +706,7 @@ def _build_index(ctx: "Context", catalog: "Catalog") -> CatalogIndex:
             if word and entry.id not in ids:
                 ids.append(entry.id)
         for target in entry.targets_for(ctx.os_name):
-            covered.add((target.channel, target.package))
+            covered.add((target.channel, package_key(target.channel, target.package)))
     return CatalogIndex(
         entries, {k: tuple(v) for k, v in by_command.items()},
         {k: tuple(v) for k, v in by_key.items() if k}, frozenset(covered),
@@ -850,3 +890,170 @@ def _uninstaller_action(ctx: "Context", item: InventoryItem) -> Action:
                   note="This runs the app's own uninstaller.")
 
 
+# ----- one owner per command (design 8.4) ----------------------------------------------------
+
+# Who queues a command when more than one lane could update it, first wins.
+# "manager" is a package lane; the one that owns the copy PATH runs first wins
+# over the others. Managers inside a version-managed toolchain (npm under
+# mise's Node, cargo under rustup) are still managers.
+OWNER_ORDER = ("catalog", "manager", "vendor", "version-manager")
+VENDOR_LANES = frozenset(("vendor", "script"))
+VERSION_MANAGER_LANES = frozenset(("mise", "rustup", "asdf", "volta", "proto", "nvm", "fnm", "n"))
+CATALOG_LANE = "catalog"
+
+
+@dataclass(frozen=True)
+class Claim:
+    """One lane that would update a command."""
+
+    lane: str                    # "catalog", or a package manager name
+    name: str                    # catalog id or package name
+    commands: Tuple[str, ...]    # command_key form
+    paths: Tuple[str, ...] = ()  # the package's files or folders
+
+
+@dataclass(frozen=True)
+class Claims:
+    """The answer of :func:`resolve_claims`."""
+
+    losers: Mapping[Tuple[str, str], Claim]            # (lane, name) -> the claim that updates it instead
+    contested: Mapping[str, Tuple[Claim, ...]]         # command -> claims, the one aiup uses first
+    on_path: Mapping[str, str] = field(default_factory=dict)   # command -> the copy PATH runs first
+    # command -> catalog tools with a copy here that PATH does not run first;
+    # the package lane keeps the command and its copy runs first.
+    hidden: Mapping[str, Tuple[Claim, ...]] = field(default_factory=dict)
+
+
+def owner_class(lane: str) -> str:
+    """The :data:`OWNER_ORDER` class of a lane."""
+    if lane == CATALOG_LANE:
+        return CATALOG_LANE
+    if lane in VENDOR_LANES:
+        return "vendor"
+    if lane in VERSION_MANAGER_LANES:
+        return "version-manager"
+    return "manager"
+
+
+def package_commands(ctx: "Context", manager: str, name: str, paths: Sequence[str]) -> Tuple[str, ...]:
+    """Command names a package puts on PATH, in :func:`command_key` form.
+
+    Node packages (a folder with package.json) give their ``bin`` names; a
+    file path gives its own name. mise tools give their tool name without
+    the backend (``npm:prettier`` is ``prettier``).
+    """
+    names: List[str] = []
+    if manager == "mise":
+        names.append(name.rsplit(":", 1)[-1].rsplit("/", 1)[-1].split("@", 1)[0])
+    for path in paths:
+        if not path:
+            continue
+        if not files.exists_dir(path):
+            names.append(os.path.basename(path))
+            continue
+        data = files.read_json(Path(path) / "package.json")
+        if not isinstance(data, dict):
+            continue
+        raw = data.get("bin")
+        if isinstance(raw, str):
+            declared = data.get("name")
+            names.append((declared if isinstance(declared, str) else name).rsplit("/", 1)[-1])
+        elif isinstance(raw, dict):
+            names.extend(key for key in raw if isinstance(key, str))
+    keys = (command_key(ctx, n) for n in names if n and _NAME_PART.match(n))
+    return tuple(dict.fromkeys(k for k in keys if k))
+
+
+def _path_copy(ctx: "Context", command: str) -> str:
+    """The real path of the copy PATH runs first, or ""."""
+    try:
+        found = shutil.which(command, path=os.pathsep.join(split_path(files.env_get(ctx, "PATH"))))
+    except (OSError, ValueError):
+        return ""
+    return files.real(found) if found else ""
+
+
+def holds(claim: Claim, path: str) -> bool:
+    """True when ``path`` (a real path) is one of the claim's files or sits inside one of its folders."""
+    if not path:
+        return False
+    for held in claim.paths:
+        if not held:
+            continue
+        if files.inside(path, files.real(held)) or files.norm(files.real(held)) == files.norm(path):
+            return True
+    return False
+
+
+def catalog_copy_paths(ctx: "Context", tool: str) -> Tuple[str, ...]:
+    """Real paths of the catalog tool's installed copies here, one per channel, or ()."""
+    entry = catalog_index(ctx).entries.get(tool)
+    if entry is None:
+        return ()
+    # Imported here: the engine imports this module, not the other way round.
+    from aiup.engine.channels import find_copies
+
+    try:
+        copies = find_copies(entry, ctx)
+    except _ERRORS:
+        return ()
+    return tuple(dict.fromkeys(files.real(i.path) for _, i in copies if i.path))
+
+
+def resolve_claims(ctx: "Context", claims: Sequence[Claim]) -> Claims:
+    """One owner per command, in :data:`OWNER_ORDER`.
+
+    ``claims`` are package lanes in run order. A command the catalog lists
+    is the catalog's only when that catalog tool has a copy here and it is
+    the copy PATH runs first; a catalog tool with no copy here claims
+    nothing, and one whose copy is hidden behind a package's copy leaves the
+    command to the package lane (``Claims.hidden``). Among package lanes,
+    one whose package holds the copy PATH runs first goes ahead of the
+    others; ties keep the given order. A package loses when any of its
+    commands belongs to another claim.
+    """
+    index = catalog_index(ctx)
+    by_command: Dict[str, List[Claim]] = {}
+    for claim in claims:
+        for command in claim.commands:
+            by_command.setdefault(command, []).append(claim)
+    copies: Dict[str, Tuple[str, ...]] = {}
+    losers: Dict[Tuple[str, str], Claim] = {}
+    contested: Dict[str, Tuple[Claim, ...]] = {}
+    on_path: Dict[str, str] = {}
+    hidden: Dict[str, Tuple[Claim, ...]] = {}
+    for command, packages in by_command.items():
+        tools = index.by_command.get(command, ())
+        if not tools and len({(c.lane, c.name) for c in packages}) < 2:
+            continue
+        path = _path_copy(ctx, command)
+        group: List[Claim] = []
+        shadowed: List[Claim] = []
+        for tool in tools:
+            if tool not in copies:
+                copies[tool] = catalog_copy_paths(ctx, tool)
+            if not copies[tool]:
+                continue
+            catalog = Claim(CATALOG_LANE, tool, (command,), copies[tool])
+            (group if holds(catalog, path) else shadowed).append(catalog)
+        group.extend(packages)
+        if path:
+            on_path[command] = path
+        if shadowed and not any(c.lane == CATALOG_LANE for c in group):
+            hidden[command] = tuple(shadowed)
+        if len({(c.lane, c.name) for c in group}) < 2:
+            continue
+        ranked = sorted(group, key=lambda c: (OWNER_ORDER.index(owner_class(c.lane)), 0 if holds(c, path) else 1))
+        contested[command] = tuple(ranked)
+        winner = ranked[0]
+        for claim in ranked[1:]:
+            if (claim.lane, claim.name) != (winner.lane, winner.name):
+                losers.setdefault((claim.lane, claim.name), winner)
+    return Claims(losers, contested, on_path, hidden)
+
+
+def claim_label(claim: Claim) -> str:
+    """How a finding or a note names a claim."""
+    if claim.lane == CATALOG_LANE:
+        return "the catalog tool " + claim.name
+    return claim.lane + " (" + claim.name + ")"

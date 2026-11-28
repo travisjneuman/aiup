@@ -4,11 +4,19 @@ Versions come from the binaries themselves (``go version -m``), latest
 versions from proxy.golang.org, and updates run ``go install module@latest``.
 Go has no uninstall command, so removing deletes the binary from the Go bin
 folder.
+
+A plain run leaves local builds alone (``(devel)``, ``go build file.go``).
+Modules GOPRIVATE or GONOPROXY name are never looked up on the public proxy
+and never updated by aiup; their row says to use ``go install``. When
+GOPROXY is off, goes ``direct`` or names another proxy, aiup does not ask
+proxy.golang.org either.
 """
 
 from __future__ import annotations
 
+import fnmatch
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -68,31 +76,98 @@ def go_read(ctx: "Context", argv: Sequence[str], timeout: float = READ_TIMEOUT,
     return out if isinstance(out, str) else None
 
 
-_BIN_CACHE: Dict[str, Tuple[float, Optional[Path]]] = {}
+_ENV_KEYS = ("GOBIN", "GOPATH", "GOPRIVATE", "GONOPROXY", "GOPROXY")
+_ENV_CACHE: Dict[str, Tuple[float, Dict[str, str]]] = {}
 _LOCK = threading.Lock()
+PUBLIC_PROXY = "proxy.golang.org"
+
+
+def go_env(ctx: "Context") -> Dict[str, str]:
+    """``go env`` for :data:`_ENV_KEYS` (one read, remembered for a minute); {} without go.
+
+    ``go env`` already merges the environment with ``go env -w`` settings.
+    """
+    go = which(ctx, "go")
+    if not go:
+        return {}
+    with _LOCK:
+        cached = _ENV_CACHE.get(go)
+        if cached and time.monotonic() - cached[0] < _TTL:
+            return cached[1]
+    out = go_read(ctx, (go, "env") + _ENV_KEYS, max_bytes=64 * 1024)
+    if out is None:
+        found: Dict[str, str] = {}
+    else:
+        lines = out.splitlines() + [""] * len(_ENV_KEYS)
+        found = {key: lines[i].strip() for i, key in enumerate(_ENV_KEYS)}
+    with _LOCK:
+        _ENV_CACHE[go] = (time.monotonic(), found)
+    return found
 
 
 def bin_dir(ctx: "Context") -> Optional[Path]:
     """``GOBIN``, else the first ``GOPATH`` entry's ``bin``, else ``~/go/bin``."""
-    go = which(ctx, "go")
-    if not go:
+    if not which(ctx, "go"):
         return None
-    with _LOCK:
-        cached = _BIN_CACHE.get(go)
-        if cached and time.monotonic() - cached[0] < _TTL:
-            return cached[1]
-    out = go_read(ctx, (go, "env", "GOBIN", "GOPATH"), max_bytes=64 * 1024)
-    lines = (out or "").splitlines() + ["", ""]
-    gobin, gopath = lines[0].strip(), lines[1].strip().split(os.pathsep)[0]
+    env = go_env(ctx)
+    gobin, gopath = env.get("GOBIN", ""), env.get("GOPATH", "").split(os.pathsep)[0]
     if gobin and os.path.isabs(gobin):
-        found: Optional[Path] = Path(gobin)
-    elif gopath and os.path.isabs(gopath):
-        found = Path(gopath) / "bin"
-    else:
-        found = home(ctx) / "go" / "bin"
-    with _LOCK:
-        _BIN_CACHE[go] = (time.monotonic(), found)
-    return found
+        return Path(gobin)
+    if gopath and os.path.isabs(gopath):
+        return Path(gopath) / "bin"
+    return home(ctx) / "go" / "bin"
+
+
+def _glob_to_fnmatch(pattern: str) -> str:
+    """Go's ``path.Match`` negation ``[^...]`` in fnmatch form."""
+    return pattern.replace("[^", "[!")
+
+
+def matches_private(patterns: str, module: str) -> bool:
+    """``module.MatchPrefixPatterns``, as ``go help private`` describes.
+
+    ``patterns`` is a comma-separated list of globs. A pattern matches when it
+    matches the module path, or a prefix of it ending at a ``/``, with the
+    same number of path elements as the pattern.
+    """
+    elements = module.split("/")
+    for raw in patterns.split(","):
+        pattern = raw.strip().rstrip("/")
+        if not pattern:
+            continue
+        count = pattern.count("/") + 1
+        if len(elements) < count:
+            continue
+        prefix = "/".join(elements[:count])
+        if fnmatch.fnmatchcase(prefix, _glob_to_fnmatch(pattern)):
+            return True
+    return False
+
+
+def is_private(ctx: "Context", module: str) -> bool:
+    """True when GOPRIVATE or GONOPROXY names ``module``: the public proxy must not be asked."""
+    env = go_env(ctx)
+    return any(matches_private(env.get(key, ""), module) for key in ("GOPRIVATE", "GONOPROXY"))
+
+
+def first_proxy(ctx: "Context") -> str:
+    """The first ``GOPROXY`` entry Go tries: "off", "direct", a proxy host, or the public proxy."""
+    value = go_env(ctx).get("GOPROXY", "")
+    if not value:
+        return PUBLIC_PROXY
+    first = re.split(r"[,|]", value, 1)[0].strip()
+    if first in ("off", "direct"):
+        return first
+    host = re.sub(r"^[a-z]+://", "", first.lower()).split("/", 1)[0]
+    return host or PUBLIC_PROXY
+
+
+def local_build(binary: "Binary") -> bool:
+    """A binary built from a local folder: ``(devel)``, no module version, or ``go build file.go``.
+
+    ``go install module@latest`` would replace it with the published copy.
+    """
+    return not binary.version or binary.package == "command-line-arguments" or not binary.module
 
 
 def parse_version_m(text: str) -> List[Binary]:
@@ -173,11 +248,23 @@ class GoProvider(Provider):
         path = self._binary_path(ctx, target)
         info = read_binary(ctx, path) if path else None
         modules = [info.module] if info and info.module else _module_candidates(package_path(target))
+        spec = package_path(target) + "@latest"
+        if any(is_private(ctx, module) for module in modules + [package_path(target)]):
+            # Never ask the public proxy about a private module, and never run its update.
+            return Latest("", "go", managed="Private module: update with go install " + spec + ".")
+        proxy = first_proxy(ctx)
+        if proxy == "off":
+            return Latest("", "go", managed="GOPROXY is off here: update with go install " + spec + ".")
+        if proxy != PUBLIC_PROXY:
+            reason = ("GOPROXY sends module lookups straight to their source here, so aiup does not ask "
+                      "proxy.golang.org" if proxy == "direct" else
+                      "GOPROXY names another module proxy here, so aiup does not ask proxy.golang.org")
+            return Latest("", PUBLIC_PROXY, reason)
         for module in modules:
             version = ctx.net.go_latest(module, timeout)
             if version:
-                return Latest(version, "proxy.golang.org")
-        return Latest("", "proxy.golang.org", "the Go module proxy did not answer")
+                return Latest(version, PUBLIC_PROXY)
+        return Latest("", PUBLIC_PROXY, "the Go module proxy did not answer")
 
     def install(self, ctx: "Context", target: Target) -> Action:
         return self._install(ctx, target, "install")
@@ -201,13 +288,21 @@ class GoProvider(Provider):
         return Ownership(self.name, info.package, "exact") if info else None
 
     def inventory(self, ctx: "Context") -> Iterable[PackageRecord]:
+        return tuple(PackageRecord(self.name, b.package, b.version, "user", True, (b.file,))
+                     for b in self._binaries(ctx) if b.package)
+
+    def extras(self, ctx: "Context") -> Iterable[PackageRecord]:
+        """Binaries a plain run may update: never local builds (see :func:`local_build`)."""
+        return tuple(PackageRecord(self.name, b.package, b.version, "user", True, (b.file,))
+                     for b in self._binaries(ctx) if b.package and not local_build(b))
+
+    def _binaries(self, ctx: "Context") -> List[Binary]:
         go = which(ctx, "go")
         folder = bin_dir(ctx)
         if not go or folder is None or not folder.is_dir():
-            return ()
+            return []
         out = go_read(ctx, (go, "version", "-m", str(folder)), timeout=30.0, max_bytes=_INVENTORY_MAX) or ""
-        return tuple(PackageRecord(self.name, b.package, b.version, "user", True, (b.file,))
-                     for b in parse_version_m(out) if b.package)
+        return parse_version_m(out)
 
     def _binary_path(self, ctx: "Context", target: Target) -> str:
         folder = bin_dir(ctx)

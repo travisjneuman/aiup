@@ -44,6 +44,11 @@ CHANNEL_MODULES: Dict[str, str] = {
     "pipx": "pipx",
     "cargo": "cargo",
     "go": "go",
+    "rustup": "rustup",
+    "mise": "mise",
+    "gem": "gem",
+    "vscode-ext": "vscode_ext",   # channel names allow no "_"
+    "fwupd": "fwupd",
     "vendor": "vendor",
     "script": "script",
 }

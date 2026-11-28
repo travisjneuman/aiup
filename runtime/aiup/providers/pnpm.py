@@ -2,7 +2,8 @@
 
 Keep-policy updates only: aiup updates a tool that is already a pnpm global
 package with ``pnpm add -g pkg@latest`` and never picks pnpm for a new
-install (new npm tools go into aiup's npm prefix).
+install (new npm tools go into aiup's npm prefix). A linked global, or one
+from a folder, a tarball or git, is never replaced with the registry package.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, Mapping, NamedTuple, Opti
 
 from aiup.engine.net import clean_version
 from aiup.model import Action, Installed, Latest, Ownership, PackageRecord, Step, Target
-from aiup.providers.base import Provider
+from aiup.providers.base import Provider, local_spec
 from aiup.providers.script import (
     ALL_OSES, batch_args_safe, empty_action, path_inside, real_path, which,
 )
@@ -28,6 +29,8 @@ _LIST_MAX = 8 * 1024 * 1024
 _LIST_TIMEOUT = 30.0
 _TTL = 60.0
 NO_NEW_INSTALLS = "aiup does not make new pnpm installs; new npm tools go into aiup's own npm folder."
+LOCAL_NOTE = ("{} is linked or was installed from a folder, a tarball or git, not from the npm registry. "
+              "aiup leaves it alone; update it the way you installed it.")
 
 
 class Package(NamedTuple):
@@ -36,6 +39,20 @@ class Package(NamedTuple):
     name: str
     version: str
     path: str
+    local: bool = False     # linked, or from a folder, a tarball or git: not the registry
+
+
+def _is_local(info: Mapping[str, object]) -> bool:
+    """pnpm writes ``link:``/``file:`` versions and a ``resolved`` location for non-registry packages."""
+    version = info.get("version")
+    if isinstance(version, str) and local_spec(version):
+        return True
+    resolved = info.get("resolved")
+    if isinstance(resolved, str) and resolved.strip():
+        value = resolved.strip()
+        registry = value.lower().startswith(("https://", "http://")) and "/-/" in value
+        return not registry and local_spec(value)
+    return False
 
 
 _CACHE: Dict[str, Tuple[float, Dict[str, Package], Dict[str, str]]] = {}
@@ -57,7 +74,7 @@ def parse_ls(data: object) -> Dict[str, Package]:
                 continue
             path = info.get("path")
             found[str(name)] = Package(str(name), clean_version(info.get("version")),
-                                       path if isinstance(path, str) else "")
+                                       path if isinstance(path, str) else "", _is_local(info))
     return found
 
 
@@ -151,8 +168,11 @@ class PnpmProvider(Provider):
         return empty_action(target, "install", NO_NEW_INSTALLS)
 
     def update(self, ctx: "Context", target: Target) -> Action:
-        if target.package not in global_packages(ctx):
+        package = global_packages(ctx).get(target.package)
+        if package is None:
             return empty_action(target, "update", NO_NEW_INSTALLS)
+        if package.local:
+            return empty_action(target, "update", LOCAL_NOTE.format(target.package))
         return self._run(ctx, target, "update", ("add", "-g", target.package + "@latest"))
 
     def remove(self, ctx: "Context", target: Target) -> Action:
@@ -170,6 +190,11 @@ class PnpmProvider(Provider):
     def inventory(self, ctx: "Context") -> Iterable[PackageRecord]:
         return tuple(PackageRecord(self.name, p.name, p.version, "user", True, (p.path,) if p.path else ())
                      for p in sorted(global_packages(ctx).values()))
+
+    def extras(self, ctx: "Context") -> Iterable[PackageRecord]:
+        """Registry globals only: linked and local packages are left alone."""
+        return tuple(PackageRecord(self.name, p.name, p.version, "user", True, (p.path,) if p.path else ())
+                     for p in sorted(global_packages(ctx).values()) if not p.local)
 
     def _run(self, ctx: "Context", target: Target, op: str, args: Tuple[str, ...]) -> Action:
         pnpm = which(ctx, "pnpm")

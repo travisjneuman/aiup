@@ -13,7 +13,7 @@ How to use aiup from your own scripts: JSON output, exit status, and the export 
 
 ## JSON output
 
-`--json` works with update runs (`aiup`, `aiup full`, `aiup core`, `aiup only`, `aiup resume`, `aiup retry`, `aiup group run`) and with `aiup check` and `aiup group check`. The results go to stdout as one JSON document. Progress, notes and any prompt go to stderr, so a pipe gets only the JSON.
+`--json` works with update runs (`aiup`, `aiup full`, `aiup core`, `aiup only`, `aiup resume`, `aiup retry`, `aiup group run`), with `aiup check` and `aiup group check`, and on Linux and Windows with `aiup system` and `aiup coverage --new`. The results go to stdout as one JSON document. Progress, notes and any prompt go to stderr, so a pipe gets only the JSON.
 
 ```bash
 aiup check --json > check.json
@@ -65,6 +65,88 @@ aiup on Linux and Windows (new, so far run on Arch Linux, Windows 11 and Windows
 - `channel` on each tool: the install channel aiup used or checked there, such as `apt`, `winget` or `npm`. It's an empty string when there isn't one.
 
 The run record saved beside each update log (`<log>.json`) carries both fields too. A step that needs sudo or Windows approval and couldn't get it is `deferred`, with a note that says what to do.
+
+#### New since the last run
+
+After a plain `aiup` run, aiup compares what it sees installed (catalog tools, `pkg:<manager>:<name>` packages and `det:<source>:<key>` detected items) with what the last plain run saw. When something new turned up it prints one line, such as `3 new since the last run: aiup coverage --new`, and says nothing when nothing is new. With `--json` the line becomes a field:
+
+```json
+"since_last_run": {"first": false, "new": ["pkg:npm:serve"], "gone": []}
+```
+
+`first` is true on the first run that saves a snapshot; `new` and `gone` are empty then. The field is left out of named runs (`aiup only`, `aiup resume`, `aiup retry`, groups), dry runs and runs stopped with Ctrl-C. The snapshot is `inventory-seen.json` in aiup's state folder, readable only by you. It holds item ids and the time it was saved, and it never leaves your computer.
+
+#### `aiup coverage --new --json` (schema `aiup-coverage-new-v1`)
+
+```json
+{
+  "schema": "aiup-coverage-new-v1",
+  "platform": "linux",
+  "first": false,
+  "since": 1795852800,
+  "saved": false,
+  "new": [
+    {"id": "pkg:npm:serve", "name": "serve", "action": "lane", "suggestion": "turn on the npm lane: aiup settings extras npm auto", "command": "aiup settings extras npm auto"}
+  ],
+  "gone": [{"id": "det:path:oldtool"}]
+}
+```
+
+It compares with the snapshot the last plain run saved and leaves that snapshot alone. With no snapshot yet, `first` is true, it saves one, and `saved` says whether that worked. `since` is the snapshot's time in seconds since 1970, or null. `action` is one of `none` (a plain run already updates it), `lane` (turn on that package manager's lane), `system` (`aiup system` updates it), `recipe` (add a recipe with `aiup recipe add ID`) or `catalog` (ask for a catalog entry on the issue page). `command` is the command or link to use, or an empty string.
+
+#### Pending system updates in `aiup check`
+
+A plain `aiup check` on Linux also lists what `aiup system` would install, read without sudo and without refreshing the system's own package lists:
+
+| Manager | Read with |
+| --- | --- |
+| pacman | `checkupdates` from pacman-contrib, which syncs into a private copy of the databases. aiup never runs `pacman -Sy` on its own. Without pacman-contrib it says the list can't be read. AUR packages aren't in it. |
+| apt | `apt list --upgradable`, from the package lists as the last `apt-get update` left them |
+| dnf | `dnf -C check-update`, from the cached metadata (exit 100 means updates) |
+| zypper | `zypper --no-refresh list-updates`, from the cached metadata |
+
+With `--json` they go in a `system_updates` field of the check document, one entry per manager:
+
+```json
+"system_updates": [
+  {"manager": "pacman", "listed": true, "count": 1, "updates": [{"name": "linux", "installed": "6.17.8.arch1-1", "latest": "6.17.9.arch1-1"}], "note": "Checked against the mirrors with checkupdates in the last 15 minutes."}
+]
+```
+
+`listed` is false when the list could not be read, and `note` says why. The field is an empty list on Windows and is left out when tools are named.
+
+#### Reboot and restarts after `aiup system`
+
+`aiup system` asks once before it upgrades. With no terminal it stops and says it needs one, unless `aiup settings system auto` is set there or you pass `--yes`, which answers that question in advance (`aiup fleet system` sends it). sudo still runs as `sudo -n` when there is no terminal.
+
+After a system upgrade ran, `aiup system` ends with exactly one of these lines:
+
+- `Reboot needed: ` and a short reason
+- `No reboot needed.`
+- `Could not tell if a reboot is needed: ` and what is missing
+
+Services that need a restart follow on one line, `Services to restart: ...`. aiup never reboots or restarts anything. It reads:
+
+| System | Signals |
+| --- | --- |
+| Debian, Ubuntu | `/var/run/reboot-required` and its `.pkgs` list, then `needrestart -b -r l` (list only) when installed. needrestart runs as you, so it can miss services other users run. Plain Debian without needrestart can't tell. |
+| Arch | The running kernel (`uname -r`) has no `/usr/lib/modules/<release>` folder any more |
+| Fedora | `dnf needs-restarting -r` (exit 1 with "Reboot is required") and `-s` for services. It comes with dnf-plugins-core. |
+| openSUSE | `/run/reboot-needed` and `zypper needs-rebooting` (exit 102) |
+
+The lines go to stderr. With `--json` the run document gets a `reboot` field, null when nothing ran or no check applies (Windows):
+
+```json
+"reboot": {"needed": true, "reason": "the running kernel 6.17.8-arch1-1 is no longer installed", "services": []}
+```
+
+`needed` is true, false, or null when aiup could not tell.
+
+When `aiup system --json` stops before it runs anything (no system package manager here, no terminal to ask in, or you answered no), stdout still gets one small run document, so a pipe always gets JSON. It has an empty `tools` list, empty `counts`, `reboot` null, and two fields only this case has: `exit_code` (the exit status aiup ends with) and `note` (the same short reason printed on stderr):
+
+```json
+{"schema": "aiup-run-v1", "mode": "update", "platform": "linux", "duration": 0, "interrupted": false, "counts": {}, "tools": [], "exit_code": 1, "note": "aiup system needs a terminal; run aiup in a terminal.", "reboot": null}
+```
 
 ## Notifications
 

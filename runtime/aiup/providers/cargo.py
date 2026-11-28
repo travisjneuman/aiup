@@ -4,7 +4,8 @@ Reads ``.crates2.json`` in the cargo install root, takes latest versions from
 the crates.io API, and installs with ``cargo install --locked``. When
 ``cargo-binstall`` is on PATH it is tried first (prebuilt release binaries,
 the third-party quick-install mirror turned off), with ``cargo install`` as
-the fallback.
+the fallback. Each crate is updated on its own; there is no bulk command, so
+a crate aiup must leave alone is never swept up with the others.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from typing import TYPE_CHECKING, Dict, Iterable, List, NamedTuple, Optional, Tu
 
 from aiup.engine.cache import read_json
 from aiup.model import Action, Installed, Latest, Ownership, PackageRecord, Step, Target
-from aiup.providers.base import Provider
+from aiup.providers.base import Provider, is_bulk
 from aiup.providers.script import (
     ALL_OSES, empty_action, env_of, home, is_windows, path_inside, path_setup_step, which,
 )
@@ -87,6 +88,8 @@ class CargoProvider(Provider):
         return self._cargo(ctx) is not None
 
     def installed(self, ctx: "Context", target: Target) -> Optional[Installed]:
+        if is_bulk(target):
+            return self.bulk_installed(ctx)
         crate = installed_crates(ctx).get(target.package)
         if crate is None:
             return None
@@ -94,6 +97,8 @@ class CargoProvider(Provider):
         return Installed(crate.version, path, "user", self.name)
 
     def latest(self, ctx: "Context", target: Target, timeout: float) -> Latest:
+        if is_bulk(target):
+            return Latest("", "crates.io", "aiup reads each crate's version on its own")
         version = ctx.net.crates_latest(target.package, timeout)
         return Latest(version, "crates.io") if version else Latest("", "crates.io", "crates.io did not answer")
 

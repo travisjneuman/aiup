@@ -12,10 +12,10 @@ import json
 import os
 import threading
 import time
-from typing import TYPE_CHECKING, Dict, Iterable, List, NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 from aiup.model import Action, Installed, Latest, Ownership, PackageRecord, Step, Target
-from aiup.providers.base import Provider
+from aiup.providers.base import Provider, is_bulk
 from aiup.providers.script import (
     ALL_OSES, empty_action, path_inside, path_setup_step, read_command, real_path, which,
 )
@@ -116,13 +116,28 @@ class PipxProvider(Provider):
         _forget()
 
     def installed(self, ctx: "Context", target: Target) -> Optional[Installed]:
+        if is_bulk(target):
+            return self.bulk_installed(ctx)
         app = list_apps(ctx).get(normalize(package_name(target)))
         if app is None:
             return None
         return Installed(app.version, app.paths[0] if app.paths else None, "user", self.name)
 
     def latest(self, ctx: "Context", target: Target, timeout: float) -> Latest:
+        if is_bulk(target):
+            return Latest("", "pypi", "aiup reads each pipx app's version on its own")
         return pypi_latest(ctx, package_name(target), timeout)
+
+    def bulk_update(self, ctx: "Context", names: Sequence[str], skip: Sequence[str]) -> List[Step]:
+        """``pipx upgrade-all``, with ``--skip`` for the apps the run leaves alone."""
+        pipx = which(ctx, "pipx")
+        if not pipx or not names:
+            return []
+        apps = list_apps(ctx)
+        held = tuple(dict.fromkeys(apps[normalize(n)].name if normalize(n) in apps else n for n in skip))
+        argv = (pipx, "upgrade-all") + (("--skip",) + held if held else ())
+        label = "pipx upgrade-all" + (" --skip " + " ".join(held) if held else "")
+        return [Step(argv=argv, label=label)]
 
     def install(self, ctx: "Context", target: Target) -> Action:
         pipx = which(ctx, "pipx")

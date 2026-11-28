@@ -18,10 +18,12 @@ if TYPE_CHECKING:
 
 def guide(os_name: str) -> List[Tuple[str, str]]:
     """The welcome cards for this system."""
-    # Matches engine.plan.EXTRAS_MANAGERS: the package extras a plain run updates.
+    # The package lanes a plain run updates (engine.prefs, aiup settings extras).
     extras = {"darwin": "the Homebrew packages you installed",
-              "linux": "the Homebrew packages you installed",
-              "windows": "the Scoop apps you installed"}.get(os_name, "")
+              "linux": ("the packages you installed with npm, pnpm, uv, pipx, cargo, mise, "
+                        "gem, Homebrew and similar managers"),
+              "windows": ("the packages you installed with npm, pnpm, uv, pipx, cargo, mise, "
+                          "gem, Scoop and similar managers")}.get(os_name, "")
     first = "AIUP updates supported installed tools" + (" and " + extras if extras else "") + "."
     if os_name in ("linux", "windows"):
         first += " Run aiup system for your other package managers."

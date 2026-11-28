@@ -43,7 +43,7 @@ Legend: **Same** means the behavior and output contract match macOS. **Adapted**
 
 | Command (macOS source) | Linux | Windows |
 | --- | --- | --- |
-| `aiup`, `aiup full`, `aiup core` (`cmd_update_installed`) | Adapted. Updates installed catalog tools on user-level channels without prompts. Catalog tools on system channels follow `settings system` (section 7.3). Linuxbrew extras update like Homebrew extras do on macOS (`update_installed_brew_extra`). Never installs missing tools (`NO_INSTALL=1`). | Adapted. Same, with scoop as the user-level extras manager. winget and choco catalog tools follow `settings system`. |
+| `aiup`, `aiup full`, `aiup core` (`cmd_update_installed`) | Adapted. Updates installed catalog tools on user-level channels without prompts. Catalog tools on system channels follow `settings system` (section 7.3). Packages you installed with Linuxbrew and the user-level managers (rustup, mise, npm, pnpm, bun, uv, pipx, cargo, go, gem, editor extensions) update too, one lane per manager, as `settings extras` says (section 6.8). Linuxbrew follows `update_installed_brew_extra`. Firmware from fwupd is only reported. Never installs missing tools (`NO_INSTALL=1`). | Adapted. Same, with scoop in place of Linuxbrew and no fwupd. winget and choco catalog tools follow `settings system`. |
 | `aiup list` (`cmd_catalog_browse`, `pick_catalog_tools`) | Same picker, keys and row marks (`row_state_mark`). The `homebrew` pseudo-category becomes `packages` ("Other packages"), filled from every available package manager's inventory. `detected` stays. | Same. `packages` is filled from winget, scoop, choco and Appx inventory. |
 | `aiup list --plain`, `--detected`, `--category`, `--view`, `--sort` (`print_list`, `print_inventory_definition`) | Same. `--category` accepts the catalog categories plus `packages`, `packages/<manager>` and `detected` (macOS: `homebrew/casks` and friends). | Same. |
 | `aiup check [tools...]` (`cmd_check`) | Same, including release notes (`print_release_notes`) and "Newer on another channel" hints (`print_channel_hints`). Latest versions come from each tool's active channel (section 6). | Same. |
@@ -65,6 +65,7 @@ Legend: **Same** means the behavior and output contract match macOS. **Adapted**
 | `aiup group set|check|run|remove` (`preferences group-*`) | Same. | Same. |
 | `aiup settings cleanup auto|review` (`preferences cleanup`) | Accepted and stored so exports stay portable; it has no effect here and says so. | Same as Linux. |
 | `aiup settings system report|ask|auto` | New (section 7.3). | New. |
+| `aiup settings extras [MANAGER auto|report|off]` | New (section 6.8). With no words it lists every lane and its setting. | New. Same lanes without Linuxbrew and fwupd, plus scoop. |
 | `aiup settings aur review|trust` | New (section 7.2). | Not offered; exits 1 with "AUR is Linux only". |
 | `aiup channel [TOOL [CHANNEL]]`, `--policy` (`cmd_channel`, `cmd_channel_policy`, `channels_load`, `channels_apply_policy`) | Adapted. Channel names are the provider names in section 6.3. `--policy newest|keep|system|<manager>`. `system` means the distro manager; `brew` is accepted and means Linuxbrew. | Adapted. `--policy newest|keep|winget|scoop|choco`. `system` is accepted and means winget. |
 | `aiup export [FILE]`, `aiup import FILE` (`cmd_export`, `cmd_import`) | Same schema `aiup-export-v1` with additive keys (section 9.4). | Same. |
@@ -618,6 +619,9 @@ class Provider:
     lane: str = "main"                  # lane key for parallel runs (section 9.1)
     exclusive: bool = False             # True: runs alone, never beside another lane
     targeted_update: bool = True        # False: a single package cannot be updated safely (pacman)
+    bulk_only: bool = False             # True: one bulk job, no per-package updates (section 6.8)
+    report_only: bool = False           # True: a plain run lists updates and never runs a step
+    bulk_label: str = "packages"        # what bulk_installed counts ("3 packages")
 
     def available(self, ctx: Context) -> bool: ...
     def installed(self, ctx: Context, target: Target) -> Optional[Installed]: ...
@@ -651,7 +655,17 @@ class Provider:
         return None                     # drop cached reads; called after every step that ran
     def explain_exit(self, op: str, code: Optional[int]) -> Optional[Tuple[str, str]]:
         return None                     # (result, note) for a non-zero exit status
+
+    # package lanes (section 6.8)
+    def extras(self, ctx: Context) -> Iterable[PackageRecord]:
+        return self.inventory(ctx)      # what a plain run may update; npm narrows it to the active Node
+    def bulk_update(self, ctx: Context, names: Sequence[str], skip: Sequence[str]) -> List[Step]:
+        return []                       # steps that update names together; [] when this manager cannot
+    def bulk_installed(self, ctx: Context) -> Optional[Installed]:
+        ...                             # default: a count of extras(), "3 packages"
 ```
+
+A bulk job's target is `Target(manager, BULK_PACKAGE)` with `BULK_PACKAGE = "*"`, and its id is `pkg:<manager>:*`. Each provider with a bulk path answers `installed` and `latest` for that target (`is_bulk(target)`), because the engine reads the installed version before and after every job. `ReadMemo(ttl)` in `base.py` is a small thread-safe memo for a provider's slow reads; `forget()` clears it.
 
 Shared helpers live beside the providers: `providers/_linux.py` (`run_c` reads with `LC_ALL=C`, `system_step` and `user_step`, `/proc/locks` and pid-file lock checks, `Memo` for bulk reads) and `providers/_win.py` (`run_w` with unsigned exit codes, `code_forms` for `ok_codes`, PowerShell `-EncodedCommand` JSON calls, Windows folders, `Memo`).
 
@@ -678,13 +692,18 @@ Reads go through `ctx.run_read(argv, timeout, max_bytes, cwd=None, env=None)` (W
 | `scoop` | `win_scoop.py` | windows | user | scoop | no | yes | `scoop list`, `scoop status` | `scoop update app`. Ask before `scoop bucket add` (same rule as Homebrew taps). Remove: `scoop uninstall app` (never `-p`). |
 | `choco` | `win_choco.py` | windows | system | system | yes | yes | `choco list --limit-output`, `choco outdated --limit-output` | `choco upgrade -y pkg`, only when aiup runs elevated (section 7.4). |
 | `appx` | `win_appx.py` | windows | user | appx | no | no | `Get-AppxPackage` through `powershell -NoProfile` (cached, it is slow) | Detection and removal only (`Remove-AppxPackage` for the current user). Updates come from the Store; `latest` answers `managed` ("managed by Microsoft Store"), so aiup reports them as skipped with that note. |
-| `npm` | `npm.py` | all | user | npm | no | yes | aiup prefix `lib/node_modules/<pkg>/package.json`; latest from the npm registry | `npm install -g --prefix <aiup prefix> pkg@latest` with the macOS provenance gate and allowed install scripts (`npm_install_aiup_latest`, `npm_provenance_gate`, `npm_allowed_install_scripts`). |
+| `npm` | `npm.py` | all | user | npm | no | yes | aiup prefix `lib/node_modules/<pkg>/package.json`; latest from the npm registry | `npm install -g --prefix <aiup prefix> pkg@latest` with the macOS provenance gate and allowed install scripts (`npm_install_aiup_latest`, `npm_provenance_gate`, `npm_allowed_install_scripts`). Lane packages: only aiup's prefix and the active Node's global prefix, one package at a time. |
 | `pnpm` | `pnpm.py` | all | user | npm | no | yes | `pnpm ls -g --json` | Updates copies the user installed with pnpm (`keep` policy). Never chosen for new installs. |
 | `bun` | `bun.py` | all | user | npm | no | yes | `bun pm ls -g` | Same as pnpm. |
-| `uv` | `uv.py` | all | user | python | no | yes | `uv tool list`; latest from PyPI | `uv tool upgrade pkg` / `uv tool install` (`uv_tool_install_args`). |
-| `pipx` | `pipx.py` | all | user | python | no | yes | `pipx list --json`; latest from PyPI | `pipx upgrade pkg`. |
-| `cargo` | `cargo.py` | all | user | rust | no | yes | `~/.cargo/.crates2.json`; latest from the crates.io API | `cargo install --locked crate`. |
+| `uv` | `uv.py` | all | user | python | no | yes | `uv tool list`; latest from PyPI | `uv tool upgrade pkg` / `uv tool install` (`uv_tool_install_args`). Bulk: `uv tool upgrade --all`, or `uv tool upgrade NAME...` when a tool must be left alone. |
+| `pipx` | `pipx.py` | all | user | python | no | yes | `pipx list --json`; latest from PyPI | `pipx upgrade pkg`. Bulk: `pipx upgrade-all`, with `--skip NAME...` for tools left alone. |
+| `cargo` | `cargo.py` | all | user | rust | no | yes | `~/.cargo/.crates2.json`; latest from the crates.io API | `cargo install --locked crate`. Bulk only when `cargo-install-update` is installed: `cargo install-update -a`, or by name when a crate must be left alone. |
 | `go` | `go.py` | all | user | go | no | yes | `go version -m BINARY` (module path and version); latest from `proxy.golang.org/<module>/@latest` | `go install module@latest`. |
+| `rustup` | `rustup.py` | all | user | rust | no | yes | `rustup toolchain list`, each toolchain's `rustc --version`; latest from `rustup check` | `rustup update TOOLCHAIN`; bulk `rustup update`. A rustup outside your home folder (a distro package) gets `--no-self-update`. Install: `rustup toolchain install`. Remove: left to rustup. |
+| `mise` | `mise.py` | all | user | mise | no | **no** | `mise ls --json` (pinned, installed tools only); latest from `mise outdated --json` | `mise upgrade NAME...`, always by name, never `--bump`. Runs as one job before the parallel lanes. Install and remove: left to mise. |
+| `gem` | `gem.py` | all | user | ruby | no | yes | `Gem.user_dir` `specifications/`; latest from `gem outdated`, else RubyGems.org | `gem update --user-install NAME...`, always by name, so system gems are never touched. Remove: `gem uninstall --user-install --executables`. |
+| `vscode-ext` | `vscode_ext.py` | all | user | editor | no | yes | `extensions.json` in each editor's extensions folder; latest unknown ahead of time | Bulk only: `CLI --update-extensions` for each of `code`, `code-insiders`, `codium`, `cursor`, `windsurf` whose `--help` lists that option. |
+| `fwupd` | `fwupd.py` | linux | system | main | no | yes | `fwupdmgr --version`; pending devices from `fwupdmgr get-updates --json` | Report only. aiup never installs firmware; the note says to run `fwupdmgr update`. |
 | `vendor` | `vendor.py` | all | user | vendor | no | yes | the tool's `--version`; latest from manifest `endpoint` (column 8) when present, else unverified | Self-update command, falling back to the install script (`on_fail="next"`). |
 | `script` | `script.py` | all | user | vendor | no | yes | the tool's `--version` | Download then run (section 6.7). Used for installs when a tool has no `vendor:` updater. |
 
@@ -735,6 +754,71 @@ Same safety as `run_vendor_installer`:
 - Scripts run with stdin closed unless the step is marked interactive.
 - Some installers get fixed arguments after the file path, from `_SCRIPT_ARGS` in `runtime/aiup/providers/script.py`, keyed by the exact catalog URL. Hermes gets `--skip-browser` (or `-SkipBrowser` on Windows) so its installer never downloads Chromium. macOS passes the same flag through `run_vendor_installer ... -- ARG`.
 
+### 6.8 Package lanes and bulk updates (`engine/plan.py`, `engine/prefs.py`)
+
+A plain run also updates packages you installed yourself with a user-level manager, one lane per manager. Each lane has a setting:
+
+```
+aiup settings extras                     # list every lane and its setting
+aiup settings extras MANAGER auto|report|off
+```
+
+| Setting | Plain `aiup` run |
+| --- | --- |
+| `auto` | Updates the lane's packages. |
+| `report` | Lists each package that is behind with "Update available: V. aiup settings extras M auto updates it in a plain run." and runs nothing. `aiup only pkg:M:NAME` still updates it. |
+| `off` | Leaves the lane alone: a plain run does not read it, and `aiup only pkg:M:NAME` says how to turn it on. The packages still show in `aiup list`. |
+
+Lanes in run order, with their defaults:
+
+| Lane | Linux | Windows |
+| --- | --- | --- |
+| `brew` | auto | not a lane |
+| `scoop` | not a lane | auto |
+| `rustup`, `mise`, `npm`, `pnpm`, `bun`, `uv`, `pipx`, `cargo`, `go`, `gem`, `vscode-ext` | auto | auto |
+| `fwupd` | report (`auto` is refused) | not a lane |
+
+The default is stored as no entry in `preferences.json` (`"extras": {"manager": "report"}`), so a later change to a default reaches everyone who never set it. `aiup system` still covers the system managers; they are not lanes.
+
+`aiup export` writes the lane settings that differ from the defaults, and `aiup import` merges them in. Reading `preferences.json` or an import is lenient: a lane or a setting this version does not know is dropped with no error (`prefs.valid_extras`), and a lane a newer aiup wrote is kept in the file untouched. A report-only lane never takes `auto` from a file.
+
+`exclude` and `hold` take one package, never a whole lane: `aiup exclude pkg:npm:*` stops with "pkg:npm:* is a whole package lane, not one package. Use aiup settings extras npm off to skip that lane."
+
+**What a lane updates.** `Provider.extras()` gives the candidates (the inventory by default; npm keeps only aiup's prefix and the active Node's global prefix). The engine keeps rows that are `explicit` and user scope, drops names in `EXTRAS_SKIP` (Linuxbrew `node`), drops packages a catalog tool installs through that manager (`_covered`, macOS `catalog_covers_brew`), and drops packages whose command another owner claims first (section 8.4). Package names are compared the way each manager writes them (`owners.package_key`): lower case, a brew tap or Scoop bucket prefix dropped, PyPI names without extras or version pins and with `-`, `_` and `.` read alike, and a Node, Go or cargo name without its `@version`.
+
+What each provider offers as a candidate:
+
+- **npm, pnpm, bun:** only packages from the registry. A global that is a link (`npm link`, a symlink or a junction), or that came from a folder, a tarball URL or git (`file:`, `link:`, `git+...`, `github:`, a path), is left out, and `aiup only` refuses it: "NAME is linked or was installed from a folder, a tarball or git, not from the npm registry. aiup leaves it alone; update it the way you installed it." npm 7 and later record no source for a global, so for those npm asks the registry whether the installed version is published before it updates one.
+- **go:** binaries built from a module. A binary built from local files (`(devel)` or `command-line-arguments`, or no module) is left out. A module your `GOPRIVATE` or `GONOPROXY` patterns match is never looked up and never updated in a plain run: "Private module: update with go install SPEC." With `GOPROXY=off` the same holds. When the first `GOPROXY` entry is `direct` or another proxy, aiup does not ask proxy.golang.org and the row is unverified.
+- **gem:** a gem counts as installed on request when its specification names commands, or when no other user gem needs it at run time. `gem update` brings the rest along.
+- **mise:** only tools your global mise config pins (`mise ls --global --json`).
+- **vscode-ext:** only editors whose command is on PATH and whose `--help` lists `--update-extensions` (asked once per run). An editor whose user `settings.json` sets `"extensions.autoUpdate": false` is skipped and the row says so. aiup strips comments and trailing commas before it reads the file, and falls back to a plain text search when it still does not parse. Each kept package is `pkg:<manager>:<name>`, so `exclude`, `hold`, `retry` and the report work on it as on any tool.
+
+**Bulk updates.** After planning, two or more package updates on one manager become one job, `pkg:<manager>:*`, when the provider's `bulk_update(names, skip)` gives steps. `skip` names the manager's packages the run must leave alone (held, excluded, owned elsewhere). A manager whose bulk command cannot leave them alone returns no steps when `skip` is not empty, and each package gets its own job. The bulk job's note lists each package with its versions ("Updates together: ruff 0.6.1 to 0.6.2, ..."), and the result is one report row per lane.
+
+| Manager | Bulk command | Without bulk |
+| --- | --- | --- |
+| `uv` | `uv tool upgrade --all`; by name when `skip` is not empty | `uv tool upgrade NAME` |
+| `pipx` | `pipx upgrade-all [--skip NAME...]` | `pipx upgrade NAME` |
+| `cargo` | none: each crate on its own | `cargo install --locked CRATE` |
+| `rustup` | `rustup update` (by name when `skip` is not empty) | `rustup update TOOLCHAIN` |
+| `mise` | `mise upgrade NAME...`, always | (always bulk) |
+| `gem` | `gem update --user-install NAME...` | the same, one name |
+| `vscode-ext` | `CLI --update-extensions`, one step per editor | (bulk only) |
+| `fwupd` | none: report only | (report only) |
+| `npm`, `pnpm`, `bun`, `go`, `brew`, `scoop` | none | one package per job |
+
+mise is not `targeted_update`: a mise upgrade may replace a runtime another lane uses (Node under npm). Its one bulk job runs before the parallel lanes start. Every mise command aiup runs starts in your home folder (`mise -C HOME ls|outdated|upgrade`, with the read also run there), so the folder you run aiup in never decides what mise reads or upgrades, and a tool only a project config pins is left alone.
+
+**Shared runtimes.** A plain run leaves out a mise tool whose install folder holds another lane's packages, such as a mise Node that holds npm globals or a mise Python that a uv or pipx tool's virtual environment points at (`plan.hold_shared_runtimes`, which reads each other lane's paths and the `home =` line of a `pyvenv.cfg`). The row says "Update with aiup only pkg:mise:NAME (other packages use this NAME)." Naming it updates it.
+
+A `bulk_only` provider (`vscode-ext`, `fwupd`) has no per-package jobs: its lane gives the one id `pkg:<manager>:*`. A `report_only` provider (`fwupd`) never runs a step in a plain run or with `aiup only`; its note names the command that installs the updates. A resumed or retried `pkg:<manager>:*` for a per-package lane is planned again from that lane's packages, so it runs only what is still behind.
+
+**Hooks for later sources.** Two tables in `engine/plan.py` keep new item sources out of the core loop:
+
+- `EXTRA_SOURCES`: the functions that give a plain run's ids after the catalog, in run order. Today it holds `extras_ids`. A recipe source (`usr:` ids) is added here.
+- `ID_RESOLVERS`: how a job for an id outside the catalog is resolved, keyed by id prefix. Today it holds `pkg:`. A recipe source adds its prefix and a resolver that sets the job's target, provider and installed version, the same as `_resolve_package`.
+
 ---
 
 ## 7. Privilege policy
@@ -759,7 +843,7 @@ AUR packages are user-submitted build scripts. aiup only uses an existing helper
 
 ### 7.3 `settings system report|ask|auto` and `aiup system`
 
-Applies to catalog tools whose active channel is system-scope, and to the `packages` extras on system managers.
+Applies to catalog tools whose active channel is system-scope. Packages on system managers are not lanes (section 6.8): `aiup system` updates them.
 
 | Setting | Plain `aiup` run |
 | --- | --- |
@@ -859,6 +943,22 @@ def all_sources() -> Tuple[DetectionSource, ...]: ...
 
 Package-manager inventories are not sources: they come from `Provider.inventory()`, so each manager's knowledge lives in one module. WP10 implements PATH, desktop-entry and registry sources and the merge, using the research doc for commands and edge cases.
 
+### 8.4 One owner per command (`detect/owners.py`, `detect/merge.py`)
+
+With many lanes, two of them can update the same command: `prettier` from npm and from mise's `npm:prettier`, or `uv` from the catalog and from a mise pin. A plain run queues each command once. `owners.resolve_claims` picks the owner in `OWNER_ORDER`:
+
+1. **catalog:** a catalog tool whose `commands` list has it, only when that tool has an installed copy here and that copy is the one PATH runs first (`owners.catalog_copy_paths`, `owners.holds`). When the copy that runs first belongs to a package lane, that lane keeps the command and the catalog tool's copy is reported as hidden behind it. Its channel rules (section 6.5) decide the rest.
+2. **manager:** a package lane (`brew`, `scoop`, `npm`, `pnpm`, `bun`, `uv`, `pipx`, `cargo`, `go`, `gem`). When two of them hold it, the one that owns the copy PATH runs first goes ahead; otherwise lane order decides.
+3. **vendor:** the tool's own updater or install script (`vendor`, `script`).
+4. **version manager:** `mise`, `rustup`, and the version managers aiup only detects (asdf, volta, proto, nvm, fnm, n).
+
+A package's commands come from `owners.package_commands`: the `bin` names in a Node package's `package.json`, the file name for a file path, and the tool name without its backend for a mise tool. A package that loses any of its commands to another owner is left out of the plan (`engine/plan.py` `_one_owner`). A manager inside a version-managed toolchain (npm under mise's Node, cargo under rustup) is still a manager, so its packages stay with it.
+
+Two findings in `aiup attention` explain the result:
+
+- **covered twice:** "prettier: npm (prettier) and mise (npm:prettier) would both update it. aiup updates it through npm (prettier) only. The copy that runs first is PATH." Only lanes that are not `off` count. When a catalog tool has a copy that does not run first: "The copy from npm (prettier) at P runs first, so aiup updates it through npm (prettier). The catalog tool prettier at Q has a copy too; PATH runs it only when the first one is gone."
+- **shadowed:** two copies of one command on PATH: "the copy from X at P runs first. The copy from Y at Q is hidden behind it." This is about which copy runs, not which lane updates it.
+
 ---
 
 ## 9. Runtime services
@@ -867,7 +967,7 @@ Package-manager inventories are not sources: they come from `Provider.inventory(
 
 - **Read workers:** `concurrent.futures.ThreadPoolExecutor`. Installed-version reads use `clamp(os.cpu_count() // 2, 2, 6)` workers (`check_worker_count`, `AIUP_CHECK_WORKERS`). Network reads use up to 8 workers with at most 2 per host. TUI prefetch uses 2 to 3 workers (`AIUP_TUI_PREFETCH_WORKERS`) and starts after the picker is interactive (`tui_prefetch_start`).
 - **Bulk first:** before per-tool reads, each available provider's `outdated()` runs once (macOS `brew_outdated_snapshot_load`, `tui_prefetch_brew_consolidated`).
-- **Lanes during a run:** steps are grouped by `Provider.lane`. The main lane runs first-class work in order (required infrastructure, then dependencies, then tools, like `main_update`). Other lanes (`npm`, `python`, `rust`, `go`, `brew`, `scoop`, `flatpak`, `nix`) run beside it in threads, each lane sequential inside, output to `<log>.lanes/<lane>` and merged into the run log afterwards (`lanes_start`, `lanes_finish`). Exclusive providers (`system` lane) run in the main lane, never beside an interactive step, and parallel lanes pause before an interactive step starts. Lanes are off with `AIUP_PARALLEL=0`, `--verbose`, `--dry-run`, or after Ctrl-C (`lanes_enabled`).
+- **Lanes during a run:** steps are grouped by `Provider.lane`. The main lane runs first-class work in order (required infrastructure, then dependencies, then tools, like `main_update`). A provider without `targeted_update` that is not exclusive (mise) runs its job before the other lanes start. The `mise`, `ruby` and `editor` lanes and fwupd run in the main lane. Other lanes (`npm`, `python`, `rust`, `go`, `brew`, `scoop`, `flatpak`, `nix`) run beside it in threads, each lane sequential inside, output to `<log>.lanes/<lane>` and merged into the run log afterwards (`lanes_start`, `lanes_finish`). Exclusive providers (`system` lane) run in the main lane, never beside an interactive step, and parallel lanes pause before an interactive step starts. Lanes are off with `AIUP_PARALLEL=0`, `--verbose`, `--dry-run`, or after Ctrl-C (`lanes_enabled`).
 - **Child processes and Ctrl-C:** children run in aiup's foreground process group on Linux so terminal Ctrl-C and sudo prompts reach them. On Ctrl-C aiup stops starting work, waits up to 5 seconds for the running child, then `Platform.kill_tree(pid)` (Linux: SIGTERM, then SIGKILL, to the child's descendants found in `/proc`; Windows: `taskkill /T /F /PID`). Results: the interrupted tool `cancelled`, unreached tools `pending`, exit 130 (as macOS does since 2026.10.14).
 - **Caches and TTLs** (same defaults and clamps as the top of `macos/aiup`):
 

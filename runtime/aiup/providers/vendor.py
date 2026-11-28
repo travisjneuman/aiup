@@ -16,6 +16,12 @@ active one (Claude Code and Cursor Agent ``versions`` folders, Antigravity
 ``agy.*.old``) and describes a cleanup action for them, as macOS
 ``old_tool_versions`` does. Copies in use, the active copy, and anything
 changed in the last 30 minutes are kept.
+
+Some installers put their command in a home folder of their own that a
+non-login shell (SSH) may not have on PATH. ``_COMMAND_HOMES`` lists those
+folders per command, so version reads and post-install checks still find
+the copy. ``after_change`` then notes when the new copy is not on PATH or
+when another copy (a mise or asdf shim, an npm shim) runs first.
 """
 
 from __future__ import annotations
@@ -25,16 +31,17 @@ import re
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from aiup.engine.cache import read_json
 from aiup.engine.net import clean_version
 from aiup.model import Action, Installed, Latest, Ownership, Step, Target
 from aiup.providers.base import Provider
 from aiup.providers.script import (
-    ALL_OSES, aiup_config, batch_args_safe, catalog_entry, empty_action, env_dir, env_of, fetch_text, find_command, first_line,
-    home, installed_by_commands, is_windows, local_bin, numeric_part, path_inside, python_executable,
-    read_command, real_path, remove_file_step, script_refused_note, script_step,
+    ALL_OSES, STEP_IDLE_TIMEOUT, STEP_TIMEOUT, aiup_config, batch_args_safe, catalog_entry, empty_action, env_dir,
+    env_of, fetch_text, find_command, first_line, home, installed_by_commands, is_windows, local_bin, numeric_part,
+    os_name, path_inside, path_setup_step, python_executable, read_command, real_path, remove_file_step,
+    script_refused_note, script_step, which,
 )
 
 if TYPE_CHECKING:
@@ -165,23 +172,195 @@ def python_env_script(path: str) -> bool:
 
 
 def vendor_copy(ctx: "Context", path: str) -> bool:
-    """False when ``path`` (or the file it links to) sits in another manager's folders."""
+    """False when ``path`` (or the file it links to) sits in another manager's folders.
+
+    Other managers here include npm (its global ``bin`` links into
+    ``lib/node_modules``, and on Windows its shim folders), version managers
+    (mise and asdf shims, never removed by aiup), and pnpm global packages
+    (pnpm's own shims for them, see ``_pnpm_package``).
+    """
     if python_env_script(path):
+        return False
+    if version_manager_of(path) or _npm_owned(ctx, path) or _pnpm_package(ctx, path):
         return False
     for candidate in (path, real_path(path)):
         if not is_windows(ctx) and any(path_inside(candidate, root) for root in _SYSTEM_ROOTS):
             return False
-        lowered = candidate.replace("\\", "/").lower()
+        lowered = _slashed(candidate)
         if any(part in lowered for part in _MANAGED_PARTS):
             return False
     return True
+
+
+def _slashed(path: str) -> str:
+    return path.replace("\\", "/").lower()
+
+
+# Version managers whose shims and installs put another copy first on PATH.
+_VERSION_MANAGERS: Tuple[Tuple[str, str], ...] = (
+    ("/mise/shims/", "mise"), ("/mise/installs/", "mise"),
+    ("/.asdf/shims/", "asdf"), ("/.asdf/installs/", "asdf"),
+)
+
+
+def version_manager_of(path: str) -> str:
+    """``mise`` or ``asdf`` when ``path`` (or its target) is that manager's copy, else ""."""
+    for candidate in (path, real_path(path)):
+        lowered = _slashed(candidate)
+        for part, name in _VERSION_MANAGERS:
+            if part in lowered:
+                return name
+    return ""
+
+
+def _npm_owned(ctx: "Context", path: str) -> bool:
+    """True for npm's global shims and package files (never an install-script copy).
+
+    On Linux and macOS a global npm command is ``<prefix>/bin/x`` linking into
+    ``<prefix>/lib/node_modules``; only that exact layout counts, so an
+    installer that keeps node_modules in a folder of its own is not caught.
+    The prefix folder alone never counts there: with ``NPM_CONFIG_PREFIX=~/.local``
+    the vendor installers' commands share ``~/.local/bin`` with npm's links.
+    On Windows npm's shims sit in ``%APPDATA%\\npm`` or the configured prefix,
+    which npm uses for nothing else.
+    """
+    if "/npm/node_modules/" in _slashed(path):
+        return True
+    if not is_windows(ctx):
+        prefix = os.path.dirname(os.path.dirname(path))
+        return bool(prefix) and path_inside(real_path(path), os.path.join(real_path(prefix), "lib", "node_modules"))
+    from aiup.paths import roaming_appdata
+
+    env = env_of(ctx)
+    prefixes: List[str] = [str(roaming_appdata(env) / "npm")]
+    for name in ("npm_config_prefix", "NPM_CONFIG_PREFIX"):
+        value = env.get(name, "")
+        if value and os.path.isabs(value):
+            prefixes.append(value)
+    return any(path_inside(path, prefix) for prefix in prefixes)
+
+
+# ----- commands with a home folder of their own ---------------------------------
+
+# Command -> (variable that names its home, default homes per OS). A default
+# is (root, relative path); roots: "data" is $XDG_DATA_HOME or ~/.local/share,
+# "home" is the home folder, "local" is %LOCALAPPDATA%. When the variable is
+# set only its folder counts. Each home is searched as is and with "bin"
+# added (pnpm 11 moved its commands to $PNPM_HOME/bin).
+_COMMAND_HOMES: Mapping[str, Tuple[str, Mapping[str, Tuple[Tuple[str, str], ...]]]] = {
+    "pnpm": ("PNPM_HOME", {
+        "linux": (("data", "pnpm"), ("home", ".local/share/pnpm")),
+        "darwin": (("home", "Library/pnpm"),),
+        "windows": (("local", "pnpm"),),
+    }),
+}
+
+# The commands a home's own installer puts there. Only these may be removed
+# from it: the rest of the folder holds pnpm's store and global packages.
+_HOME_SHIMS: Mapping[str, Tuple[str, ...]] = {
+    "pnpm": ("pnpm", "pn", "pnpx", "pnx"),
+}
+_WINDOWS_SHIM_SUFFIXES = ("", ".exe", ".cmd", ".ps1")
+
+
+def _home_owner(command: str) -> str:
+    """The ``_COMMAND_HOMES`` key whose home holds ``command`` (pnpx -> pnpm), or ""."""
+    name = command.lower()
+    for stem in (".exe", ".cmd", ".ps1", ".bat"):
+        if name.endswith(stem):
+            name = name[: -len(stem)]
+            break
+    if name in _COMMAND_HOMES:
+        return name
+    for owner, shims in _HOME_SHIMS.items():
+        if name in shims:
+            return owner
+    return ""
+
+
+def command_homes(ctx: "Context", command: str) -> Tuple[Path, ...]:
+    """The home folders listed for ``command`` (or the tool whose shim it is)."""
+    owner = _home_owner(command)
+    if not owner:
+        return ()
+    variable, defaults = _COMMAND_HOMES[owner]
+    value = env_of(ctx).get(variable, "")
+    if value and os.path.isabs(value):
+        return (Path(value),)
+    found: List[Path] = []
+    for root, rel in defaults.get(os_name(ctx), ()):
+        base = _home_root(ctx, root)
+        if base is not None and base / rel not in found:
+            found.append(base / rel)
+    return tuple(found)
+
+
+def _home_root(ctx: "Context", root: str) -> Optional[Path]:
+    if root == "home":
+        return home(ctx)
+    if root == "data":
+        return env_dir(ctx, "XDG_DATA_HOME", home(ctx) / ".local" / "share")
+    if root == "local":
+        from aiup.paths import local_appdata
+
+        return local_appdata(env_of(ctx))
+    return None
+
+
+def command_dirs(ctx: "Context", commands: Sequence[str]) -> Tuple[str, ...]:
+    """Extra folders to search for ``commands``: each home and its ``bin``."""
+    dirs: List[str] = []
+    for command in commands:
+        for folder in command_homes(ctx, command):
+            for candidate in (folder, folder / "bin"):
+                if str(candidate) not in dirs:
+                    dirs.append(str(candidate))
+    return tuple(dirs)
+
+
+# A pnpm shim script names the package it runs: a path through pnpm's global
+# folder (``global/5/node_modules/...``) or its ``.pnpm`` store links.
+_PNPM_SHIM_TARGET = re.compile(r"[/\\]\.pnpm[/\\]|[/\\]global[/\\][^/\\\s\"']+[/\\]node_modules[/\\]")
+_SHIM_MAX_BYTES = 64 * 1024
+
+
+def _pnpm_package(ctx: "Context", path: str) -> bool:
+    """True for a pnpm global package's command: a shim pnpm wrote, wherever it sits.
+
+    pnpm's own commands (pnpm, pnpx ...) never count. A link counts when its
+    target is under a pnpm home's ``global`` folder or a ``.pnpm`` folder; a
+    file counts when it is a small shim script whose text points there. The
+    folder alone never counts: ``PNPM_HOME=~/.local/bin`` puts pnpm's shims
+    beside the vendor installers' commands.
+    """
+    if _home_owner(os.path.basename(path)) == "pnpm":
+        return False
+    if os.path.islink(path):
+        target = real_path(path)
+        if "/.pnpm/" in _slashed(target):
+            return True
+        return any(path_inside(target, str(folder / "global")) for folder in command_homes(ctx, "pnpm"))
+    return _pnpm_shim_text(path)
+
+
+def _pnpm_shim_text(path: str) -> bool:
+    """True when ``path`` is a small script whose text runs a pnpm global package."""
+    try:
+        if os.path.getsize(path) > _SHIM_MAX_BYTES:
+            return False   # a real program, never a shim
+        with open(path, "rb") as handle:
+            text = handle.read(_SHIM_MAX_BYTES).decode("utf-8", "replace")
+    except OSError:
+        return False
+    return bool(_PNPM_SHIM_TARGET.search(text))
 
 
 def find_vendor_command(ctx: "Context", command: str) -> Optional[str]:
     """``command`` on PATH or in the vendor folders, skipping other managers' copies."""
     if not command:
         return None
-    return find_command(ctx, command, vendor_dirs(ctx), lambda path: vendor_copy(ctx, path))
+    dirs = vendor_dirs(ctx) + command_dirs(ctx, (command,))
+    return find_command(ctx, command, dirs, lambda path: vendor_copy(ctx, path))
 
 
 def vendor_dirs(ctx: "Context") -> Tuple[str, ...]:
@@ -254,8 +433,13 @@ def _grok_latest(ctx: "Context", timeout: float) -> str:
 
 
 def installed_vendor(ctx: "Context", target: Target, channel: str) -> Optional[Installed]:
-    """The installed copy of a vendor or script tool, versions normalized like its source."""
-    found = installed_by_commands(ctx, known_commands(ctx, target), channel, vendor_dirs(ctx),
+    """The installed copy of a vendor or script tool, versions normalized like its source.
+
+    Searched: PATH, the vendor folders, then the commands' own home folders
+    (``_COMMAND_HOMES``), which SSH sessions often lack on PATH.
+    """
+    commands = known_commands(ctx, target)
+    found = installed_by_commands(ctx, commands, channel, vendor_dirs(ctx) + command_dirs(ctx, commands),
                                   lambda path: vendor_copy(ctx, path))
     source = _SOURCES.get(command_of(target))
     if found is None or source is None or not source.main:
@@ -270,7 +454,9 @@ def remove_command_action(ctx: "Context", target: Target, channel: str) -> Actio
     """Delete a vendor command from a user folder (the installers have no uninstall).
 
     Only a command in ``~/.local/bin`` or another vendor folder is removed.
-    Version folders it points at are left for the cleanup pass.
+    Version folders it points at are left for the cleanup pass. A command in
+    its own home folder (``_COMMAND_HOMES``, pnpm) is removed with the other
+    commands its installer put there, and nothing else in that folder.
     """
     commands = known_commands(ctx, target)
     command = commands[0] if commands else ""
@@ -281,11 +467,110 @@ def remove_command_action(ctx: "Context", target: Target, channel: str) -> Actio
             break
     if not found:
         return empty_action(target, "remove", "Nothing to remove: " + (command or target.package) + " was not found.")
+    shims = _home_shims(ctx, found)
+    if shims:
+        step = Step(argv=(python_executable(ctx), "-I", "-c", _DELETE_FILES_CODE) + shims,
+                    label="remove " + ", ".join(os.path.basename(p) for p in shims)
+                    + " from " + os.path.dirname(found))
+        return Action(tool=target.package, op="remove", channel=channel, steps=(step,),
+                      note="The rest of " + os.path.dirname(found) + " stays (packages and the store).")
     if not any(path_inside(found, d) for d in vendor_dirs(ctx)):
         return empty_action(target, "remove", "Left " + found + " alone: aiup removes vendor commands only from its user folders.")
     step = remove_file_step(ctx, found, "remove " + found)
     return Action(tool=target.package, op="remove", channel=channel, steps=(step,),
                   note="Settings and version folders stay; aiup remove moves user data to the Trash.")
+
+
+# Deletes each file argument; exits 1 when any could not be removed, so the
+# engine reports the copy as kept. Paths are arguments, never code.
+_DELETE_FILES_CODE = (
+    "import os, sys\n"
+    "kept = 0\n"
+    "for p in sys.argv[1:]:\n"
+    "    try:\n"
+    "        if os.path.lexists(p):\n"
+    "            os.remove(p)\n"
+    "            print('removed ' + p)\n"
+    "    except OSError as e:\n"
+    "        kept += 1\n"
+    "        print('could not remove ' + p + ': ' + str(e.strerror or e))\n"
+    "sys.exit(1 if kept else 0)\n"
+)
+
+
+def _home_shims(ctx: "Context", found: str) -> Tuple[str, ...]:
+    """The installer's own command files beside ``found`` when it sits in its home folder, else ()."""
+    owner = _home_owner(os.path.basename(found))
+    folder = os.path.dirname(found)
+    if not owner or not any(path_inside(folder, d) and path_inside(d, folder)
+                            for d in command_dirs(ctx, (owner,))):
+        return ()
+    suffixes = _WINDOWS_SHIM_SUFFIXES if is_windows(ctx) else ("",)
+    files: List[str] = []
+    for name in _HOME_SHIMS.get(owner, (owner,)):
+        for suffix in suffixes:
+            candidate = os.path.join(folder, name + suffix)
+            # Files and links only: a folder of the same name is never touched.
+            if os.path.islink(candidate) or os.path.isfile(candidate):
+                files.append(candidate)
+    return tuple(files)
+
+
+# ----- after an install or update -------------------------------------------------
+
+
+def after_change(ctx: "Context", target: Target, installed: Installed,
+                 op: str = "update") -> Tuple[str, Tuple[Step, ...]]:
+    """Notes about where the new copy landed, and a PATH setup step when one helps.
+
+    - Another copy runs first on PATH: "mise's uv runs first on PATH; the
+      update went to ~/.local/bin." (version-manager copies are never removed).
+    - The new copy's folder is not on PATH for this session: say so after an
+      install (an update says nothing, so cron and SSH runs do not repeat it
+      for every tool), and for a command's own home folder add ``path_setup_step``.
+    """
+    path = installed.path or ""
+    if not path:
+        return "", ()
+    folder = os.path.dirname(path)
+    name = os.path.basename(path)
+    for suffix in (".exe", ".cmd", ".ps1", ".bat"):
+        if is_windows(ctx) and name.lower().endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    notes: List[str] = []
+    first = which(ctx, name)
+    if first and not _same_file(first, path):
+        owner = version_manager_of(first)
+        who = (owner + "'s " + name) if owner else ("The " + name + " at " + _short(ctx, first))
+        notes.append(who + " runs first on PATH; the " + ("install" if op == "install" else "update")
+                     + " went to " + _short(ctx, folder) + ".")
+    steps: List[Step] = []
+    if not _on_path(ctx, folder):
+        if op == "install":
+            notes.append("Installed to " + _short(ctx, folder) + ", which is not on PATH for this session.")
+        if any(path_inside(folder, d) and path_inside(d, folder) for d in command_dirs(ctx, (name,))):
+            step = path_setup_step(ctx, folder)
+            if step is not None:
+                steps.append(step)
+    return " ".join(notes), tuple(steps)
+
+
+def _same_file(a: str, b: str) -> bool:
+    return os.path.normcase(real_path(a)) == os.path.normcase(real_path(b))
+
+
+def _on_path(ctx: "Context", folder: str) -> bool:
+    entries = env_of(ctx).get("PATH", "").split(os.pathsep)
+    return any(path_inside(entry, folder) and path_inside(folder, entry) for entry in entries if entry)
+
+
+def _short(ctx: "Context", path: str) -> str:
+    """``path`` with the home folder written as ``~``."""
+    base = str(home(ctx))
+    if base and path_inside(path, base) and not path_inside(base, path):
+        return "~" + path[len(base.rstrip("\\/")):]
+    return path
 
 
 # ----- old versions ---------------------------------------------------------------
@@ -457,7 +742,8 @@ class VendorProvider(Provider):
         if exe and command in _SELF_UPDATING:
             return empty_action(target, "update", _SELF_UPDATING[command], result="self-updated")
         if exe and argv and batch_args_safe(exe, argv[1:]):
-            steps.append(Step(argv=(exe,) + argv[1:], label=target.update_command, on_fail="next"))
+            steps.append(Step(argv=(exe,) + argv[1:], label=target.update_command, on_fail="next",
+                              timeout=STEP_TIMEOUT, idle_timeout=STEP_IDLE_TIMEOUT))
         script = script_step(ctx, target.install_script, "run the installer from " + target.install_script) \
             if target.install_script else None
         if script is not None:
@@ -475,6 +761,11 @@ class VendorProvider(Provider):
 
     def owns(self, ctx: "Context", path: str) -> Optional[Ownership]:
         return None
+
+    def after_change(self, ctx: "Context", target: Target, installed: Installed,
+                     op: str = "update") -> Tuple[str, Tuple[Step, ...]]:
+        """Engine hook after a working install or update (see the module function)."""
+        return after_change(ctx, target, installed, op)
 
     def _script_only(self, ctx: "Context", target: Target, op: str) -> Action:
         if not target.install_script:

@@ -10,10 +10,18 @@ only describes the step:
   runs it with ``bash`` when that line names bash, with ``sh`` when it names
   sh, and refuses anything else. The script path is passed as an argument, so
   nothing from the download ever becomes shell source.
-- Windows: ``.ps1`` only, run as ``powershell.exe -NoProfile -NonInteractive
-  -ExecutionPolicy Bypass -File <file>``. The bypass applies to that one
-  process and the one file aiup just downloaded. aiup never pipes a remote
-  string into ``iex``.
+- Windows: ``.ps1`` only, run by Windows PowerShell with ``-NoProfile
+  -NonInteractive -ExecutionPolicy Bypass -Command`` and a fixed prelude
+  (``_PS_PRELUDE``) that sets the output encoding to UTF-8 and then runs the
+  file with ``&``. The file path reaches PowerShell only through the
+  ``AIUP_INSTALLER_FILE`` variable, never as command text. The bypass applies
+  to that one process and the one file aiup just downloaded. aiup never
+  pipes a remote string into ``iex``.
+
+Every script step gets ``STEP_TIMEOUT`` and ``STEP_IDLE_TIMEOUT``; the engine
+stops the installer's whole process tree when either passes. A run with a
+terminal drops the idle limit (``engine.execute``): an installer's own sudo
+prompt on the terminal writes nothing to aiup's pipe while it waits.
 
 Some installers need fixed arguments, listed in ``_SCRIPT_ARGS`` by the exact
 installer URL from the catalog. They go after the script path on both
@@ -52,6 +60,15 @@ FILE_PLACEHOLDER = "{file}"
 READ_TIMEOUT = 10.0
 READ_MAX_BYTES = 1024 * 1024
 
+# Limits for installer and self-updater steps: 60 minutes in all, and 20
+# minutes without any output (not applied when the run has a terminal). A
+# step may set its own.
+STEP_TIMEOUT = 60 * 60.0
+STEP_IDLE_TIMEOUT = 20 * 60.0
+
+# The variable that carries the downloaded file's path into PowerShell.
+INSTALLER_FILE_VAR = "AIUP_INSTALLER_FILE"
+
 # cmd.exe interprets these in a batch file's arguments (CVE-2024-27980 class).
 # platform/proc.resolve_argv refuses them too; checking here lets a provider
 # explain the refusal at plan time instead of failing during the run.
@@ -89,6 +106,39 @@ _SH_DISPATCH = (
     "echo 'aiup: refusing an installer whose first line names neither bash nor sh' >&2\n"
     "exit 1\n"
 )
+
+
+# Windows PowerShell 5.1 writes to a pipe in the console's OEM code page and
+# re-encodes the output of programs it runs the same way, which turns UTF-8
+# arrows and box lines into mojibake. This sets UTF-8 first, runs the file
+# named by AIUP_INSTALLER_FILE with the fixed arguments that follow ``{args}``,
+# and exits the way ``-File`` would: the script's own ``exit N``, 1 for a
+# terminating error, else 0. One line, single quotes only, so the Windows
+# command line needs no escaping. ``{args}`` holds only ``_ps_literal`` text.
+_PS_PRELUDE = (
+    "$utf8 = New-Object System.Text.UTF8Encoding $false; "
+    "try { [Console]::OutputEncoding = $utf8 } catch { }; "
+    "$OutputEncoding = $utf8; "
+    "$global:LASTEXITCODE = 0; "
+    "try { & $env:" + INSTALLER_FILE_VAR + "{args}; $ok = $?; $code = $LASTEXITCODE } "
+    "catch { [Console]::Error.WriteLine($_.ToString()); exit 1 }; "
+    "if (-not $ok -and $code -is [int] -and $code -ne 0) { exit $code }; "
+    "exit 0"
+)
+_PS_SWITCH = re.compile(r"^-[A-Za-z][A-Za-z0-9]*$")
+_PS_QUOTES = "'\u2018\u2019\u201a\u201b"
+
+
+def _ps_literal(arg: str) -> str:
+    """One fixed installer argument as PowerShell text: a bare ``-Switch``, else a single-quoted string."""
+    if _PS_SWITCH.match(arg):
+        return arg
+    return "'" + "".join(ch * 2 if ch in _PS_QUOTES else ch for ch in arg) + "'"
+
+
+def powershell_installer_code(args: Sequence[str]) -> str:
+    """The ``-Command`` text that runs the downloaded installer with ``args``."""
+    return _PS_PRELUDE.replace("{args}", "".join(" " + _ps_literal(arg) for arg in args))
 
 
 # ----- shared helpers ---------------------------------------------------------
@@ -356,19 +406,23 @@ def script_step(ctx: "Context", url: str, label: str, on_fail: str = "stop") -> 
     """The download-then-run step for one install script, or None when refused.
 
     The script's own arguments from ``_SCRIPT_ARGS`` follow the file path.
+    On Windows the engine puts the file path in ``AIUP_INSTALLER_FILE``.
     """
     os_label = os_name(ctx)
     if not script_url_ok(os_label, url):
         return None
     extra = _SCRIPT_ARGS.get(url, ())
+    env: Mapping[str, str] = {}
     if os_label == "windows":
         argv: Tuple[str, ...] = (
             windows_powershell(ctx), "-NoProfile", "-NonInteractive",
-            "-ExecutionPolicy", "Bypass", "-File", FILE_PLACEHOLDER,
-        ) + extra
+            "-ExecutionPolicy", "Bypass", "-Command", powershell_installer_code(extra),
+        )
+        env = {INSTALLER_FILE_VAR: FILE_PLACEHOLDER}
     else:
         argv = ("sh", "-c", _SH_DISPATCH, "aiup-installer", FILE_PLACEHOLDER) + extra
-    return Step(argv=argv, label=label, download=url, timeout=None, on_fail=on_fail)
+    return Step(argv=argv, label=label, download=url, env=env, timeout=STEP_TIMEOUT,
+                idle_timeout=STEP_IDLE_TIMEOUT, on_fail=on_fail)
 
 
 def script_refused_note(ctx: "Context", url: str) -> str:
@@ -419,6 +473,13 @@ class ScriptProvider(Provider):
 
     def owns(self, ctx: "Context", path: str) -> Optional[Ownership]:
         return None
+
+    def after_change(self, ctx: "Context", target: Target, installed: Installed,
+                     op: str = "update") -> Tuple[str, Tuple[Step, ...]]:
+        """Engine hook after a working install or update: PATH and shadowing notes."""
+        from aiup.providers.vendor import after_change
+
+        return after_change(ctx, target, installed, op)
 
     def _run_script(self, ctx: "Context", target: Target, op: str) -> Action:
         url = target.install_script or target.package

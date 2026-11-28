@@ -19,6 +19,13 @@ root-owned folder is never updated with sudo: the note points at
 
 Each update reads the new release's ``engines.node`` and refuses with a clear
 message when the Node that would run it is too old.
+
+Only registry packages are updated. A global that is a link (``npm link``,
+``npm install -g ./folder``) or whose package.json says it came from a
+folder, a tarball or git is left out of a plain run and never replaced with
+the registry package of the same name. npm 7 and newer record no source in
+package.json; for those, an update first checks that the registry publishes
+the installed version.
 """
 
 from __future__ import annotations
@@ -35,7 +42,7 @@ from aiup import paths
 from aiup.engine.cache import read_json, read_text_bounded
 from aiup.engine.net import clean_version
 from aiup.model import Action, Installed, Latest, Ownership, PackageRecord, Step, Target
-from aiup.providers.base import Provider
+from aiup.providers.base import Provider, local_spec
 from aiup.providers.script import (
     ALL_OSES, aiup_config, batch_args_safe, empty_action, env_dir as _env_dir, env_of, home, is_windows, os_name,
     path_inside, path_setup_step, read_command, real_path, tool_id, version_token, which,
@@ -183,6 +190,64 @@ def _path_npm_prefix(ctx: "Context") -> Optional[Path]:
 
 def _package_dir(install: NodeInstall, package: str) -> Path:
     return install.node_modules.joinpath(*package.split("/"))
+
+
+REGISTRY, LOCAL, UNKNOWN = "registry", "local", "unknown"
+LOCAL_NOTE = ("{} is linked or was installed from a folder, a tarball or git, not from the npm registry. "
+              "aiup leaves it alone; update it the way you installed it.")
+
+
+def _linked(folder: Path) -> bool:
+    """True when the package folder is a symlink or a Windows junction (``npm link``)."""
+    try:
+        if folder.is_symlink():
+            return True
+        return os.path.normcase(real_path(str(folder))) != os.path.normcase(
+            os.path.join(real_path(str(folder.parent)), folder.name))
+    except (OSError, ValueError):
+        return False
+
+
+def install_source(install: NodeInstall, package: str) -> str:
+    """Where a global came from: :data:`REGISTRY`, :data:`LOCAL`, or :data:`UNKNOWN`.
+
+    A link is local. Older npm writes ``_resolved`` and ``_integrity`` into
+    package.json: a registry tarball URL is the registry, anything else
+    (``file:``, ``link:``, git, a path, another URL) is local. npm 7 and newer
+    write neither, so their globals are unknown.
+    """
+    folder = _package_dir(install, package)
+    if _linked(folder):
+        return LOCAL
+    data = package_json(install, package)
+    if data is None:
+        return UNKNOWN
+    resolved = data.get("_resolved")
+    if isinstance(resolved, str) and resolved.strip():
+        value = resolved.strip()
+        if re.match(r"^https?://", value, re.IGNORECASE) and "/-/" in value:
+            return REGISTRY
+        return LOCAL
+    origin = data.get("_from")
+    if isinstance(origin, str) and origin.strip():
+        text = origin.strip()
+        at = text.find("@", 1)
+        # "name@spec" (also "@scope/name@spec"); a bare spec or URL is checked whole.
+        spec = text[at + 1:] if at > 0 and ":" not in text[:at] else text
+        if local_spec(spec):
+            return LOCAL
+    integrity = data.get("_integrity")
+    if isinstance(integrity, str) and integrity.strip():
+        return REGISTRY
+    return UNKNOWN
+
+
+def registry_has(ctx: "Context", package: str, version: str, timeout: float) -> bool:
+    """True when the npm registry publishes ``package`` at ``version``."""
+    if not version or not _SAFE_VERSION.match(version):
+        return False
+    meta = ctx.net.npm_metadata(package, version, timeout)
+    return isinstance(meta, dict) and meta.get("name") == package and clean_version(meta.get("version")) == version
 
 
 def package_json(install: NodeInstall, package: str) -> Optional[Dict[str, object]]:
@@ -592,6 +657,15 @@ class NpmProvider(Provider):
                                 + "). aiup never runs sudo npm. Run aiup channel " + tool_id(ctx, target)
                                 + " npm to move it into aiup's own folder.")
         timeout = float(aiup_config(ctx).available_version_provider_timeout or 10)
+        source = install_source(install, target.package)
+        if source == LOCAL or (source == UNKNOWN and not registry_has(ctx, target.package, copy.version, timeout)):
+            if source == LOCAL:
+                note = LOCAL_NOTE.format(target.package)
+            else:
+                note = ("aiup could not find {} {} on the npm registry, so it may come from a folder, a tarball or "
+                        "git. aiup leaves it alone; update it the way you installed it.").format(
+                            target.package, copy.version or "(no version)")
+            return empty_action(target, "update", note)
         latest = ctx.net.npm_latest(target.package, timeout)
         gate = Gate(True, "")
         if latest and copy.version and version_is_greater(latest, copy.version):
@@ -646,6 +720,27 @@ class NpmProvider(Provider):
                 records.append(PackageRecord(self.name, package, version, scope, True,
                                              (str(_package_dir(install, package)),)))
         return tuple(records)
+
+    def extras(self, ctx: "Context") -> Iterable[PackageRecord]:
+        """Globals a plain run may update: aiup's prefix and the prefix of the npm on PATH.
+
+        That second prefix is the active Node, also under mise, nvm or fnm.
+        Globals of Node versions that are not active are left alone.
+        """
+        prefixes = [str(aiup_install(ctx).prefix)]
+        active = _path_npm_prefix(ctx)
+        if active is not None:
+            prefixes.append(str(active))
+        installs = node_installs(ctx)
+        out: List[PackageRecord] = []
+        for record in self.inventory(ctx):
+            if not record.paths or not any(path_inside(record.paths[0], prefix) for prefix in prefixes):
+                continue
+            install = next((i for i in installs if path_inside(record.paths[0], str(i.node_modules))), None)
+            if install is not None and install_source(install, record.name) == LOCAL:
+                continue  # linked or from a folder, tarball or git: never replaced with the registry package
+            out.append(record)
+        return tuple(out)
 
     def _install_into(self, ctx: "Context", target: Target, install: NodeInstall, op: str,
                       note: str, latest: str = "") -> Action:

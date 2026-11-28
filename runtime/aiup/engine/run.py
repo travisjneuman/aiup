@@ -9,6 +9,13 @@ An update run: plan every tool, ask the one ``settings system`` question when
 a system step needs it, run the main lane in order with parallel lanes beside
 it, clean user-level caches, then show the table (or ``--json``) and the
 "Newer on another channel" hints. What's new prints after ``check`` only, as on macOS.
+A plain run then compares what is installed with the last run's snapshot
+(``engine/seen.py``) and prints one line when something new turned up.
+
+``aiup system`` ends with one reboot line from the distro's own signals
+(``Reboot needed: ...``, ``No reboot needed.`` or a line saying it could not
+tell) and, when known, the services that need a restart. It never reboots or
+restarts anything.
 
 Ctrl-C stops starting work and stops the lanes. The running tool becomes
 ``cancelled``, tools not reached stay ``pending``, the results still print,
@@ -18,12 +25,13 @@ and the exit code is 130. ``aiup resume`` picks them up.
 from __future__ import annotations
 
 import datetime
+import json
 import os
 import signal
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from aiup.errors import AiupError
 from aiup.model import Action, Step, Target
@@ -31,16 +39,24 @@ from aiup.model import Action, Step, Target
 from aiup.engine import cleanup, lanes
 from aiup.engine.channels import channel_hints, channel_label, find_copies, load_choices, print_channel_hints
 from aiup.engine.context import RunLog
-from aiup.engine.execute import Outcome, RunState, execute_job, lock_note, run_steps, skipped_row
+from aiup.engine.execute import (Outcome, RunState, _installed, _moved_up, execute_job, lock_note, run_steps,
+                                 skipped_row)
 from aiup.engine.latest import forget
 from aiup.engine.lanes import Lanes, Sink
 from aiup.engine.plan import PACKAGE_PREFIX, Job, empty_result, installed_ids, plan_jobs
 from aiup.engine.prefs import IdRules, load_preferences
 from aiup.engine.privilege import (NEEDS_TERMINAL, ask_system, elevated_note, needs_question, root_refusal,
                                    shown_command)
-from aiup.engine.report import INTERRUPTED_NOTE, Progress, Report, Row, logs_dir, open_report, row_for
+from aiup.engine.report import (INTERRUPTED_NOTE, RUN_SCHEMA, Progress, Report, Row, logs_dir, open_report,
+                                row_for)
 
 from aiup.providers.base import Provider
+
+try:
+    from aiup.redact import redact
+except ImportError:  # an older runtime without the redaction rules
+    def redact(text: str) -> str:
+        return text
 
 if TYPE_CHECKING:
     from aiup.catalog.loader import Catalog
@@ -117,7 +133,7 @@ def run(ctx: "Context", catalog: "Catalog", request: RunRequest) -> int:
         except BaseException:
             report.close()
             raise
-    return _finish(state, jobs, request)
+    return _finish(state, jobs, request, catalog)
 
 
 def _refuse_root(ctx: "Context") -> None:
@@ -251,8 +267,8 @@ def _finish_lanes(state: RunState, lane_set: Lanes) -> None:
         state.report.record(row)
 
 
-def _finish(state: RunState, jobs: Sequence[Job], request: RunRequest) -> int:
-    """Cleanup, the report, hints and the exit code."""
+def _finish(state: RunState, jobs: Sequence[Job], request: RunRequest, catalog: "Catalog") -> int:
+    """Cleanup, the report, what is new since the last run, hints and the exit code."""
     ctx, report = state.ctx, state.report
     freed = 0
     try:
@@ -261,13 +277,20 @@ def _finish(state: RunState, jobs: Sequence[Job], request: RunRequest) -> int:
         state.cancel.set()
     report.interrupted = state.interrupted
     report.close()
+    changes = _since_last_run(state, catalog, request)
     if ctx.json_output:
-        report.print_json()
+        doc = report.json_document()
+        if changes is not None:
+            doc["since_last_run"] = changes
+        _print_document(ctx, doc)
     else:
         report.print_table(request.show_unchanged)
         line = cleanup.freed_line(freed)
         if line:
             ctx.say(line)
+        new = changes.get("new") if changes is not None else None
+        if isinstance(new, list) and new:
+            ctx.say("  {} new since the last run: aiup coverage --new".format(len(new)))
     if not state.interrupted and not ctx.json_output:
         _hints(ctx, jobs)
     if state.interrupted:
@@ -277,6 +300,39 @@ def _finish(state: RunState, jobs: Sequence[Job], request: RunRequest) -> int:
         sys.stderr.write("\nFailed tools: " + " ".join(failed) + "\n")
         return EXIT_FAILED
     return EXIT_OK
+
+
+def _print_document(ctx: "Context", doc: Dict[str, object]) -> None:
+    """Write a JSON document where ``Report.print_json`` would (the real stdout in --json mode)."""
+    stream = ctx.json_out or sys.stdout
+    json.dump(doc, stream, indent=2)
+    stream.write("\n")
+    stream.flush()
+
+
+def _since_last_run(state: RunState, catalog: "Catalog", request: RunRequest) -> Optional[Dict[str, object]]:
+    """New and gone ids since the last plain run, then save this run's snapshot.
+
+    Plain runs only, and never after Ctrl-C or with --dry-run. None when it
+    was not read. Nothing is sent anywhere. It is best effort: any error in
+    reading, comparing or saving is left out quietly, so it can never hide a
+    finished run's report or change its exit code.
+    """
+    ctx = state.ctx
+    if request.tools or not request.installed_only or state.interrupted or ctx.dry_run:
+        return None
+    try:
+        from aiup.engine import seen
+
+        now = seen.current(ctx, catalog)
+        found = seen.diff(ctx, now.ids)
+        seen.save(ctx, now.ids)
+    except KeyboardInterrupt:
+        return None
+    except Exception:  # noqa: BLE001  best effort, see above
+        return None
+    new, gone = found if found is not None else ([], [])
+    return {"first": found is None, "new": new, "gone": gone}
 
 
 def _hints(ctx: "Context", jobs: Sequence[Job]) -> None:
@@ -340,21 +396,36 @@ def system_actions(ctx: "Context") -> List[Tuple["Provider", Action]]:
     return found
 
 
+def _system_stop(ctx: "Context", code: int, note: str) -> int:
+    """End ``aiup system`` before it ran anything: the note, and with --json a small run document.
+
+    The note goes to stderr as always. With --json, stdout still gets one
+    document in the run shape (no tools, ``reboot`` null) with the exit code
+    and the note, so a pipe always gets JSON.
+    """
+    ctx.say("  " + note)
+    if ctx.json_output:
+        _print_document(ctx, {
+            "schema": RUN_SCHEMA, "mode": "update", "platform": ctx.os_name, "duration": 0,
+            "interrupted": False, "counts": {}, "tools": [], "exit_code": code, "note": note,
+            "reboot": None,
+        })
+    return code
+
+
 def run_system(ctx: "Context") -> int:
     """``aiup system``: each system manager's full upgrade, after one [y/N] question."""
     _refuse_root(ctx)
     actions = system_actions(ctx)
     if not actions:
-        ctx.say("  No system package manager with a full upgrade was found here.")
-        return EXIT_OK
+        return _system_stop(ctx, EXIT_OK, "No system package manager with a full upgrade was found here.")
     commands = [shown_command(step, provider, ctx) for provider, action in actions for step in action.steps]
-    if commands and ctx.settings.system != "auto" and not ctx.dry_run:
+    # --yes (and aiup fleet system, which sends it) sets system_approved first.
+    if commands and ctx.settings.system != "auto" and not ctx.dry_run and ctx.system_approved is not True:
         if not ctx.interactive:
-            ctx.say("  aiup system " + NEEDS_TERMINAL + ".")
-            return EXIT_FAILED
+            return _system_stop(ctx, EXIT_FAILED, "aiup system " + NEEDS_TERMINAL + ".")
         if not ask_system(ctx, commands, ("This runs a full system upgrade.",), heading="aiup system runs:"):
-            ctx.say("  Nothing changed.")
-            return EXIT_OK
+            return _system_stop(ctx, EXIT_OK, "Nothing changed.")
     ctx.system_approved = True
     report = open_report(ctx, "update")
     rows = [_system_row(provider) for provider, _ in actions]
@@ -372,11 +443,18 @@ def run_system(ctx: "Context") -> int:
     report.interrupted = state.interrupted
     report.close()
     upgraded = [provider for provider, _ in actions if _ran(report, provider)]
+    started = any(row.result in ("updated", "failed", "cancelled") for row in report.rows.values())
+    reboot = reboot_status(ctx) if started and not ctx.dry_run else None
     if ctx.json_output:
-        report.print_json()
+        doc = report.json_document()
+        doc["reboot"] = reboot
+        _print_document(ctx, doc)
     else:
         report.print_table(True)
     _system_notices(ctx, upgraded)
+    # Not indented: aiup fleet system looks for a line that starts with "Reboot needed".
+    for line in reboot_lines(reboot):
+        ctx.say(line)
     if state.interrupted:
         return EXIT_INTERRUPTED
     return EXIT_FAILED if any(r.result == "failed" for r in report.rows.values()) else EXIT_OK
@@ -452,6 +530,72 @@ def _system_notices(ctx: "Context", providers: Sequence["Provider"]) -> None:
         for line in lines:
             if line:
                 ctx.say("  " + str(line))
+
+
+SERVICES_SHOWN = 12
+
+
+def reboot_status(ctx: "Context") -> Optional[Dict[str, object]]:
+    """``{"needed": True|False|None, "reason": str, "services": [...]}`` from every system manager here.
+
+    Each manager with a ``reboot_status`` method answers from its distro's
+    own signals, read only. ``needed`` is None when none could tell. None
+    when no manager here has a check (Windows, or no distro manager).
+    """
+    checked = False
+    needed: List[str] = []
+    unsure: List[str] = []
+    services: List[str] = []
+    for provider in ctx.providers():
+        check = getattr(provider, "reboot_status", None)
+        if check is None:
+            continue
+        try:
+            answer = check(ctx)
+        except (NotImplementedError, OSError, ValueError, AiupError):
+            continue
+        if answer is None:
+            continue
+        flag, reason, names = answer
+        checked = True
+        if flag is True:
+            needed.append(reason)
+        elif flag is None:
+            unsure.append(reason)
+        for name in names:
+            if name not in services:
+                services.append(name)
+    if not checked:
+        return None
+    if needed:
+        return {"needed": True, "reason": "; ".join(r for r in needed if r), "services": services}
+    if unsure:
+        return {"needed": None, "reason": "; ".join(r for r in unsure if r), "services": services}
+    return {"needed": False, "reason": "", "services": services}
+
+
+def reboot_lines(status: Optional[Dict[str, object]]) -> List[str]:
+    """The reboot line (always exactly one when checked), then the services line when there are any.
+
+    ``aiup fleet system`` looks for a line that starts with ``Reboot needed``.
+    """
+    if status is None:
+        return []
+    reason = str(status.get("reason") or "").rstrip(".")
+    needed = status.get("needed")
+    if needed is True:
+        lines = ["Reboot needed: " + (reason or "the system says so") + "."]
+    elif needed is None:
+        lines = ["Could not tell if a reboot is needed: " + (reason or "no signal to read") + "."]
+    else:
+        lines = ["No reboot needed."]
+    raw = status.get("services")
+    names = [str(name) for name in raw] if isinstance(raw, list) else []
+    if names:
+        shown = ", ".join(names[:SERVICES_SHOWN])
+        more = " and {} more".format(len(names) - SERVICES_SHOWN) if len(names) > SERVICES_SHOWN else ""
+        lines.append("Services to restart: " + shown + more + ". aiup restarts none of them.")
+    return lines
 
 
 # ----- aiup remove TOOL ... -------------------------------------------------------------
@@ -600,10 +744,11 @@ _DONE = {"remove": ("Removed", "Would remove", "not removed"),
 
 
 def _run_action(state: RunState, label: str, provider: "Provider", action: Action, op: str, sink: Sink,
-                tool: str = "") -> bool:
+                tool: str = "", version_check: Optional[Callable[[], str]] = None) -> bool:
     """One prepared action: the provider's lock, then its steps. True when it finished.
 
     ``label`` is what the lines show; ``tool`` (default ``label``) names it in the log and deferred notes.
+    ``version_check`` is execute's re-check after a failed step (an install that got there anyway).
     """
     ctx = state.ctx
     done, would, failed = _DONE.get(op, ("Done", "Would run", "not changed"))
@@ -616,9 +761,10 @@ def _run_action(state: RunState, label: str, provider: "Provider", action: Actio
     if held:
         ctx.say("  " + label + ": " + failed + ": " + held)
         return False
-    sink.log.write("========== " + op.upper() + " START: " + label + " ==========")
-    outcome = run_steps(state, tool or label, provider, action.steps, op, True, sink, False)
-    sink.log.write("========== " + op.upper() + " DONE: " + label + " ==========")
+    sink.log.write(redact("========== " + op.upper() + " START: " + label + " =========="))
+    outcome = run_steps(state, tool or label, provider, action.steps, op, True, sink, False,
+                        version_check=version_check)
+    sink.log.write(redact("========== " + op.upper() + " DONE: " + label + " =========="))
     if outcome.result == "ok":
         notes = " · ".join(part for part in (action.note, outcome.note) if part)
         ctx.say("  " + (would if ctx.dry_run else done) + " " + label + " with " + where
@@ -669,12 +815,16 @@ def _install_one(state: RunState, manager: str, name: str, sink: Sink) -> bool:
     if provider is None:
         ctx.say("  " + name + ": " + where + " is not available here")
         return False
+    target = Target(channel=manager, package=name)
     try:
-        action = provider.install(ctx, Target(channel=manager, package=name))
+        action = provider.install(ctx, target)
     except (NotImplementedError, OSError, ValueError) as exc:
         ctx.say("  " + name + ": could not install with " + where + ": " + str(exc)[:160])
         return False
-    return _run_action(state, name, provider, action, "install", sink, PACKAGE_PREFIX + manager + ":" + name)
+    # Same re-check as a run: a manager that exits non-zero after installing still counts.
+    check = _moved_up(ctx, provider, target, "install", _installed(ctx, provider, target))
+    return _run_action(state, name, provider, action, "install", sink, PACKAGE_PREFIX + manager + ":" + name,
+                       version_check=check)
 
 
 def _named_log(ctx: "Context", name: str, title: str) -> Path:

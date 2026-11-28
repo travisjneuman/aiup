@@ -81,12 +81,13 @@ class Step:
     label: str                   # shown in progress and logs
     privilege: str = "none"      # one of PRIVILEGES below; "helper-sudo": the command runs sudo itself (AUR helper)
     interactive: bool = False    # needs the terminal (sudo prompt, AUR review)
-    env: Mapping[str, str] = field(default_factory=dict)
-    timeout: Optional[float] = None
+    env: Mapping[str, str] = field(default_factory=dict)   # values equal to "{file}" get the downloaded file's path
+    timeout: Optional[float] = None   # seconds before the step's whole process tree is stopped
     ok_codes: Tuple[int, ...] = (0,)
     download: str = ""           # script steps: URL the engine downloads first; argv gets the file path as {file}
     on_fail: str = "stop"        # "stop" | "next": on failure run the next step; on success skip exactly the next step
     confirm: str = ""            # a yes/no question the engine asks first ("Add and trust tap X?"); default no
+    idle_timeout: Optional[float] = None   # seconds without output before the tree is stopped (not for interactive steps or runs with a terminal)
 
 
 @dataclass(frozen=True)

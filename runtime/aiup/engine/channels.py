@@ -53,6 +53,8 @@ CHANNEL_LABELS: Mapping[str, str] = {
     "winget": "winget", "scoop": "Scoop", "choco": "Chocolatey", "appx": "Microsoft Store",
     "npm": "npm", "pnpm": "pnpm", "bun": "bun", "uv": "uv", "pipx": "pipx",
     "cargo": "cargo", "go": "go", "vendor": "official installer", "script": "install script",
+    "rustup": "rustup", "mise": "mise", "gem": "RubyGems", "vscode-ext": "editor extensions",
+    "fwupd": "firmware (fwupd)",
 }
 
 _METHOD = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")

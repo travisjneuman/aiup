@@ -14,6 +14,15 @@ any step, ``explain_exit`` when a step ends with a non-zero status,
 ``can_provide`` before an install. ``unavailable_reason`` and ``owns_many``
 are for doctor and detection.
 
+Package lanes (design doc section 6.8): ``extras`` lists the packages a plain
+run may update for this manager (the default is ``inventory``), and
+``bulk_update`` returns the steps that upgrade many of them in one command.
+A bulk job's target has the package :data:`BULK_PACKAGE`; a provider that
+offers ``bulk_update`` answers ``installed`` for that target with
+``bulk_installed``. ``bulk_only`` providers have no per-package updates (VS
+Code extensions, firmware); ``report_only`` providers never run a step in a
+plain run.
+
 An action without steps is never a success. Set ``Action.result`` to
 "skipped", "deferred", "self-updated" or "failed" and say why in
 ``Action.note``; without a result an install counts as failed and an update
@@ -26,16 +35,69 @@ its channel. The registry in :mod:`aiup.providers` finds it, or a module-level
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, FrozenSet, Iterable, Mapping, Optional, Sequence, Tuple
+import re
+import threading
+import time
+from typing import TYPE_CHECKING, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, TypeVar
 
 from aiup.model import Action, Installed, Latest, Ownership, PackageRecord, Step, Target
 
 if TYPE_CHECKING:
     from aiup.engine.context import Context
 
-__all__ = ["Action", "Installed", "Latest", "Ownership", "PackageRecord", "Provider", "Step", "Target"]
+__all__ = ["Action", "BULK_PACKAGE", "Installed", "Latest", "Ownership", "PackageRecord", "Provider", "ReadMemo",
+           "Step", "Target", "is_bulk", "local_spec"]
+
+_T = TypeVar("_T")
 
 PROVIDER_SCOPES = ("user", "system", "mixed")
+# The package of a bulk job (``pkg:<manager>:*``): every package of the manager a run updates.
+BULK_PACKAGE = "*"
+
+
+def is_bulk(target: Target) -> bool:
+    """True for the target of a bulk job."""
+    return target.package == BULK_PACKAGE
+
+
+# A Node package spec or resolved location that is not the registry: a folder,
+# a link, a tarball URL or git (npm, pnpm and bun write these).
+_LOCAL_SPEC = re.compile(r"^(?:file:|link:|git[+:@]|github:|gitlab:|bitbucket:|gist:|portal:|workspace:|https?:"
+                         r"|\.\.?[/\\]|~[/\\]|/|\\|[A-Za-z]:[\\/])", re.IGNORECASE)
+
+
+def local_spec(text: str) -> bool:
+    """True for a Node package spec that does not come from the registry (``file:``, ``link:``, git, a path, a URL)."""
+    return bool(_LOCAL_SPEC.match(text.strip()))
+
+
+class ReadMemo:
+    """Reads remembered for a short time, one per key. ``forget`` drops them all.
+
+    A provider keeps one per slow read (``mise ls --json``) and calls
+    ``forget`` from its own ``forget``, which the engine calls after every
+    step that ran.
+    """
+
+    def __init__(self, ttl: float = 60.0) -> None:
+        self._ttl = ttl
+        self._lock = threading.Lock()
+        self._data: Dict[str, Tuple[float, object]] = {}
+
+    def get(self, key: str, read: Callable[[], _T]) -> _T:
+        """The remembered value for ``key``, else ``read()`` (remembered)."""
+        with self._lock:
+            hit = self._data.get(key)
+            if hit is not None and time.monotonic() - hit[0] < self._ttl:
+                return hit[1]  # type: ignore[return-value]
+        value = read()
+        with self._lock:
+            self._data[key] = (time.monotonic(), value)
+        return value
+
+    def forget(self) -> None:
+        with self._lock:
+            self._data.clear()
 
 
 class Provider:
@@ -47,6 +109,9 @@ class Provider:
     lane: str = "main"                  # lane key for parallel runs (section 9.1)
     exclusive: bool = False             # True: runs alone, never beside another lane
     targeted_update: bool = True        # False: one package cannot be updated safely (pacman)
+    bulk_only: bool = False             # True: one bulk job, no per-package updates (section 6.8)
+    report_only: bool = False           # True: a plain run lists updates and never runs a step
+    bulk_label: str = "packages"        # what bulk_installed counts ("3 packages")
 
     def available(self, ctx: "Context") -> bool:
         """True when this channel's manager is present and usable here."""
@@ -134,6 +199,37 @@ class Provider:
         On a status in ``Step.ok_codes`` only the note is used.
         """
         return None
+
+    # ----- package lanes (section 6.8) -------------------------------------------
+
+    def extras(self, ctx: "Context") -> Iterable[PackageRecord]:
+        """Packages a plain run may update for this manager; the default is ``inventory``.
+
+        The engine still keeps only explicit, user-scope rows. npm narrows this
+        to the active Node and aiup's own prefix.
+        """
+        return self.inventory(ctx)
+
+    def bulk_update(self, ctx: "Context", names: Sequence[str], skip: Sequence[str]) -> List[Step]:
+        """Steps that update ``names`` together, or [] when this manager cannot.
+
+        ``names`` are the packages the run updates; ``skip`` are the packages
+        it must leave alone (held, excluded, or owned by a catalog tool or
+        another lane). A provider whose bulk command cannot leave ``skip``
+        alone returns [] when ``skip`` is not empty, and the engine updates
+        each package on its own.
+        """
+        return []
+
+    def bulk_installed(self, ctx: "Context") -> Optional[Installed]:
+        """``installed`` for the bulk target: a count of the packages a run may update."""
+        try:
+            count = sum(1 for record in self.extras(ctx) or () if record.name)
+        except (OSError, ValueError, NotImplementedError):
+            return None
+        if not count:
+            return None
+        return Installed("{} {}".format(count, self.bulk_label), None, "user", self.name)
 
     def supports(self, os_name: str) -> bool:
         """True when this provider runs on ``os_name``."""

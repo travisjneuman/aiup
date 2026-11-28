@@ -1,6 +1,9 @@
 """Bounded HTTPS reads and downloads (design doc sections 6.2, 6.7, 9.1).
 
 - HTTPS only. A redirect to anything else is refused.
+- An installer download must end, after redirects, on its catalog URL's
+  host, a host of the same site, or a host listed for it in
+  ``INSTALLER_REDIRECT_HOSTS`` (``installer_host_ok``).
 - Every read has a size cap (4 MiB by default, as macOS ``AIUP_LIVE_PY``) and
   a time limit; a download has its own cap and a 300 second limit.
 - At most 8 requests at once, and at most 2 to one host.
@@ -26,7 +29,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Mapping, Optional
+from typing import Dict, FrozenSet, Mapping, Optional, Tuple
 
 READ_MAX_BYTES = 4 * 1024 * 1024
 DOWNLOAD_MAX_BYTES = 64 * 1024 * 1024
@@ -44,6 +47,46 @@ _MAIN_COMMIT = re.compile(r"^main@[0-9a-f]{7,40}$")
 
 class NetError(Exception):
     """A download that could not finish (the message says why)."""
+
+
+class HostRefused(NetError):
+    """An installer download ended on a host aiup does not trust for it (the message is the note)."""
+
+
+# Where an installer URL's host may hand the download to, besides itself and
+# hosts of its own site. Keyed by the catalog URL's host. GitHub release
+# assets live on GitHub's download hosts; short links point at raw files.
+# Checked against every catalog script URL's redirects on 2026-11-28; add a
+# row when a catalog host starts handing its installer to another host.
+_GITHUB_RELEASE_HOSTS = ("objects.githubusercontent.com", "release-assets.githubusercontent.com",
+                         "github-releases.githubusercontent.com")
+_RAW = ("raw.githubusercontent.com",)
+INSTALLER_REDIRECT_HOSTS: Mapping[str, Tuple[str, ...]] = {
+    "github.com": _GITHUB_RELEASE_HOSTS,
+    "ollama.com": _GITHUB_RELEASE_HOSTS,
+    "gh.io": _RAW,
+    "aka.ms": _RAW,
+    "langch.in": _RAW,
+    "junie.jetbrains.com": _RAW,
+    "kilo.ai": _RAW,
+    "mistral.ai": _RAW,
+    "unsloth.ai": _RAW,
+    "hf.co": ("huggingface.co",),
+}
+
+# Sites whose subdomains belong to different owners (shared hosting). For
+# these the host must match exactly; "same site" means nothing there.
+_SHARED_SITES: FrozenSet[str] = frozenset({
+    "githubusercontent.com", "github.io", "aliyuncs.com", "googleapis.com", "amazonaws.com",
+    "cloudfront.net", "azureedge.net", "windows.net", "pages.dev", "workers.dev", "r2.dev",
+    "vercel.app", "netlify.app", "fastly.net", "appspot.com", "herokuapp.com",
+    "fly.dev", "gitlab.io", "web.app", "firebaseapp.com", "onrender.com", "deno.dev",
+    "azurewebsites.net", "github.dev", "surge.sh", "glitch.me", "replit.app",
+})
+
+# Second-level labels of country suffixes that are public suffixes themselves
+# (example.co.uk, example.com.au): there the site is the last three labels.
+_SECOND_LEVEL_SUFFIXES: FrozenSet[str] = frozenset({"co", "com", "net", "org", "gov", "edu", "ac"})
 
 
 @dataclass(frozen=True)
@@ -97,6 +140,36 @@ def is_https(url: str) -> bool:
     """True for an https URL with a host."""
     parts = urllib.parse.urlsplit(url)
     return parts.scheme == "https" and bool(parts.hostname)
+
+
+def _site(host: str) -> str:
+    """The registrable part of a host name (``downloads.claude.ai`` -> ``claude.ai``).
+
+    That is the last two labels, or the last three under a two-label public
+    suffix (``get.example.co.uk`` -> ``example.co.uk``).
+    """
+    labels = host.strip(".").split(".")
+    if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _SECOND_LEVEL_SUFFIXES:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:]) if len(labels) >= 2 else host
+
+
+def installer_host_ok(url: str, final_url: str) -> bool:
+    """True when an installer from ``url`` that ended at ``final_url`` may run.
+
+    The final host must be the catalog host, a host of the same site (not on
+    shared hosting), or one listed in ``INSTALLER_REDIRECT_HOSTS`` for it.
+    """
+    start = (urllib.parse.urlsplit(url).hostname or "").lower()
+    end = (urllib.parse.urlsplit(final_url).hostname or "").lower()
+    if not start or not end:
+        return False
+    if end == start:
+        return True
+    site = _site(start)
+    if site not in _SHARED_SITES and _site(end) == site:
+        return True
+    return end in INSTALLER_REDIRECT_HOSTS.get(start, ())
 
 
 class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
@@ -251,12 +324,15 @@ class Net:
     # ----- downloads ---------------------------------------------------------
 
     def download(self, url: str, dest: Path, *, max_bytes: int = DOWNLOAD_MAX_BYTES,
-                 timeout: float = DOWNLOAD_TIMEOUT, retries: int = DOWNLOAD_RETRIES) -> None:
+                 timeout: float = DOWNLOAD_TIMEOUT, retries: int = DOWNLOAD_RETRIES,
+                 pin: bool = False) -> None:
         """Download an https URL into ``dest`` (a new file in a private folder).
 
         Retries ``retries`` times, stops at ``timeout`` seconds overall, and
         refuses an empty or oversized answer (macOS ``run_vendor_installer``).
-        Raises :class:`NetError`.
+        With ``pin`` (installers), an answer that came from a host
+        ``installer_host_ok`` refuses is dropped unwritten and raises
+        :class:`HostRefused` without a retry. Raises :class:`NetError`.
         """
         if not is_https(url):
             raise NetError("refused: installer URL is not https")
@@ -268,6 +344,10 @@ class Net:
                 break
             result = self.fetch(url, max_bytes=max_bytes, timeout=left)
             if result.ok and result.body:
+                if pin and not installer_host_ok(url, result.url):
+                    ended = urllib.parse.urlsplit(result.url).hostname or result.url
+                    raise HostRefused("The installer " + url + " redirected to " + ended
+                                      + ", which aiup does not trust for it; nothing ran.")
                 _write_new(dest, result.body)
                 return
             last = result.error or ("empty answer" if result.ok else "HTTP " + str(result.status))

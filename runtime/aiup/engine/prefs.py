@@ -1,9 +1,13 @@
 """preferences.json, channels.tsv and settings (design doc sections 2.1, 6.5, 7.3, 9.2).
 
 ``preferences.json`` keeps the macOS format: ``excluded``, ``holds``,
-``groups``, ``cleanup``, ``welcomed``. This runtime adds two keys, ``system``
-(report | ask | auto) and ``aur`` (review | trust). Keys this runtime does not
-know are kept as they are when the file is written.
+``groups``, ``cleanup``, ``welcomed``. This runtime adds three keys, ``system``
+(report | ask | auto), ``aur`` (review | trust) and ``extras`` (one
+``manager: auto | report | off`` pair per package lane that differs from its
+default, design doc section 6.8). Keys this runtime does not know are kept as
+they are when the file is written. An ``extras`` lane or setting this
+runtime does not know (from a newer aiup) is ignored, never an error, and
+kept in the file.
 
 ``channels.tsv`` holds one ``tool<TAB>channel`` pick per line and the policy
 as ``*<TAB>policy`` (macOS ``channels_load`` / ``channels_write``).
@@ -38,12 +42,43 @@ PACKAGE_ID = re.compile(r"pkg:[a-z0-9][a-z0-9-]*:[A-Za-z0-9@+._/:-]+")
 TOOL_ID = re.compile(r"[a-z0-9][a-z0-9-]*")
 
 SYSTEM_SETTINGS = ("report", "ask", "auto")
+EXTRAS_SETTINGS = ("auto", "report", "off")
 AUR_SETTINGS = ("review", "trust")
 CLEANUP_SETTINGS = ("auto", "review")
 
 COMMON_POLICIES = ("newest", "keep")
 LINUX_POLICIES = ("system", "pacman", "aur", "apt", "dnf", "zypper", "brew", "flatpak", "snap", "nix")
 WINDOWS_POLICIES = ("system", "winget", "scoop", "choco")
+
+# Package lanes a plain run looks at, with their defaults (section 6.8), in run
+# order: toolchains first, so cargo and npm see the new rustup and mise tools.
+# auto: update; report: list updates only; off: leave the manager alone.
+# System managers are not here: they stay with aiup system (section 7.3).
+_USER_LANES: Tuple[Tuple[str, str], ...] = (
+    ("rustup", "auto"), ("mise", "auto"),
+    ("npm", "auto"), ("pnpm", "auto"), ("bun", "auto"),
+    ("uv", "auto"), ("pipx", "auto"), ("cargo", "auto"), ("go", "auto"), ("gem", "auto"),
+    ("vscode-ext", "auto"),
+)
+EXTRAS_DEFAULTS: Mapping[str, Tuple[Tuple[str, str], ...]] = {
+    "linux": (("brew", "auto"),) + _USER_LANES + (("fwupd", "report"),),
+    "windows": (("scoop", "auto"),) + _USER_LANES,
+}
+# Lanes that can never be auto (firmware: aiup only reports it).
+REPORT_ONLY_LANES = frozenset({"fwupd"})
+# Every lane on any OS: a preferences file may come from another computer.
+ALL_LANES = frozenset(name for lanes in EXTRAS_DEFAULTS.values() for name, _ in lanes)
+BULK_ID = re.compile(r"pkg:([a-z0-9][a-z0-9-]*):\*")
+
+
+def extras_lanes(os_name: str) -> Tuple[str, ...]:
+    """The package lanes on this OS, in run order."""
+    return tuple(name for name, _ in EXTRAS_DEFAULTS.get(os_name, ()))
+
+
+def extras_default(os_name: str, manager: str) -> str:
+    """A lane's default setting, or "" when ``manager`` is not a lane on this OS."""
+    return dict(EXTRAS_DEFAULTS.get(os_name, ())).get(manager, "")
 
 
 class PreferencesError(AiupError):
@@ -60,6 +95,22 @@ class Settings:
     system: str = "ask"      # 7.3: report | ask | auto
     aur: str = "review"      # 7.2: review | trust
     cleanup: str = "auto"    # stored for portability; no effect here
+    extras: Mapping[str, str] = field(default_factory=dict)   # 6.8: lane -> auto | report | off, non-defaults only
+
+    def extras_mode(self, os_name: str, manager: str) -> str:
+        """auto, report or off for one lane; "off" for a manager that is not a lane here."""
+        return lane_mode(self.extras, os_name, manager)
+
+
+def lane_mode(extras: Mapping[str, str], os_name: str, manager: str) -> str:
+    """The setting of one package lane: the stored value, else its default; "off" when not a lane."""
+    default = extras_default(os_name, manager)
+    if not default:
+        return "off"
+    value = extras.get(manager, default)
+    if value not in EXTRAS_SETTINGS or (value == "auto" and manager in REPORT_ONLY_LANES):
+        return default
+    return value
 
 
 @dataclass
@@ -73,11 +124,13 @@ class Preferences:
     welcomed: bool = False
     system: str = "ask"
     aur: str = "review"
+    extras: Dict[str, str] = field(default_factory=dict)
     extra: Dict[str, object] = field(default_factory=dict)
+    extras_unknown: Dict[str, object] = field(default_factory=dict)   # lanes or settings from a newer aiup, kept
 
     def settings(self) -> Settings:
         """The settings part."""
-        return Settings(system=self.system, aur=self.aur, cleanup=self.cleanup)
+        return Settings(system=self.system, aur=self.aur, cleanup=self.cleanup, extras=dict(self.extras))
 
     def to_json(self) -> Dict[str, object]:
         """The document written to disk (unknown keys kept)."""
@@ -91,6 +144,12 @@ class Preferences:
             data["system"] = self.system
         if self.aur != "review":
             data["aur"] = self.aur
+        lanes: Dict[str, object] = {k: v for k, v in self.extras_unknown.items() if k not in self.extras}
+        lanes.update(self.extras)
+        if lanes:
+            data["extras"] = dict(sorted(lanes.items()))
+        else:
+            data.pop("extras", None)
         return data
 
 
@@ -171,13 +230,34 @@ def _parse(data: object, ids: IdRules) -> Preferences:
     cleanup = _choice(data, "cleanup", CLEANUP_SETTINGS, "auto", "Invalid cleanup setting")
     system = _choice(data, "system", SYSTEM_SETTINGS, "ask", "Invalid system setting")
     aur = _choice(data, "aur", AUR_SETTINGS, "review", "Invalid aur setting")
+    raw_extras = data.get("extras", {})
+    extras = valid_extras(raw_extras)
     known = {"excluded", "holds", "groups", "cleanup", "welcomed", "system", "aur"}
+    rest = {k: v for k, v in data.items() if k not in known and k != "extras"}
+    unknown: Dict[str, object] = {}
+    if isinstance(raw_extras, dict):
+        unknown = {str(k): v for k, v in raw_extras.items() if str(k) not in extras}
     return Preferences(
         excluded=list(excluded), holds={str(k): str(v) for k, v in holds.items()},
         groups={str(k): list(v) for k, v in groups.items()}, cleanup=cleanup,
         welcomed=data.get("welcomed") is True, system=system, aur=aur,
-        extra={k: v for k, v in data.items() if k not in known},
+        extras=extras, extra=rest, extras_unknown=unknown,
     )
+
+
+def valid_extras(value: object) -> Dict[str, str]:
+    """The ``extras`` pairs this runtime knows: a lane on any OS and one of auto, report, off.
+
+    Anything else (a lane or setting from a newer aiup, a wrong type) is
+    dropped without an error, so a newer aiup's file never stops this one.
+    ``auto`` for a report-only lane is dropped too.
+    """
+    if not isinstance(value, dict):
+        return {}
+    return {k: v for k, v in value.items()
+            if isinstance(k, str) and k in ALL_LANES and isinstance(v, str) and v in EXTRAS_SETTINGS
+            and not (v == "auto" and k in REPORT_ONLY_LANES)}
+
 
 
 def _choice(data: Mapping[str, object], key: str, allowed: Tuple[str, ...], default: str, error: str) -> str:
@@ -215,7 +295,8 @@ def read_settings(dirs: Dirs) -> Settings:
         return str(value) if value in allowed else default
     return Settings(system=pick("system", SYSTEM_SETTINGS, "ask"),
                     aur=pick("aur", AUR_SETTINGS, "review"),
-                    cleanup=pick("cleanup", CLEANUP_SETTINGS, "auto"))
+                    cleanup=pick("cleanup", CLEANUP_SETTINGS, "auto"),
+                    extras=valid_extras(data.get("extras")))
 
 
 # ----- writing -----------------------------------------------------------------
@@ -292,6 +373,10 @@ def unhold(prefs: Preferences, ids: IdRules, tool: str) -> None:
 
 
 def _require_id(ids: IdRules, tool: str) -> None:
+    lane = BULK_ID.fullmatch(tool)
+    if lane is not None:
+        raise PreferencesError("{} is a whole package lane, not one package. Use aiup settings extras {} off "
+                               "to skip that lane.".format(tool, lane.group(1)))
     if not ids.valid(tool):
         raise PreferencesError("Use a catalog ID or a pkg:<manager>:<name> package ID")
 
@@ -315,8 +400,27 @@ def group_tools(prefs: Preferences, name: str) -> List[str]:
     return list(prefs.groups[name])
 
 
+def set_extras(prefs: Preferences, manager: str, value: str, os_name: str) -> None:
+    """``aiup settings extras MANAGER auto|report|off``. The default is stored as no entry."""
+    default = extras_default(os_name, manager)
+    if not default:
+        raise PreferencesError("Unknown package manager: {}. Choose one of: {}".format(
+            manager, ", ".join(extras_lanes(os_name)) or "none on this system"))
+    if value not in EXTRAS_SETTINGS:
+        raise PreferencesError("Choose auto, report or off")
+    if value == "auto" and manager in REPORT_ONLY_LANES:
+        raise PreferencesError("aiup only reports " + manager + " updates. Choose report or off")
+    extras = dict(prefs.extras)
+    if value == default:
+        extras.pop(manager, None)
+    else:
+        extras[manager] = value
+    prefs.extras = extras
+    prefs.extras_unknown.pop(manager, None)   # your choice replaces a newer aiup's setting for this lane
+
+
 def set_setting(prefs: Preferences, key: str, value: str, os_name: str) -> None:
-    """``aiup settings KEY VALUE`` for cleanup, system and aur."""
+    """``aiup settings KEY VALUE`` for cleanup, system and aur (extras: :func:`set_extras`)."""
     if key == "cleanup":
         if value not in CLEANUP_SETTINGS:
             raise PreferencesError("Choose auto or review")
@@ -339,8 +443,8 @@ def merge(prefs: Preferences, ids: IdRules, incoming: object) -> None:
     """``aiup import``: add another computer's preferences to these.
 
     Exclusions are added, a later hold date wins, a group of the same name is
-    replaced, and cleanup, system and aur are taken from the file when valid
-    (macOS ``preferences merge``). Unknown ids are skipped.
+    replaced, and cleanup, system, aur and each extras lane are taken from the
+    file when valid (macOS ``preferences merge``). Unknown ids are skipped.
     """
     if not isinstance(incoming, dict):
         raise PreferencesError("Invalid imported preferences")
@@ -368,6 +472,13 @@ def merge(prefs: Preferences, ids: IdRules, incoming: object) -> None:
         prefs.system = str(incoming["system"])
     if incoming.get("aur") in AUR_SETTINGS:
         prefs.aur = str(incoming["aur"])
+    lanes = valid_extras(incoming.get("extras"))   # lanes or settings this aiup does not know are skipped
+    if lanes:
+        merged = dict(prefs.extras)
+        merged.update(lanes)
+        prefs.extras = merged
+        for lane in lanes:
+            prefs.extras_unknown.pop(lane, None)
 
 
 def mark_welcomed(prefs: Preferences) -> None:

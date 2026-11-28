@@ -85,6 +85,8 @@ class Args:
     details: bool = False              # doctor --details
     always: bool = False               # notify --always
     all_rows: bool = False             # coverage --all, plan --all
+    new_only: bool = False             # coverage --new
+    assume_yes: bool = False           # system --yes
     apply: bool = False                # cleanup --apply (macOS only)
     catalog_format: str = "json"       # catalog --json|--markdown
     platform: str = ""                 # catalog --platform linux|windows|all
@@ -92,6 +94,8 @@ class Args:
     inventory_mode: str = "json"       # inventory: json|plain
     policy: Optional[str] = None       # channel --policy [VALUE]: "" when no value
     fleet_add: bool = False            # fleet discover --add
+    fleet_all_owners: bool = False     # fleet discover --all-owners
+    fleet_system: bool = False         # fleet --system: update, then aiup system
     # Filled in by main().
     os_name: str = ""
     config: Optional[Config] = None
@@ -172,9 +176,11 @@ def _check_flag_values(args: Args) -> None:
         raise UsageError("--platform works with aiup catalog")
     if args.platform and args.platform not in PLATFORMS:
         raise UsageError("unknown platform '{}' (linux, windows or all)".format(args.platform))
-    if args.json and args.command not in _JSON_RUNS + _JSON_FORMATS:
+    if args.json and args.command not in _JSON_RUNS + _JSON_FORMATS + ("system",):
         if not (args.command == "group" and args.subcommand in ("run", "check")):
-            raise UsageError("--json works with update runs and aiup check")
+            if not (args.command == "coverage" and args.new_only):
+                raise UsageError("--json works with update runs, aiup check, aiup system "
+                                 "and aiup coverage --new")
 
 
 def check_category(args: Args, catalog: "Catalog") -> None:
@@ -253,12 +259,17 @@ def _parse_group(args: Args, words: List[str]) -> None:
 def _parse_settings(args: Args, words: List[str]) -> None:
     linux = args.os_name == "linux"
     usage = ("aiup settings [cleanup auto|review | system report|ask|auto"
-             + (" | aur review|trust]" if linux else "]"))
+             + (" | aur review|trust" if linux else "")
+             + " | extras [MANAGER auto|report|off]]")
     _take_options(words, (), "settings")
     if not words:
         return
     sub = words.pop(0)
     args.subcommand = sub
+    if sub == "extras":
+        # The manager names and modes are checked in engine.prefs.set_extras.
+        _expect(len(words) in (0, 2), "aiup settings extras [MANAGER auto|report|off]")
+        return
     choices = {"cleanup": CLEANUP_SETTINGS, "system": SYSTEM_SETTINGS, "aur": AUR_SETTINGS}.get(sub)
     if choices is None:
         raise UsageError("expected: " + usage)
@@ -310,10 +321,10 @@ def _parse_cleanup(args: Args, words: List[str]) -> None:
 
 
 def _parse_fleet(args: Args, words: List[str]) -> None:
-    """aiup fleet [COMMAND] | list | add HOST... | remove HOST... | discover [--add]."""
+    """aiup fleet [COMMAND] [--system] | list | add HOST... | remove HOST... | discover [--add] [--all-owners]."""
     from aiup.commands.fleet import FLEET_USAGE, LIST_COMMANDS, RUN_COMMANDS
 
-    found = _take_options(words, ("--add",), "fleet")
+    found = _take_options(words, ("--add", "--all-owners", "--system"), "fleet")
     sub = words.pop(0) if words else "update"
     _expect(sub in RUN_COMMANDS + LIST_COMMANDS, FLEET_USAGE)
     args.subcommand = sub
@@ -324,6 +335,12 @@ def _parse_fleet(args: Args, words: List[str]) -> None:
     if "--add" in found:
         _expect(sub == "discover", "aiup fleet discover --add")
         args.fleet_add = True
+    if "--all-owners" in found:
+        _expect(sub == "discover", "aiup fleet discover --all-owners")
+        args.fleet_all_owners = True
+    if "--system" in found:
+        _expect(sub == "update", "aiup fleet --system (a plain update, then aiup system)")
+        args.fleet_system = True
 
 
 def _parse_list(args: Args, words: List[str]) -> None:
@@ -353,14 +370,14 @@ _SIMPLE_RULES: Dict[str, SimpleRule] = {
     "attention": ((), 0, 0, "aiup attention"),
     "owners": ((), 0, 0, "aiup owners"),
     "duplicates": ((), 0, 0, "aiup duplicates"),
-    "coverage": (("--all",), 0, 0, "aiup coverage [--all]"),
+    "coverage": (("--all", "--new"), 0, 0, "aiup coverage [--all] [--new]"),
     "welcome": ((), 0, 0, "aiup welcome"),
     "preferences": ((), 0, 0, "aiup preferences"),
     "exclude": ((), 1, 1, "aiup exclude TOOL"),
     "include": ((), 1, 1, "aiup include TOOL"),
     "unhold": ((), 1, 1, "aiup unhold TOOL"),
     "hold": ((), 2, 2, "aiup hold TOOL YYYY-MM-DD"),
-    "system": ((), 0, 0, "aiup system"),
+    "system": (("--yes",), 0, 0, "aiup system [--yes]"),
     "export": ((), 0, 1, "aiup export [FILE]"),
     "import": ((), 1, 1, "aiup import FILE"),
     "notify": (("--always",), 0, 0, "aiup notify [--always]"),
@@ -380,6 +397,8 @@ def _parse_simple(args: Args, typed: str, words: List[str]) -> None:
     args.details = "--details" in found
     args.always = "--always" in found
     args.all_rows = "--all" in found
+    args.new_only = "--new" in found
+    args.assume_yes = "--yes" in found
     if typed == "inventory":
         if "--plain" in found and args.json:
             raise UsageError("pick one of --json or --plain")
@@ -471,7 +490,7 @@ Everyday:
   aiup only <tools...>     Update (or install, where supported) just these tools
   aiup install             Pick catalog tools to install
   aiup remove [tools...]   Pick installed tools to uninstall, or name them
-  aiup system              Run {system_cmd}, after asking
+  aiup system [--yes]      Run {system_cmd}, after asking (--yes: without asking)
 
 After a run:
   aiup attention           Problems and next steps in one place
@@ -488,7 +507,8 @@ Understand a tool:
   aiup owners              Installation ownership and update guidance
   aiup duplicates          Active commands and other copies (review only)
   aiup doctor [--details]  Setup checks and installation conflicts; --details keeps the full inventory
-  aiup coverage            Managed coverage and detected-only gaps
+  aiup coverage [--new]    Managed coverage and detected-only gaps; --new lists what
+                           appeared or went away since the last plain run
   aiup welcome             Friendly guide
 
 Preferences:
@@ -501,6 +521,9 @@ Preferences:
   aiup group remove NAME         Remove a group
   aiup settings system report|ask|auto  System package updates in a plain run: list them only,
                                  ask first (default), or run them without asking
+  aiup settings extras [MANAGER auto|report|off]  Package lanes a plain run covers (npm,
+                                 uv, cargo, mise, gem and others): update them (auto), list
+                                 updates only (report), or skip them (off). No MANAGER lists all
 {aur}  aiup settings cleanup auto|review  Stored so exports stay portable; no effect here
   aiup channel [TOOL [CHANNEL]]  Tools with more than one install channel, each channel's
                                  latest version, or pick one: {picks}
@@ -510,11 +533,14 @@ Preferences:
 Other computers and schedules:
   aiup fleet [COMMAND]     Run aiup here and on every computer in your fleet list at once, over SSH.
                            COMMAND is update (default), check, plan, doctor, attention, resume,
-                           retry or version; --dry-run, --force, --verbose pass through
+                           retry, version or system; --dry-run, --force, --verbose pass through
+  aiup fleet --system      A plain update, then aiup system --yes, on each computer. Typing it
+                           is the approval; sudo never prompts, and fleet never reboots
   aiup fleet list          Show the fleet list (one SSH host or alias per line)
   aiup fleet add HOST...   Add SSH hosts or aliases; aiup fleet remove HOST... drops them
   aiup fleet discover      With Tailscale: find tailnet computers that answer aiup version
-                           over SSH and offer to add them (--add adds without asking)
+                           over SSH and offer to add them (--add adds without asking).
+                           Only your own computers; --all-owners lists shared and others' too
   aiup export [FILE]       Save your tools, other packages and preferences as JSON
   aiup import FILE         Show what an export adds here, ask, then install it
   aiup notify [--always]   Check, then show a desktop notification when updates are ready.

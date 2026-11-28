@@ -64,6 +64,8 @@ These are local cache, not a cloud profile.
 
 aiup on Linux and Windows is new, and so far it has run on Arch Linux, Windows 11 and Windows Server 2022. Its scan stays on the machine the same way: it reads `PATH`, asks the package managers that are installed which catalog tools they have, and reads aiup's own state. Nothing is uploaded. The network lanes above apply, with that system's package managers in place of Homebrew.
 
+A plain run on Linux and Windows also covers the packages you installed with npm, pnpm, bun, uv, pipx, cargo, go, gem, rustup and mise (see `aiup settings extras`). To find their newest versions it asks each package registry, such as registry.npmjs.org, pypi.org, crates.io, proxy.golang.org and rubygems.org, about those package names, or runs the manager's own update command, which does the same. aiup does not ask proxy.golang.org about Go modules your GOPRIVATE or GONOPROXY settings name, or when GOPROXY is off, direct, or another proxy. For npm globals with no recorded source, aiup also asks registry.npmjs.org whether your installed version is published before it updates one. `aiup settings extras MANAGER off` stops a lane and its requests.
+
 The launcher lane works like the macOS one. Every run requests the release pointer, `main/macos/release`, from `raw.githubusercontent.com`. Only when it names a new commit does the launcher download `runtime/FILES` and the files it lists from that commit. Those requests carry nothing about the computer. [linux/README.md](../linux/README.md) and [windows/README.md](../windows/README.md) describe it in full.
 
 State is split by kind of file:
@@ -80,7 +82,7 @@ State is split by kind of file:
 
 ## Local run history
 
-Update runs save private logs and structured version/result records under the AIUP state directory. `aiup history` and `aiup logs` read them locally; nothing is uploaded. While a run updates npm and uv tools in background lanes, their output goes to a private `<log>.lanes` folder and is merged into the run log, then the folder is removed. The latest 20 completed runs are retained by default, with active and recent legacy runs protected. Logs can contain provider output and local paths. See the README for `AIUP_LOG_LIMIT` and per-tool log access.
+Update runs save private logs and structured version/result records under the AIUP state directory. `aiup history` and `aiup logs` read them locally; nothing is uploaded. While a run updates npm and uv tools in background lanes, their output goes to a private `<log>.lanes` folder and is merged into the run log, then the folder is removed. The latest 20 completed runs are retained by default, with active and recent legacy runs protected. Logs can contain provider output and local paths. See the README for `AIUP_LOG_LIMIT` and per-tool log access. `aiup fleet` keeps each computer's output from the newest fleet run in its own fleet log. Those lines are cleaned of terminal codes and control characters, and the user and password in a URL, `Authorization` values and common token shapes (GitHub, GitLab, `sk-` API keys, npm, Slack and AWS access key IDs) are replaced with `***` before they are shown, saved or cut to length. On macOS and Linux the fleet log folder is mode 700 and each fleet log mode 600, and a fleet log stops at 16 MiB. See [fleet](fleet.md).
 
 ## Local preferences and diagnostics
 

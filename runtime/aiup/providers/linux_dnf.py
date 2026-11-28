@@ -15,6 +15,10 @@ Design doc 6.3, 7.1 and 7.3:
   updated by rpm-ostree, so dnf counts as unavailable there.
 - aiup never adds a repository (no COPR, no RPM Fusion). A package no enabled
   repository has is reported as not in a configured repository.
+- ``aiup check`` lists pending updates with ``dnf -C check-update`` (exit 100
+  means updates; cache only, so nothing is downloaded). After ``aiup
+  system``, ``dnf -C needs-restarting -r`` (exit 1 means reboot) and ``-s``
+  (services) say what is due. aiup reboots and restarts nothing.
 """
 
 from __future__ import annotations
@@ -26,8 +30,8 @@ from typing import TYPE_CHECKING, Dict, FrozenSet, Iterable, List, Mapping, Name
 from aiup.model import Action, Installed, Latest, Ownership, PackageRecord, Target
 from aiup.providers.base import Provider
 from aiup.providers._linux import (
-    INVENTORY_MAX_BYTES, LOCKED_NOTE, Memo, asking_remove, is_linux, mtime_of, pidfile_held, posix_lock_held, run_c,
-    system_step, which,
+    INVENTORY_MAX_BYTES, LOCKED_NOTE, Memo, ReadOut, asking_remove, is_linux, mtime_of, pidfile_held, posix_lock_held,
+    run_c, system_step, which,
 )
 
 if TYPE_CHECKING:
@@ -44,6 +48,8 @@ DNF4_PID_LOCKS = (
 )
 MEMO_TTL = 300.0
 QUERY_TIMEOUT = 20.0
+CHECK_UPDATE_TIMEOUT = 60.0
+NEEDS_RESTARTING_TIMEOUT = 60.0
 _MEMO = Memo()
 
 
@@ -289,6 +295,45 @@ def available_versions(ctx: "Context", names: Sequence[str], timeout: float) -> 
     return answers
 
 
+def parse_check_update(text: str) -> List[Tuple[str, str]]:
+    """``dnf check-update`` rows: [(name, new evr)], one per name.
+
+    Rows are ``name.arch  evr  repo``. dnf4 wraps a long name onto its own
+    line, so a line that starts with a space continues the row above. The
+    "Obsoleting packages" and security sections after the list are skipped.
+    """
+    rows: List[Tuple[str, str]] = []
+    seen: Set[str] = set()
+    pending: List[str] = []
+
+    def flush() -> None:
+        if len(pending) == 3 and "." in pending[0]:
+            name = pending[0].rsplit(".", 1)[0]
+            if name and name not in seen:
+                seen.add(name)
+                rows.append((name, pending[1]))
+
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        lowered = line.strip().lower()
+        if lowered.startswith(("obsoleting", "security:")):
+            break
+        parts = line.split()
+        if line[0].isspace() and pending and len(pending) < 3:
+            pending.extend(parts)
+            continue
+        flush()
+        pending = parts
+    flush()
+    return rows
+
+
+def _needs_restarting(ctx: "Context", flag: str) -> ReadOut:
+    """``dnf -C needs-restarting FLAG``: reads the rpm database and /proc, downloads nothing."""
+    return run_c(ctx, ("dnf", "-C", "needs-restarting", flag), timeout=NEEDS_RESTARTING_TIMEOUT)
+
+
 class DnfProvider(Provider):
     """rpm packages through dnf (dnf4 or dnf5)."""
 
@@ -384,3 +429,51 @@ class DnfProvider(Provider):
         if posix_lock_held(glob.glob("/run/dnf/*.lock") + glob.glob("/var/lib/dnf/*.lock")):
             return LOCKED_NOTE
         return ""
+
+    def pending_system_updates(self, ctx: "Context") -> Tuple[Optional[List[Tuple[str, str, str]]], str]:
+        """Updates in dnf's cached metadata: ([(name, installed, latest)], note).
+
+        ``dnf -q -C check-update`` exits 100 when there are updates and 0 when
+        there are none. It never downloads metadata, so the list is as fresh
+        as the last refresh. None when it cannot be read.
+        """
+        if not self.available(ctx):
+            return None, ""
+        result = run_c(ctx, _dnf("check-update"), timeout=CHECK_UPDATE_TIMEOUT, max_bytes=INVENTORY_MAX_BYTES)
+        note = "From dnf's cached metadata; aiup system refreshes it first."
+        if result.code == 0:
+            return [], note
+        if result.code != 100:
+            return None, "dnf check-update could not read the cached metadata."
+        rows: List[Tuple[str, str, str]] = []
+        for name, latest in parse_check_update(result.out):
+            package = rpm_installed(ctx, name)
+            rows.append((name, package.version if package is not None else "", latest))
+        return rows, note
+
+    def reboot_status(self, ctx: "Context") -> Optional[Tuple[Optional[bool], str, Tuple[str, ...]]]:
+        """(needed, reason, services) after a system upgrade, from ``dnf needs-restarting``. Reads only.
+
+        ``-r`` exits 1 and says "Reboot is required" when core packages
+        changed since boot. Both the exit status and the words must agree,
+        since dnf also exits 1 on errors. Without the command (dnf-plugins-core
+        on dnf4) aiup says it cannot tell.
+        """
+        if not self.available(ctx):
+            return None
+        result = _needs_restarting(ctx, "-r")
+        text = (result.out + "\n" + result.err).lower()
+        if result.code == 1 and "reboot is required" in text:
+            needed: Optional[bool] = True
+            reason = "dnf needs-restarting says core packages changed since boot"
+        elif result.code == 0 and "reboot is required" not in text and (
+                "should not be necessary" in text or "no core libraries" in text):
+            needed, reason = False, ""
+        else:
+            return None, "dnf needs-restarting gave no answer (it comes with dnf-plugins-core)", ()
+        listed = _needs_restarting(ctx, "-s")
+        services: Tuple[str, ...] = ()
+        if listed.code == 0:
+            services = tuple(dict.fromkeys(line.strip() for line in listed.out.splitlines()
+                                           if line.strip().endswith(".service") and " " not in line.strip()))
+        return needed, reason, services

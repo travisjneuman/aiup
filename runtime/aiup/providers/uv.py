@@ -15,11 +15,11 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from aiup.engine.cache import read_text_bounded
 from aiup.model import Action, Installed, Latest, Ownership, PackageRecord, Step, Target
-from aiup.providers.base import Provider
+from aiup.providers.base import Provider, is_bulk
 from aiup.providers.script import (
     ALL_OSES, empty_action, env_of, home, is_windows, path_inside, path_setup_step, read_command,
     real_path, which,
@@ -144,6 +144,8 @@ class UvProvider(Provider):
         return which(ctx, "uv") is not None
 
     def installed(self, ctx: "Context", target: Target) -> Optional[Installed]:
+        if is_bulk(target):
+            return self.bulk_installed(ctx)
         name = package_name(target)
         env = tool_dir(ctx) / env_name(name)
         if not (env / "uv-receipt.toml").is_file():
@@ -152,10 +154,25 @@ class UvProvider(Provider):
         return Installed(env_version(env, name, is_windows(ctx)), found[0] if found else str(env), "user", self.name)
 
     def latest(self, ctx: "Context", target: Target, timeout: float) -> Latest:
+        if is_bulk(target):
+            return Latest("", "pypi", "aiup reads each uv tool's version on its own")
         return pypi_latest(ctx, package_name(target), timeout)
 
     def install(self, ctx: "Context", target: Target) -> Action:
         return self._install(ctx, target, "install")
+
+    def bulk_update(self, ctx: "Context", names: Sequence[str], skip: Sequence[str]) -> List[Step]:
+        """``uv tool upgrade --all`` when nothing is held back, else ``uv tool upgrade NAME...``.
+
+        Both keep the version limits each tool was installed with.
+        """
+        uv = which(ctx, "uv")
+        if not uv or not names:
+            return []
+        if not skip:
+            return [Step(argv=(uv, "tool", "upgrade", "--all"), label="uv tool upgrade --all")]
+        picked = tuple(dict.fromkeys(env_name(package_name(Target(self.name, n))) for n in names))
+        return [Step(argv=(uv, "tool", "upgrade") + picked, label="uv tool upgrade " + " ".join(picked))]
 
     def update(self, ctx: "Context", target: Target) -> Action:
         """``uv tool upgrade PKG`` when uv lists it, else ``uv tool install``."""

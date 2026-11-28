@@ -17,6 +17,9 @@ Rules from design doc sections 6.3, 7.1 and 7.3:
   alone and reported as held.
 - Foreign packages (``pacman -Qm``: AUR or hand built) belong to the ``aur``
   provider when an AUR helper exists.
+- ``aiup check`` lists pending repository updates only through checkupdates,
+  never a partial ``pacman -Sy``. After ``aiup system``, a running kernel
+  whose ``/usr/lib/modules/<release>`` folder is gone means a reboot is due.
 
 The helpers every Linux provider shares (``run_c``, ``which``, ``setting``,
 the lock checks and ``Memo``) live in ``_linux.py``.
@@ -44,6 +47,7 @@ if TYPE_CHECKING:
 
 PACMAN_CONF = "/etc/pacman.conf"
 DEFAULT_DBPATH = "/var/lib/pacman/"
+MODULES_DIR = "/usr/lib/modules"
 METADATA_TTL = 900.0                 # section 9.1, package-manager metadata
 MEMO_TTL = 300.0
 _DESC_MAX = 256 * 1024
@@ -514,6 +518,56 @@ class PacmanProvider(Provider):
         lines = ["pacman left {} config file(s) to review (pacdiff merges them):".format(len(files))]
         lines.extend("  " + path for path in files)
         return tuple(lines)
+
+    def pending_system_updates(self, ctx: "Context") -> Tuple[Optional[List[Tuple[str, str, str]]], str]:
+        """Repository updates ``aiup system`` would install: ([(name, installed, latest)], note).
+
+        Read only with checkupdates (pacman-contrib), which refreshes a private
+        copy of the sync databases; pacman's own databases are never synced,
+        so there is no partial upgrade. The list is None when it cannot be
+        read, and the note says why. AUR packages are not in it.
+        """
+        if not self.available(ctx):
+            return None, ""
+        if which(ctx, "checkupdates") is None:
+            return None, "Pending system updates can't be listed without pacman-contrib (checkupdates)."
+        if which(ctx, "fakeroot") is None:
+            return None, "Pending system updates can't be listed without fakeroot, which checkupdates needs."
+        view = update_view(ctx)
+        if not view.fresh:
+            return None, "checkupdates could not read the mirrors just now."
+        local = local_packages(ctx)
+        rows = [(name, local[name].version if name in local else "", new)
+                for name, new in sorted(view.updates.items())]
+        return rows, "Checked against the mirrors with checkupdates in the last 15 minutes."
+
+    def reboot_status(self, ctx: "Context") -> Optional[Tuple[Optional[bool], str, Tuple[str, ...]]]:
+        """(needed, reason, services) after a system upgrade. Reads only.
+
+        Arch removes the old kernel's modules folder when it installs a new
+        kernel, so a running kernel without ``/usr/lib/modules/<release>``
+        needs a reboot. With no packaged kernel at all (a container or WSL)
+        nothing here asks for one.
+        """
+        if not self.available(ctx):
+            return None
+        release = os.uname().release
+        modules = Path(MODULES_DIR)
+        try:
+            installed = [entry.name for entry in modules.iterdir()] if modules.is_dir() else []
+        except OSError:
+            return None, "could not read " + MODULES_DIR, ()
+        if not installed:
+            return False, "", ()
+        folder = modules / release
+        try:
+            present = folder.is_dir() and any((folder / name).exists()
+                                              for name in ("modules.dep", "vmlinuz", "kernel"))
+        except OSError:
+            return None, "could not read " + str(folder), ()
+        if present:
+            return False, "", ()
+        return True, "the running kernel " + release + " is no longer installed", ()
 
     def forget(self) -> None:
         """Drop cached reads after a mutation."""

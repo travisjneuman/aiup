@@ -126,7 +126,10 @@ def lane_for(job: "Job") -> str:
     lane = job.lane
     if lane not in PARALLEL_LANES or job.retire:
         return "main"
-    if any(step.privilege in PRIVILEGED or step.interactive or step.confirm for step in job.action.steps):
+    # A step that downloads an install script may need the terminal as a
+    # fallback (engine.execute), which a parallel lane never has.
+    if any(step.privilege in PRIVILEGED or step.interactive or step.confirm or step.download
+           for step in job.action.steps):
         return "main"
     if job.tool in LANE_RUNTIMES.get(lane, ()):
         return "main"

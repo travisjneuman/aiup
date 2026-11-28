@@ -23,7 +23,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
 from aiup.commands import _common
-from aiup.engine.prefs import IdRules, Preferences, edit_preferences, load_preferences, merge, policy_reason
+from aiup.engine.prefs import (
+    IdRules, Preferences, edit_preferences, load_preferences, merge, policy_reason, valid_extras,
+)
 from aiup.errors import EXIT_FAILED, EXIT_INTERRUPTED, EXIT_OK, AiupError, UsageError
 from aiup.version import AIUP_VERSION
 
@@ -39,7 +41,7 @@ IMPORT_LOG = "import.log"
 _WINGET = "winget"
 _TOOL_ID = re.compile(r"[A-Za-z0-9:@._/+-]+")
 _MANAGER = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
-_PACKAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9@+._/:~-]{0,199}")
+_EMPTY_PREFS: Dict[str, object] = {"excluded": [], "holds": {}, "groups": {}, "cleanup": "", "extras": {}}
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _EMPTY_PREFS: Dict[str, object] = {"excluded": [], "holds": {}, "groups": {}, "cleanup": ""}
 
@@ -81,9 +83,7 @@ def _export(args: "Args", ctx: "Context", catalog: "Catalog") -> int:
         "platform": ctx.os_name,
         "tools": tools,
         "packages": {manager: sorted(names) for manager, names in sorted(packages.items())},
-        "preferences": {"excluded": list(prefs.excluded), "holds": dict(prefs.holds),
-                        "groups": {name: list(members) for name, members in prefs.groups.items()},
-                        "cleanup": prefs.cleanup},
+        "preferences": _export_prefs(prefs),
     }
     text = json.dumps(doc, indent=2) + "\n"
     out = _common.stdout()
@@ -110,6 +110,20 @@ def _export(args: "Args", ctx: "Context", catalog: "Catalog") -> int:
               + ", and your preferences to " + target + ". On another computer: aiup import " + target + "\n")
     out.flush()
     return EXIT_OK
+
+
+def _export_prefs(prefs: Preferences) -> Dict[str, object]:
+    """The preferences part of an export: macOS keys, plus ``extras`` when a lane differs from its default.
+
+    Only lanes and settings this aiup knows are written; macOS ignores the key.
+    """
+    out: Dict[str, object] = {"excluded": list(prefs.excluded), "holds": dict(prefs.holds),
+                              "groups": {name: list(members) for name, members in prefs.groups.items()},
+                              "cleanup": prefs.cleanup}
+    lanes = valid_extras(prefs.extras)
+    if lanes:
+        out["extras"] = dict(sorted(lanes.items()))
+    return out
 
 
 def _scan_packages(ctx: "Context", catalog: "Catalog") -> List[object]:
@@ -187,8 +201,10 @@ def _clean_prefs(doc: Dict[str, object]) -> Dict[str, object]:
     groups = {name: _tool_ids(members) for name, members in _mapping(prefs.get("groups")).items()
               if _TOOL_ID.fullmatch(name)}
     cleanup = prefs.get("cleanup")
+    # Package lane settings: only lanes and settings this aiup knows; a newer aiup's are skipped.
     return {"excluded": _tool_ids(prefs.get("excluded")), "holds": holds, "groups": groups,
-            "cleanup": cleanup if cleanup in ("auto", "review") else ""}
+            "cleanup": cleanup if cleanup in ("auto", "review") else "",
+            "extras": valid_extras(prefs.get("extras"))}
 
 
 def _wanted_packages(doc: Dict[str, object]) -> Dict[str, List[str]]:
@@ -346,4 +362,7 @@ def _prefs_summary(clean: Dict[str, object]) -> str:
         parts.append("groups " + ", ".join(groups))
     if clean["cleanup"]:
         parts.append("cleanup " + str(clean["cleanup"]))
+    extras = clean.get("extras")
+    if isinstance(extras, dict) and extras:
+        parts.append("package lanes " + ", ".join(lane + " " + str(mode) for lane, mode in sorted(extras.items())))
     return "; ".join(parts) + " (added to yours)" if parts else "none"

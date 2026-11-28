@@ -13,10 +13,14 @@ exists in an enabled zypper repository; the engine decides whether to try.
 - Transactional systems (MicroOS, Aeon, Kalpa) are updated with
   transactional-update, so zypper counts as unavailable there.
 - aiup never adds a repository.
+- ``aiup check`` lists pending updates from ``list-updates`` with the cached
+  metadata. After ``aiup system``, ``/run/reboot-needed`` and ``zypper
+  needs-rebooting`` (exit 102 means reboot) say whether a reboot is due.
 """
 
 from __future__ import annotations
 
+import os
 import xml.etree.ElementTree as ElementTree
 from typing import TYPE_CHECKING, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -39,6 +43,8 @@ ROLLING_IDS = ("opensuse-tumbleweed", "opensuse-slowroll")
 SYSTEM_REPO = "@System"
 MEMO_TTL = 300.0
 QUERY_TIMEOUT = 30.0
+REBOOT_NEEDED_FILES = ("/run/reboot-needed", "/var/run/reboot-needed")
+NEEDS_REBOOTING = 102
 _MEMO = Memo()
 
 
@@ -241,4 +247,44 @@ class ZypperProvider(Provider):
         if any(pidfile_held(path) for path in ZYPP_PID_FILES) or rpm_lock_held():
             return LOCKED_NOTE
         return ""
+
+    def pending_system_updates(self, ctx: "Context") -> Tuple[Optional[List[Tuple[str, str, str]]], str]:
+        """Updates in zypper's cached metadata: ([(name, installed, latest)], note).
+
+        ``zypper --non-interactive --no-refresh list-updates`` never downloads
+        metadata. On Tumbleweed and Slowroll ``aiup system`` runs ``zypper
+        dup``, which can change more than this list shows. None when it
+        cannot be read.
+        """
+        if not self.available(ctx):
+            return None, ""
+        updates = pending_updates(ctx)
+        if updates is None:
+            return None, "zypper list-updates could not read the cached metadata."
+        rows: List[Tuple[str, str, str]] = []
+        for name, latest in sorted(updates.items()):
+            package = rpm_installed(ctx, name)
+            rows.append((name, package.version if package is not None else "", latest))
+        note = "From zypper's cached metadata; aiup system refreshes it first."
+        if _rolling(ctx):
+            note += " zypper dup can change more than this list shows."
+        return rows, note
+
+    def reboot_status(self, ctx: "Context") -> Optional[Tuple[Optional[bool], str, Tuple[str, ...]]]:
+        """(needed, reason, services) after a system upgrade. Reads only; reboots nothing.
+
+        libzypp writes ``/run/reboot-needed`` when an installed package asks
+        for a reboot; ``zypper needs-rebooting`` exits 102 in that case and 0
+        when none is needed.
+        """
+        if not self.available(ctx):
+            return None
+        if any(os.path.exists(path) for path in REBOOT_NEEDED_FILES):
+            return True, "a package asked for it", ()
+        result = run_c(ctx, ("zypper", "--non-interactive", "needs-rebooting"), timeout=QUERY_TIMEOUT)
+        if result.code == NEEDS_REBOOTING:
+            return True, "zypper needs-rebooting says so", ()
+        if result.code == 0:
+            return False, "", ()
+        return None, "zypper needs-rebooting gave no answer", ()
 

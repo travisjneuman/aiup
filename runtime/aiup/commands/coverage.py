@@ -1,18 +1,24 @@
-"""aiup coverage [--all] (macOS: cmd_coverage).
+"""aiup coverage [--all] [--new [--json]] (macOS: cmd_coverage).
 
 Supported versus present tools per category, then detected software aiup
 has no reviewed updater for. The macOS "Recognized media apps" section is
 not shown here: those manual-update rows describe Mac apps only. Nor is
 the "require explicit adoption" count: copies on channels aiup cannot
 update are not read here, so the count would always be zero.
+
+``--new`` lists what turned up and what went away since the last plain run
+(``aiup.engine.seen``), each new item with one next step. It saves a
+snapshot only when none exists yet, so the baseline stays the last run.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List, Optional
+import datetime
+import json
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from aiup.commands import _common
-from aiup.errors import EXIT_OK
+from aiup.errors import EXIT_FAILED, EXIT_OK, AiupError, UsageError
 
 if TYPE_CHECKING:
     from aiup.catalog.loader import Catalog
@@ -20,11 +26,16 @@ if TYPE_CHECKING:
     from aiup.engine.context import Context
 
 GAP_LIMIT = 12
+NEW_SCHEMA = "aiup-coverage-new-v1"
 
 
 def run(args: "Args", ctx: Optional["Context"]) -> int:
-    """Print the coverage report."""
+    """Print the coverage report, or with ``--new`` what changed since the last run."""
     ctx, catalog = _common.need(args, ctx)
+    if bool(getattr(args, "new_only", False)):
+        return run_new(ctx, catalog)
+    if ctx.json_output:
+        raise UsageError("--json works with aiup coverage --new")
     out = _common.stdout()
     show_all = bool(args.all_rows)
     copies = _common.installed_copies(ctx, catalog)
@@ -76,3 +87,129 @@ def _package_count(ctx: "Context", catalog: "Catalog") -> int:
         return len(listing.scan_packages(ctx, catalog))
     except (OSError, ValueError):
         return 0
+
+
+# ----- aiup coverage --new ------------------------------------------------------------
+
+
+def lane_modes(ctx: "Context", catalog: "Catalog") -> Dict[str, str]:
+    """Package lane -> auto | report | off on this OS (``aiup settings extras``)."""
+    from aiup.engine.prefs import IdRules, extras_lanes, lane_mode, load_preferences
+
+    try:
+        extras = load_preferences(ctx.dirs, IdRules(set(catalog.ids()))).extras
+    except (OSError, ValueError, AiupError):
+        extras = {}
+    return {lane: lane_mode(extras, ctx.os_name, lane) for lane in extras_lanes(ctx.os_name)}
+
+
+def suggestion(ctx: "Context", item_id: str, item: Optional[object], lanes: Dict[str, str]) -> Tuple[str, str, str]:
+    """(action, text, command) for one new item.
+
+    ``action`` is ``none`` (a plain run already updates it), ``system``
+    (``aiup system`` updates that manager), ``lane`` (turn on that manager's
+    package lane), ``recipe`` (write a recipe) or ``catalog`` (ask for a
+    catalog entry).
+    """
+    from aiup.cli import ISSUES_URL as catalog_request
+
+    if not item_id.startswith(("pkg:", "det:")):
+        return "none", "in the catalog; a plain run updates it", ""
+    if item_id.startswith("pkg:"):
+        manager = item_id.split(":", 2)[1]
+        if lanes.get(manager) == "auto":
+            return "none", "the " + manager + " lane is on; a plain run updates it", ""
+        if manager in lanes:
+            command = "aiup settings extras " + manager + " auto"
+            return "lane", "turn on the " + manager + " lane: " + command, command
+        provider = ctx.provider(manager) if manager else None
+        if provider is not None and getattr(provider, "lane", "") == "system":
+            return "system", "aiup system updates " + manager + " packages", "aiup system"
+        return "catalog", "ask for a catalog entry: " + catalog_request, catalog_request
+    if str(getattr(item, "kind", "") or "") == "command":
+        command = "aiup recipe add " + item_id
+        return "recipe", "add a recipe: " + command, command
+    return "catalog", "ask for a catalog entry: " + catalog_request, catalog_request
+
+
+def _since(saved: float) -> str:
+    if saved <= 0:
+        return "the last run"
+    stamp = datetime.datetime.fromtimestamp(saved).strftime("%Y-%m-%d %H:%M")
+    return "the last run (" + stamp + ")"
+
+
+def run_new(ctx: "Context", catalog: "Catalog") -> int:
+    """``aiup coverage --new``: new and gone ids since the snapshot the last plain run saved."""
+    from aiup.engine import seen
+
+    ctx.say("  Reading what is installed…")
+    now = seen.current(ctx, catalog)
+    previous = seen.load(ctx)
+    first = previous is None
+    new: List[str] = []
+    gone: List[str] = []
+    saved_at = 0.0
+    save_error = ""
+    if previous is None:
+        try:
+            seen.save(ctx, now.ids)
+        except (OSError, AiupError) as exc:
+            save_error = str(exc)[:200] or type(exc).__name__
+    else:
+        before, saved_at = previous
+        new, gone = sorted(now.ids - before), sorted(before - now.ids)
+    lanes = lane_modes(ctx, catalog) if new else {}
+    rows = [_new_row(ctx, item_id, now.items.get(item_id), lanes) for item_id in new]
+    if ctx.json_output:
+        doc: Dict[str, object] = {
+            "schema": NEW_SCHEMA, "platform": ctx.os_name, "first": first,
+            "since": int(saved_at) if saved_at > 0 else None,
+            "saved": first and not save_error,
+            "new": rows, "gone": [{"id": item_id} for item_id in gone],
+        }
+        stream = ctx.json_out or _common.stdout()
+        json.dump(doc, stream, indent=2)
+        stream.write("\n")
+        stream.flush()
+    else:
+        _print_new(first, saved_at, save_error, rows, gone)
+    return EXIT_FAILED if save_error else EXIT_OK
+
+
+def _new_row(ctx: "Context", item_id: str, item: Optional[object], lanes: Dict[str, str]) -> Dict[str, object]:
+    action, text, command = suggestion(ctx, item_id, item, lanes)
+    name = _common.clean(getattr(item, "name", "") or "") if item is not None else ""
+    return {"id": item_id, "name": name, "action": action, "suggestion": text, "command": command}
+
+
+def _print_new(first: bool, saved_at: float, save_error: str, rows: List[Dict[str, object]],
+               gone: List[str]) -> None:
+    out = _common.stdout()
+    lines: List[str] = [_common.ink("\naiup · new since the last run", "141", out)]
+    if first:
+        if save_error:
+            lines.append("  No snapshot from an earlier run, and one could not be saved: " + save_error)
+        else:
+            lines.append("  No snapshot from an earlier run yet, so aiup saved one now.")
+            lines.append("  After the next plain run, aiup coverage --new shows what changed.")
+        out.write("\n".join(lines) + "\n")
+        out.flush()
+        return
+    since = _since(saved_at)
+    if not rows and not gone:
+        lines.append("  Nothing new and nothing gone since " + since + ".")
+    if rows:
+        lines.append("\n" + _common.ink("{} new since {}".format(len(rows), since), "81", out))
+        for row in rows:
+            item_id = _common.clean(row["id"])
+            name = str(row["name"])
+            label = item_id if not name or name in item_id else name + " (" + item_id + ")"
+            lines.append("  " + label)
+            lines.append("    " + str(row["suggestion"]))
+    if gone:
+        lines.append("\n" + _common.ink("{} gone since {}".format(len(gone), since), "220", out))
+        for item_id in gone:
+            lines.append("  " + _common.clean(item_id))
+    out.write("\n".join(lines) + "\n")
+    out.flush()

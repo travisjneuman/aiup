@@ -11911,11 +11911,16 @@ Preferences:
 Other computers and schedules:
   aiup fleet [COMMAND]     Run aiup here and on every computer in your fleet list at once, over SSH.
                            COMMAND is update (default), check, plan, doctor, attention, resume,
-                           retry or version; --dry-run, --force, --verbose pass through
+                           retry, version or system; --dry-run, --force, --verbose pass through
+  aiup fleet --system      A plain update, then aiup system --yes, on each Linux and Windows computer.
+                           Typing it is the approval; sudo never prompts, and fleet never reboots.
+                           macOS has no aiup system, so a Mac skips it
   aiup fleet list          Show the fleet list (one SSH host or alias per line)
   aiup fleet add HOST...   Add SSH hosts or aliases; aiup fleet remove HOST... drops them
   aiup fleet discover      With Tailscale: find tailnet computers that answer aiup version
-                           over SSH and offer to add them (--add adds without asking)
+                           over SSH and offer to add them (--add adds without asking).
+                           Only your own untagged computers; --all-owners lists shared,
+                           tagged and others' too
   aiup export [FILE]       Save your tools, Homebrew packages and preferences as JSON
   aiup import FILE         Show what an export adds here, ask, then install it
   aiup notify [--always]   Check, then show a macOS notification when updates are ready.
@@ -13093,14 +13098,70 @@ state_sweep_stale_temporaries() {
 # Every run word is a fixed word, so nothing typed reaches a remote shell.
 # ---------------------------------------------------------------------------
 
-FLEET_RUN_COMMANDS=" update check plan doctor attention resume retry version "
-FLEET_USAGE="aiup fleet [update|check|plan|doctor|attention|resume|retry|version] | fleet list | fleet add HOST... | fleet remove HOST... | fleet discover [--add]"
-FLEET_SSH_OPTIONS="-n -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=4"
-FLEET_PROBE_OPTIONS="-n -o BatchMode=yes -o ConnectTimeout=8"
+FLEET_RUN_COMMANDS=" update check plan doctor attention resume retry version system "
+FLEET_USAGE="aiup fleet [update|check|plan|doctor|attention|resume|retry|version|system] | fleet --system | fleet list | fleet add HOST... | fleet remove HOST... | fleet discover [--add] [--all-owners]"
+# No agent, X11 or port forwarding and no local command, whatever ~/.ssh/config
+# says, so a fleet host gets nothing from this Mac but the aiup words. No
+# shared connection either, since an open ControlMaster connection keeps the
+# forwarding it was made with. -T asks for no remote terminal: with a forced
+# one the remote aiup would think it is interactive and use plain sudo.
+FLEET_SSH_COMMON="-n -T -o BatchMode=yes -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes -o PermitLocalCommand=no -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=15 -o ServerAliveCountMax=3"
+FLEET_SSH_OPTIONS="$FLEET_SSH_COMMON -o ConnectTimeout=15"
+FLEET_PROBE_OPTIONS="$FLEET_SSH_COMMON -o ConnectTimeout=8"
 FLEET_MAX_HOSTS=64
 FLEET_NOT_FOUND_WINDOWS="is not recognized as an internal or external command"
 FLEET_TAB="$(printf '\t')"
 FLEET_TMP_DIR=""
+# Set by fleet_main for --system: "system" and the flags it may take.
+FLEET_SYSTEM_WORDS=""
+# A line longer than this many bytes is cut; a computer's log stops at
+# FLEET_MAX_LOG bytes with one marker line. A step whose raw output passes
+# FLEET_MAX_CAPTURE bytes is stopped, so a runaway or hostile host can never
+# fill the disk or this Mac's memory.
+FLEET_MAX_LINE=8192
+FLEET_MAX_LOG=16777216
+FLEET_MAX_CAPTURE=67108864
+FLEET_LINE_CUT=" [line cut, longer than 8 KiB]"
+FLEET_LOG_FULL="[aiup fleet: this log reached 16 MiB; the rest is not saved]"
+FLEET_FLOODED="aiup fleet: stopped this computer's run, it wrote more than 64 MiB"
+# What an aiup from before --yes says to `aiup system --yes`.
+FLEET_SYSTEM_TOO_OLD="unknown option '--yes' for aiup system"
+
+# sed -E expressions, run with LC_ALL=C, that clean one line of output:
+# terminal escape sequences, C0 controls and DEL, C1 controls written as UTF-8,
+# and the bidi controls U+202A-U+202E and U+2066-U+2069. Tabs become spaces.
+# Each byte that is not part of a UTF-8 character (raw 8-bit C1 controls among
+# them) becomes U+FFFD, as Python's "replace" decoding does: each character is
+# marked with \x02 first (control bytes are gone by then), a lone mark is
+# then an unusable byte.
+FLEET_CLEAN_SED=(
+  -e $'s%\x1b\\[[0-?]*[ -/]*[@-~]%%g'
+  -e $'s%\x1b[@-_]%%g'
+  -e "s%$FLEET_TAB% %g"
+  -e 's%[[:cntrl:]]%%g'
+  -e $'s%([\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf][\x80-\xbf]|[\xf0-\xf4][\x80-\xbf][\x80-\xbf][\x80-\xbf])|[\x80-\xff]%\x02\\1%g'
+  -e $'s%\x02([\x80-\xff])%\\1%g'
+  -e $'s%\x02%\xef\xbf\xbd%g'
+  -e $'s%\xc2[\x80-\x9f]%%g'
+  -e $'s%\xe2\x80[\xaa-\xae]%%g'
+  -e $'s%\xe2\x81[\xa6-\xa9]%%g'
+)
+# sed -E expressions that hide secrets, the same rules as runtime/aiup/redact.py:
+# URL user and password, Authorization values, and common token shapes. An
+# sk- key needs a digit, so it is marked with \x01 first and kept unless the
+# marked run holds one. The npm and AWS rule takes the character after the
+# token, so the next token right after it is skipped; the second, identical
+# pass masks those.
+FLEET_REDACT_SED=(
+  -e 's%([A-Za-z][A-Za-z0-9+.-]*://)[^[:space:]/?#@]+@%\1***@%g'
+  -e $'s%([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn][\"\']?[[:space:]]*[:=][[:space:]]*)[^[:space:]].*%\\1***%'
+  -e 's%(^|[^A-Za-z0-9_])(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[abpr]-[A-Za-z0-9-]{10,})%\1***%g'
+  -e 's%(^|[^A-Za-z0-9_])(npm_[A-Za-z0-9]{36}|AKIA[0-9A-Z]{16})([^A-Za-z0-9]|$)%\1***\3%g'
+  -e 's%(^|[^A-Za-z0-9_])(npm_[A-Za-z0-9]{36}|AKIA[0-9A-Z]{16})([^A-Za-z0-9]|$)%\1***\3%g'
+  -e $'s%(^|[^A-Za-z0-9_./-])(sk-[A-Za-z0-9_-]{20,})%\\1\x01\\2\x01%g'
+  -e $'s%\x01sk-[A-Za-z0-9_-]*[0-9][A-Za-z0-9_-]*\x01%***%g'
+  -e $'s%\x01%%g'
+)
 
 fleet_say_error() { printf 'aiup: %s\n' "$*" >&2; }
 
@@ -13169,11 +13230,14 @@ fleet_tailscale_command() {
   fi
 }
 
-# Tailscale status as tab-separated lines: "self NAME" and "peer SHORT FQDN OS"
-# (FQDN "-" when unknown) for online Linux, macOS and Windows peers. Fails
-# without Tailscale.
+# Tailscale status as tab-separated lines: "self NAME", "peer SHORT FQDN OS
+# OWNER" (FQDN "-" when unknown, OWNER the Tailscale login) for online Linux,
+# macOS and Windows peers, "leftout COUNT", and "selftagged 1" when this Mac
+# has Tailscale tags. Only untagged peers owned by the same Tailscale user as
+# this Mac, and not shared in, are listed unless $1 is 1; a tagged Mac matches
+# no owner, so then only $1 = 1 lists anything. Fails without Tailscale.
 fleet_tailnet_lines() {
-  local tailscale json
+  local tailscale json all_owners="${1:-0}"
   tailscale="$(fleet_tailscale_command)" || return 1
   json="$("$tailscale" status --json 2>/dev/null </dev/null)" || return 1
   [ -n "$json" ] || return 1
@@ -13181,26 +13245,44 @@ fleet_tailnet_lines() {
   printf '%s' "$json" | python3 -c '
 import json, re, sys
 ok = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._@-]{0,252}$")
+drop = re.compile(r"[^A-Za-z0-9._@+-]")
+all_owners = sys.argv[1:] == ["1"]
 try:
     data = json.load(sys.stdin)
 except ValueError:
     sys.exit(1)
 me = data.get("Self") or {}
+if not isinstance(me, dict):
+    me = {}
 for key in ("DNSName", "HostName"):
     if isinstance(me.get(key), str) and me[key]:
-        print("self\t" + me[key])
+        print("self\t" + drop.sub("", me[key]))
+tagged = bool(me.get("Tags"))
+my_user = None if tagged else me.get("UserID")
+users = data.get("User") or {}
 peers = data.get("Peer") or {}
-for peer in sorted(peers.values(), key=lambda p: str(p.get("DNSName", ""))):
+left_out = 0
+for peer in sorted(peers.values(), key=lambda p: str(p.get("DNSName", "")) if isinstance(p, dict) else ""):
     if not isinstance(peer, dict) or not peer.get("Online"):
         continue
     system = str(peer.get("OS", ""))
     if system.lower() not in ("linux", "macos", "windows"):
         continue
+    user_id = peer.get("UserID")
+    if not all_owners and (my_user is None or user_id != my_user or peer.get("ShareeNode") or peer.get("Tags")):
+        left_out += 1
+        continue
+    user = users.get(str(user_id)) if isinstance(users, dict) else None
+    login = user.get("LoginName") if isinstance(user, dict) else None
+    login = drop.sub("", login)[:64] if isinstance(login, str) else ""
     fqdn = str(peer.get("DNSName", "")).rstrip(".")
     short = (fqdn.split(".")[0] if fqdn else str(peer.get("HostName", ""))).lower()
     if ok.match(short):
-        print("peer\t%s\t%s\t%s" % (short, fqdn if ok.match(fqdn) else "-", system))
-'
+        print("peer\t%s\t%s\t%s\t%s" % (short, fqdn if ok.match(fqdn) else "-", system, login or "unknown"))
+print("leftout\t%d" % left_out)
+if tagged:
+    print("selftagged\t1")
+' "$all_owners"
 }
 
 # Normalized names this Mac goes by, space separated.
@@ -13239,14 +13321,77 @@ fleet_duration() {
   if [ "$1" -lt 60 ]; then printf '%ss' "$1"; else printf '%dm%02ds' $(($1 / 60)) $(($1 % 60)); fi
 }
 
-fleet_safe_name() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-100; }
+# A log file name for a computer. When the label had to change, a short
+# checksum of the exact label keeps user@desk and user_desk apart.
+fleet_safe_name() {
+  local safe
+  safe="$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-100)"
+  if [ "$safe" != "$1" ] || [ -z "$safe" ]; then
+    safe="$(printf '%s' "${safe:-host}" | cut -c1-91)-$(printf '%s' "$1" | cksum | awk '{ printf "%08x", $1 }')"
+  fi
+  printf '%s' "$safe"
+}
 
-# fleet_run_one LABEL LOCAL(0|1) PADDED_LABEL LOG STATUS_FILE WORDS...
-fleet_run_one() {
-  local label="$1" is_local="$2" padded="$3" log="$4" status_file="$5" start code line
-  shift 5
-  start=$SECONDS
-  : 2>/dev/null > "$log" || log=/dev/null
+fleet_has_flag() { grep -qx "$2" "$1" 2>/dev/null; }
+
+# fleet_log_lines PADDED LOG FLAGS STEP: print each cleaned line after the
+# computer's name and append it to LOG, cutting long lines and stopping the log
+# at FLEET_MAX_LOG bytes; then add what the lines said to FLAGS, one word a line.
+fleet_log_lines() {
+  local LC_ALL=C
+  local padded="$1" log="$2" flags="$3" step="$4" line trimmed bytes=0 full=0
+  local not_found=0 deferred=0 sudo=0 reboot=0 needs_auto=0 no_system=0 too_old=0
+  [ "$log" = /dev/null ] || bytes="$(wc -c < "$log" 2>/dev/null | tr -d ' ')"
+  case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
+  ! fleet_has_flag "$flags" logfull || full=1
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ "${#line}" -le "$FLEET_MAX_LINE" ] || line="${line:0:$FLEET_MAX_LINE}$FLEET_LINE_CUT"
+    printf '%s  %s\n' "$padded" "$line"
+    case "$line" in *"$FLEET_NOT_FOUND_WINDOWS"*) not_found=1 ;; esac
+    case "$line" in *"run aiup in a terminal"*|*"run aiup in a desktop terminal"*) deferred=1 ;; esac
+    case "$line" in *"needs sudo; run aiup in a terminal"*) sudo=1 ;; esac
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    case "$trimmed" in "Reboot needed"*) reboot=1 ;; esac
+    if [ "$step" = system ]; then
+      case "$line" in *"aiup system needs a terminal"*) needs_auto=1 ;; esac
+      case "$line" in *"$FLEET_SYSTEM_TOO_OLD"*) too_old=1 ;; esac
+      case "$line" in *"unknown command 'system'"*) no_system=1 ;; esac
+    fi
+    [ "$full" -eq 0 ] || continue
+    bytes=$((bytes + ${#line} + 1))
+    if [ "$bytes" -gt "$FLEET_MAX_LOG" ]; then
+      printf '%s\n' "$FLEET_LOG_FULL" >> "$log"
+      printf 'logfull\n' >> "$flags"
+      full=1
+    else
+      printf '%s\n' "$line" >> "$log"
+    fi
+  done
+  [ "$not_found" -eq 0 ] || printf 'notfound\n' >> "$flags"
+  [ "$deferred" -eq 0 ] || printf 'deferred\n' >> "$flags"
+  [ "$sudo" -eq 0 ] || printf 'sudo\n' >> "$flags"
+  [ "$reboot" -eq 0 ] || printf 'reboot\n' >> "$flags"
+  [ "$needs_auto" -eq 0 ] || printf 'needsauto\n' >> "$flags"
+  [ "$no_system" -eq 0 ] || printf 'nosystem\n' >> "$flags"
+  [ "$too_old" -eq 0 ] || printf 'tooold\n' >> "$flags"
+  return 0
+}
+
+# fleet_cap FLAGS: pass on at most FLEET_MAX_CAPTURE bytes. When more comes,
+# write "flooded" to FLAGS and stop reading, so the writer stops on SIGPIPE and
+# a line that never ends can't fill memory. head may read a little past its
+# limit, so a step that ends at most one read buffer past the limit can lose
+# that tail without being marked.
+fleet_cap() {
+  head -c "$FLEET_MAX_CAPTURE"
+  [ "$(head -c 1 | wc -c | tr -d ' ')" = 0 ] || printf 'flooded\n' >> "$1"
+}
+
+# fleet_run_step LABEL LOCAL PADDED LOG FLAGS STEP WORDS...: run one aiup
+# command and follow its output. Returns the command's exit status.
+fleet_run_step() {
+  local label="$1" is_local="$2" padded="$3" log="$4" flags="$5" step="$6" code
+  shift 6
   {
     if [ "$is_local" -eq 1 ]; then
       bash "$(tui_runtime_path)" "$@"
@@ -13254,21 +13399,68 @@ fleet_run_one() {
       # shellcheck disable=SC2086  # fixed option words
       ssh $FLEET_SSH_OPTIONS "$label" aiup "$@"
     fi
-  } </dev/null 2>&1 | LC_ALL=C sed -l -e $'s#\x1b\\[[0-?]*[ -/]*[@-~]##g' -e "s#$FLEET_TAB# #g" -e 's#[[:cntrl:]]##g' | \
-    while IFS= read -r line || [ -n "$line" ]; do
-      printf '%s  %s\n' "$padded" "$line"
-      printf '%s\n' "$line" >> "$log"
-    done
+  } </dev/null 2>&1 | fleet_cap "$flags" | \
+    LC_ALL=C sed -E -l "${FLEET_CLEAN_SED[@]}" "${FLEET_REDACT_SED[@]}" | \
+    fleet_log_lines "$padded" "$log" "$flags" "$step"
   code="${PIPESTATUS[0]}"
-  printf '%s %s\n' "$code" $((SECONDS - start)) > "$status_file"
+  if fleet_has_flag "$flags" flooded; then
+    printf '%s  %s\n' "$padded" "$FLEET_FLOODED"
+    fleet_has_flag "$flags" logfull || printf '%s\n' "$FLEET_FLOODED" >> "$log"
+    [ "$code" -ne 0 ] || code=1
+  fi
+  return "$code"
 }
 
+# fleet_run_one LABEL LOCAL(0|1) PADDED_LABEL LOG STATUS_FILE WORDS...: WORDS,
+# then aiup system when FLEET_SYSTEM_WORDS is set. Writes "CODE SECONDS
+# FAILED_WORD" to STATUS_FILE and what the output said to STATUS_FILE.flags.
+fleet_run_one() {
+  local label="$1" is_local="$2" padded="$3" log="$4" status_file="$5" start code step_code step failed=-
+  local flags="$5.flags"
+  shift 5
+  start=$SECONDS
+  umask 077
+  if [ -L "$log" ] || ! : 2>/dev/null > "$log"; then log=/dev/null; fi
+  [ "$log" = /dev/null ] || chmod 600 "$log" 2>/dev/null || true
+  : > "$flags"
+  step="${1:-update}"
+  case "$step" in -*) step=update ;; esac
+  fleet_run_step "$label" "$is_local" "$padded" "$log" "$flags" "$step" "$@"
+  code=$?
+  # macOS has no aiup system, so there is nothing to do there.
+  [ "$step" != system ] || [ "$code" -ne 2 ] || ! fleet_has_flag "$flags" nosystem || code=0
+  [ "$code" -eq 0 ] || failed="$step"
+  # aiup system runs after a failed update too, but not when the computer could
+  # not be reached, has no aiup, or the run was stopped (Ctrl-C or too much output).
+  if [ -n "$FLEET_SYSTEM_WORDS" ] && [ "$code" -ne 127 ] && [ "$code" -lt 128 ] && \
+      ! fleet_has_flag "$flags" notfound && ! fleet_has_flag "$flags" flooded; then
+    printf '%s  aiup fleet: now `aiup %s`\n' "$padded" "$FLEET_SYSTEM_WORDS"
+    fleet_has_flag "$flags" logfull || printf 'aiup fleet: now `aiup %s`\n' "$FLEET_SYSTEM_WORDS" >> "$log"
+    # shellcheck disable=SC2086  # fixed command and flag words
+    fleet_run_step "$label" "$is_local" "$padded" "$log" "$flags" system $FLEET_SYSTEM_WORDS
+    step_code=$?
+    [ "$step_code" -ne 2 ] || ! fleet_has_flag "$flags" nosystem || step_code=0
+    if [ "$code" -eq 0 ] && [ "$step_code" -ne 0 ]; then code=$step_code; failed=system; fi
+  fi
+  printf '%s %s %s\n' "$code" $((SECONDS - start)) "$failed" > "$status_file"
+}
+
+# fleet_describe CODE LOCAL(0|1) FLAGS_FILE FAILED_WORD MAIN_WORD
 fleet_describe() {
-  local code="$1" is_local="$2" log="$3"
-  if [ "$code" -eq 0 ]; then printf 'done'
+  local code="$1" is_local="$2" flags="$3" failed="$4" main="$5"
+  if [ "$code" -eq 0 ]; then
+    if [ "$main" = system ] && fleet_has_flag "$flags" nosystem; then printf 'skipped: no aiup system'
+    elif fleet_has_flag "$flags" sudo; then printf 'deferred: sudo password'
+    elif fleet_has_flag "$flags" deferred; then printf 'done, some deferred'
+    elif fleet_has_flag "$flags" nosystem; then printf 'done, no aiup system'
+    else printf 'done'
+    fi
+  elif fleet_has_flag "$flags" flooded; then printf 'stopped: too much output'
   elif [ "$is_local" -eq 0 ] && [ "$code" -eq 255 ]; then printf 'could not connect over SSH'
-  elif [ "$code" -eq 127 ] || grep -q "$FLEET_NOT_FOUND_WINDOWS" "$log" 2>/dev/null; then printf 'aiup not found on its PATH'
+  elif [ "$code" -eq 127 ] || fleet_has_flag "$flags" notfound; then printf 'aiup not found on its PATH'
   elif [ "$code" -eq 130 ]; then printf 'stopped'
+  elif [ "$failed" = system ] && fleet_has_flag "$flags" tooold; then printf 'aiup too old for fleet system'
+  elif [ "$failed" = system ] && fleet_has_flag "$flags" needsauto; then printf 'needs settings system auto'
   else printf 'something failed (exit %s)' "$code"
   fi
 }
@@ -13284,7 +13476,9 @@ fleet_stop_all() {
 # fleet_run WORDS...: this Mac plus every listed host that is not this Mac.
 fleet_run() {
   local file names host labels="" local_label="" remote_count=0 width=0 index label is_local
-  local padded logs code seconds good=0 total=0 any_ssh=0 shown summary="" note
+  local padded logs code seconds failed good=0 total=0 any_ssh=0 any_auto=0 any_old=0 any_reboot=0 shown summary="" note
+  local main="${1:-update}"
+  case "$main" in -*) main=update ;; esac
   file="$(fleet_file)"
   names="$(fleet_self_names)"
   while IFS= read -r host; do
@@ -13312,7 +13506,8 @@ $labels"
   fi
   logs="$STATE_DIR/fleet"
   [ ! -L "$logs" ] || { fleet_say_error "refusing symbolic-link state path: $logs"; return 1; }
-  mkdir -p "$logs" || { fleet_say_error "could not create $logs"; return 1; }
+  (umask 077; mkdir -p "$logs") || { fleet_say_error "could not create $logs"; return 1; }
+  chmod 700 "$logs" 2>/dev/null || true
   FLEET_TMP_DIR="$(mktemp -d "$STATE_DIR/.fleet.XXXXXX")" || { fleet_say_error "could not create a temporary folder"; return 1; }
   while IFS= read -r label; do
     [ -n "$label" ] || continue
@@ -13320,8 +13515,9 @@ $labels"
   done <<EOF_FLEET_WIDTH
 $labels
 EOF_FLEET_WIDTH
-  shown="aiup${*:+ $*}"
-  printf 'aiup fleet: running `%s` on %s\n' "$shown" "$(printf '%s' "$labels" | sed '/^$/d' | paste -s -d, - | sed 's/,/, /g')"
+  shown="\`aiup${*:+ $*}\`"
+  [ -z "$FLEET_SYSTEM_WORDS" ] || shown="$shown, then \`aiup $FLEET_SYSTEM_WORDS\`"
+  printf 'aiup fleet: running %s on %s\n' "$shown" "$(printf '%s' "$labels" | sed '/^$/d' | paste -s -d, - | sed 's/,/, /g')"
   trap fleet_stop_all INT TERM
   index=0
   while IFS= read -r label; do
@@ -13345,13 +13541,20 @@ EOF_FLEET_RUN
     [ "$index" -ne 1 ] || is_local=1
     code=1
     seconds=0
-    [ ! -f "$FLEET_TMP_DIR/$index" ] || read -r code seconds < "$FLEET_TMP_DIR/$index"
+    failed=-
+    [ ! -f "$FLEET_TMP_DIR/$index" ] || read -r code seconds failed < "$FLEET_TMP_DIR/$index"
     [ "$code" -ne 0 ] || good=$((good + 1))
-    [ "$is_local" -eq 1 ] || [ "$code" -ne 255 ] || any_ssh=1
+    [ "$is_local" -eq 1 ] || [ "$code" -ne 255 ] || fleet_has_flag "$FLEET_TMP_DIR/$index.flags" flooded || any_ssh=1
+    if [ "$code" -ne 0 ] && [ "$failed" = system ]; then
+      if fleet_has_flag "$FLEET_TMP_DIR/$index.flags" tooold; then any_old=1
+      elif fleet_has_flag "$FLEET_TMP_DIR/$index.flags" needsauto; then any_auto=1
+      fi
+    fi
     note=""
-    [ "$is_local" -eq 0 ] || note=" (this computer)"
+    if fleet_has_flag "$FLEET_TMP_DIR/$index.flags" reboot; then note="  reboot needed"; any_reboot=1; fi
+    [ "$is_local" -eq 0 ] || note="$note (this computer)"
     summary="$summary$(printf "  %-${width}s  %-28s %7s%s" "$label" \
-      "$(fleet_describe "$code" "$is_local" "$logs/$(fleet_safe_name "$label").log")" \
+      "$(fleet_describe "$code" "$is_local" "$FLEET_TMP_DIR/$index.flags" "$failed" "$main")" \
       "$(fleet_duration "$seconds")" "$note")
 "
   done <<EOF_FLEET_SUMMARY
@@ -13364,6 +13567,9 @@ EOF_FLEET_SUMMARY
   printf '\naiup fleet: %s computer%s, %s done, %s not\n%s' "$total" "$note" "$good" $((total - good)) "$summary"
   printf 'Full output for each computer: %s\n' "$logs"
   [ "$any_ssh" -eq 0 ] || printf 'A host that could not connect needs key-based SSH that works with `ssh HOST aiup version` (no password or host-key prompt).\n'
+  [ "$any_old" -eq 0 ] || printf 'A computer that says "aiup too old for fleet system" has an aiup from before fleet system. Update aiup on that computer, or run aiup system there.\n'
+  [ "$any_auto" -eq 0 ] || printf 'A computer that says "needs settings system auto" has an older aiup. Update aiup there, or run aiup system on that computer.\n'
+  [ "$any_reboot" -eq 0 ] || printf 'aiup fleet never restarts a computer. Restart the ones that need it when it suits you.\n'
   [ "$good" -eq "$total" ]
 }
 
@@ -13463,42 +13669,68 @@ EOF_FLEET_LIST
   [ "$count" -gt 0 ] || printf '  (empty) aiup fleet runs on this computer only.\n  Add hosts with aiup fleet add HOST..., or aiup fleet discover with Tailscale.\n'
 }
 
-# fleet_probe SHORT FQDN OUT: writes "NAME<TAB>VERSION" for the name that
-# answered over SSH (VERSION empty without aiup), or nothing when neither did.
+# Whether text looks like what aiup version prints (YYYY.MM.DD-NN): a digit,
+# then up to 39 of 0-9 A-Z a-z . + -.
+fleet_version_like() {
+  local LC_ALL=C
+  [ -n "$1" ] && [ "${#1}" -le 40 ] || return 1
+  case "$1" in [0-9]*) ;; *) return 1 ;; esac
+  case "$1" in *[!0-9A-Za-z.+-]*) return 1 ;; esac
+  return 0
+}
+
+# fleet_probe SHORT FQDN OUT: writes "NAME<TAB>REPLIED<TAB>VERSION" for the
+# name that answered over SSH (REPLIED 1 when aiup version exited 0, VERSION
+# empty unless the reply looks like a version), or nothing when neither did.
+# The reply is cleaned like fleet output before anything of it is shown.
 fleet_probe() {
-  local name output code
+  local name output code replied
   for name in "$1" "$2"; do
     [ -n "$name" ] && [ "$name" != - ] || continue
     # shellcheck disable=SC2086  # fixed option words
-    output="$(ssh $FLEET_PROBE_OPTIONS "$name" aiup version 2>/dev/null </dev/null)"
+    output="$(ssh $FLEET_PROBE_OPTIONS "$name" aiup version 2>/dev/null </dev/null | head -c 65536 | tr -d '\000')"
     code=$?
     [ "$code" -ne 255 ] || continue
-    output="$(printf '%s\n' "$output" | tr -d '\r' | sed '/^[[:space:]]*$/d' | tail -n 1 | cut -c1-40)"
-    [ "$code" -eq 0 ] || output=""
-    printf '%s\t%s\n' "$name" "$output" > "$3"
+    output="$(printf '%s\n' "$output" | LC_ALL=C sed -E "${FLEET_CLEAN_SED[@]}" | sed -n '/[^[:space:]]/p' | tail -n 1)"
+    output="$(fleet_trim "$output")"
+    output="${output#aiup }"
+    replied=0
+    [ "$code" -ne 0 ] || replied=1
+    [ "$replied" -eq 1 ] && fleet_version_like "$output" || output=""
+    printf '%s\t%s\t%s\n' "$name" "$replied" "$output" > "$3"
     return 0
   done
   : > "$3"
 }
 
 fleet_discover() {
-  local add_all="$1" lines kind short fqdn system index=0 width=0 listed answer version state addable="" reply count
-  lines="$(fleet_tailnet_lines 2>/dev/null)" || {
+  local add_all="$1" all_owners="$2" lines kind short fqdn system owner index=0 width=0 owner_width=0
+  local listed answer replied version state addable="" reply count left_out mine=" of yours"
+  lines="$(fleet_tailnet_lines "$all_owners" 2>/dev/null)" || {
     fleet_say_error "aiup fleet discover needs Tailscale installed and running. Without it, add hosts by name: aiup fleet add HOST..."
     return 1
   }
   command -v ssh >/dev/null 2>&1 || { fleet_say_error "ssh is not on PATH"; return 1; }
+  left_out="$(printf '%s\n' "$lines" | awk -F "$FLEET_TAB" '$1 == "leftout" { print $2; exit }')"
+  case "$left_out" in ''|*[!0-9]*) left_out=0 ;; esac
+  if [ "$left_out" -gt 0 ] && [ "$all_owners" -eq 0 ] && printf '%s\n' "$lines" | grep -q "^selftagged$FLEET_TAB"; then
+    printf 'This computer has Tailscale tags, so it has no owner to match and every other computer was left out (%s). aiup fleet discover --all-owners lists them.\n' "$left_out"
+  elif [ "$left_out" -gt 0 ]; then
+    printf 'Left out %s tailnet computer(s) owned by someone else, shared with you or tagged. aiup fleet discover --all-owners lists them too.\n' "$left_out"
+  fi
   lines="$(printf '%s\n' "$lines" | grep "^peer$FLEET_TAB" || true)"
+  [ "$all_owners" -eq 0 ] || mine=""
   if [ -z "$lines" ]; then
-    printf 'No other Linux, macOS or Windows computers are online on this tailnet.\n'
+    printf 'No other Linux, macOS or Windows computers%s are online on this tailnet.\n' "$mine"
     return 0
   fi
   FLEET_TMP_DIR="$(mktemp -d "$STATE_DIR/.fleet.XXXXXX")" || { fleet_say_error "could not create a temporary folder"; return 1; }
   count="$(printf '%s\n' "$lines" | wc -l | tr -d ' ')"
   printf 'Asking %s tailnet computer(s) for `aiup version` over SSH...\n' "$count"
-  while IFS="$FLEET_TAB" read -r kind short fqdn system; do
+  while IFS="$FLEET_TAB" read -r kind short fqdn system owner; do
     index=$((index + 1))
     [ "${#short}" -le "$width" ] || width="${#short}"
+    [ "${#owner}" -le "$owner_width" ] || owner_width="${#owner}"
     fleet_probe "$short" "$fqdn" "$FLEET_TMP_DIR/$index" &
   done <<EOF_FLEET_PEERS
 $lines
@@ -13506,19 +13738,25 @@ EOF_FLEET_PEERS
   wait
   listed=" $(fleet_hosts | tr '[:upper:]' '[:lower:]' | tr '\n' ' ')"
   index=0
-  while IFS="$FLEET_TAB" read -r kind short fqdn system; do
+  while IFS="$FLEET_TAB" read -r kind short fqdn system owner; do
     index=$((index + 1))
     answer=""
+    replied=0
     version=""
-    [ ! -s "$FLEET_TMP_DIR/$index" ] || IFS="$FLEET_TAB" read -r answer version < "$FLEET_TMP_DIR/$index"
+    [ ! -s "$FLEET_TMP_DIR/$index" ] || IFS="$FLEET_TAB" read -r answer replied version < "$FLEET_TMP_DIR/$index"
     if [ -n "$version" ]; then state="aiup $version"
+    elif [ "$replied" = 1 ]; then state="answered, no aiup version"
     elif [ -n "$answer" ]; then state="SSH works, no aiup"
     else state="SSH did not connect"; fi
     case "$listed" in
       *" $short "*|*" $(fleet_lower "$fqdn") "*) state="$state, listed" ;;
       *) [ -z "$version" ] || addable="$addable $answer" ;;
     esac
-    printf "  %-${width}s  %-8s %s\n" "$short" "$system" "$state"
+    if [ "$all_owners" -eq 1 ]; then
+      printf "  %-${width}s  %-8s  %-${owner_width}s %s\n" "$short" "$system" "$owner" "$state"
+    else
+      printf "  %-${width}s  %-8s %s\n" "$short" "$system" "$state"
+    fi
   done <<EOF_FLEET_RESULTS
 $lines
 EOF_FLEET_RESULTS
@@ -13543,12 +13781,15 @@ EOF_FLEET_RESULTS
 
 # fleet_main ARGS...: the whole command line (flags may appear anywhere).
 fleet_main() {
-  local word sub="" seen_fleet=0 add_all=0 pass="" hosts=""
+  local word sub="" seen_fleet=0 add_all=0 all_owners=0 with_system=0 pass="" system_pass=" --yes" hosts=""
   for word in "$@"; do
     case "$word" in
-      --dry-run|--force|--show-unchanged|--verbose|--refresh) pass="$pass $word" ;;
+      --dry-run|--verbose) pass="$pass $word"; system_pass="$system_pass $word" ;;
+      --force|--show-unchanged|--refresh) pass="$pass $word" ;;
       --plain) export NO_COLOR=1 ;;
       --add) add_all=1 ;;
+      --all-owners) all_owners=1 ;;
+      --system) with_system=1 ;;
       -*) usage_error "unknown option '$word' for aiup fleet"; return 2 ;;
       *)
         if [ "$seen_fleet" -eq 0 ]; then seen_fleet=1
@@ -13565,6 +13806,14 @@ fleet_main() {
     usage_error "expected: aiup fleet discover --add"
     return 2
   fi
+  if [ "$all_owners" -eq 1 ] && [ "$sub" != discover ]; then
+    usage_error "expected: aiup fleet discover --all-owners"
+    return 2
+  fi
+  if [ "$with_system" -eq 1 ] && [ "$sub" != update ]; then
+    usage_error "expected: aiup fleet --system (a plain update, then aiup system)"
+    return 2
+  fi
   case "$sub" in
     add|remove)
       [ -n "$hosts" ] || { usage_error "expected: aiup fleet $sub HOST..."; return 2; }
@@ -13576,9 +13825,12 @@ fleet_main() {
   [ -z "$hosts" ] || { usage_error "expected: $FLEET_USAGE"; return 2; }
   case "$sub" in
     list) fleet_list ;;
-    discover) fleet_discover "$add_all" ;;
+    discover) fleet_discover "$add_all" "$all_owners" ;;
     *)
       case "$FLEET_RUN_COMMANDS" in *" $sub "*) ;; *) usage_error "expected: $FLEET_USAGE"; return 2 ;; esac
+      # aiup system has no approval flag; it takes only --dry-run and --verbose.
+      [ "$sub" != system ] || pass="$system_pass"
+      [ "$with_system" -eq 0 ] || FLEET_SYSTEM_WORDS="system$system_pass"
       [ "$sub" = update ] || pass=" $sub$pass"
       # shellcheck disable=SC2086  # fixed command and flag words
       set -- $pass
