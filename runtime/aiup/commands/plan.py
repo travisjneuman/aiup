@@ -8,6 +8,7 @@ Windows for approval`` and ``needs an elevated terminal`` (Windows).
 
 from __future__ import annotations
 
+import json
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
@@ -18,6 +19,8 @@ from aiup.engine.check import CheckItem, check_items
 from aiup.engine.prefs import IdRules, load_preferences, policy_reason
 from aiup.engine.privilege import SUDO_PROVIDERS
 from aiup.engine.releasenotes import lookup_notes
+from aiup.engine.report import Report
+from aiup.engine.run import pending_system_updates, system_update_lines
 from aiup.errors import EXIT_OK, AiupError
 
 if TYPE_CHECKING:
@@ -40,6 +43,18 @@ def run(args: "Args", ctx: Optional["Context"]) -> int:
         items = check_items(ctx, catalog, ())
     except (OSError, ValueError, AiupError):
         checked = False
+    system = pending_system_updates(ctx)
+    if ctx.json_output:
+        report = Report(ctx, "check")
+        for item in items:
+            report.record(item.row)
+        doc = report.json_document()
+        doc.update(schema="aiup-plan-v1", mode="plan", system_updates=system, checked=checked)
+        stream = ctx.json_out or _common.stdout()
+        json.dump(doc, stream, indent=2)
+        stream.write("\n")
+        stream.flush()
+        return EXIT_OK
     tools = [item.job.tool for item in items] if checked else list(_common.installed_copies(ctx, catalog))
     by_tool: Dict[str, CheckItem] = {item.job.tool: item for item in items}
     ready = [item for item in items if item.row.result == "update"]
@@ -47,17 +62,25 @@ def run(args: "Args", ctx: Optional["Context"]) -> int:
 
     cards: List[Card] = []
     if checked:
-        count = _common.plural(len(ready), "update")
+        count = _common.plural(len(ready), "tool update")
         cards.append(("Preview only · no packages will change",
-                      count + " ready, from a read-only check. Exact download sizes depend on each updater; "
-                      "aiup never replaces an open app. Run aiup to install them."))
+                      count + " found by the read-only check. Exact download sizes depend on each updater."))
     else:
         cards.append(("Preview only · no packages will change",
                       "The version check could not run, so this lists what a run would check. Exact download "
                       "sizes depend on each updater; aiup never replaces an open app."))
+    if system and ctx.settings.system == "report":
+        cards.append(("System updates · report only", "Run aiup settings system auto to apply them on the next run."))
+    elif system and ctx.settings.system == "ask":
+        cards.append(("System updates · ask first", "Run aiup in a terminal to approve the system upgrades."))
     for tool in tools:
         cards.append(_card(ctx, catalog, tool, by_tool.get(tool), policy_reason(prefs, tool), notes))
     _common.cards("maintenance plan", _grouped(cards, args.all_rows))
+    lines = system_update_lines(system)
+    if lines:
+        out = _common.stdout()
+        out.write("\n".join(lines) + "\n")
+        out.flush()
     return EXIT_OK
 
 

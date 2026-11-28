@@ -2,7 +2,7 @@
 set -u
 set -o pipefail
 
-AIUP_VERSION="2026.11.28-02"
+AIUP_VERSION="2026.11.28-03"
 
 # macOS starts shells with a soft limit of 256 open files. Bash 3.2 holds the
 # descriptor of every < <(...) in a loop until the enclosing function returns,
@@ -239,6 +239,18 @@ AIUP_MAS_OUTDATED=''
 AIUP_MAS_NOTE=''
 AIUP_MAS_BROKEN=0
 AIUP_MAS_ROW=''
+# Apple Software Update snapshot and the decisions shared by its rows.
+AIUP_SW_READY=0
+AIUP_SW_MODE=report
+AIUP_SW_ROWS=''
+AIUP_SW_NOTE=''
+AIUP_SW_ROW=''
+AIUP_SW_ALL=0
+AIUP_SW_CONSENT=''
+AIUP_SW_TTY=0
+AIUP_SW_BULK_DONE=0
+AIUP_SW_INSTALL_NOTE=''
+AIUP_SW_REBOOT=0
 # User recipes (recipes_load), one entry per [ID] block in file order. HERE is
 # 1 when the block's os list names macos; REASON is "line N: ..." for a
 # refused block; SUDO is 1 or 0; command values stay as written and are split
@@ -936,10 +948,11 @@ run_with_heartbeat() {
     return 0
   fi
 
-  local start_ts pid='' rc elapsed hb_pid='' saved_traps hb_rc=0 hb_waited=0 direct_sudo=0
+  local start_ts pid='' rc elapsed hb_pid='' saved_traps hb_rc=0 hb_waited=0 direct_sudo=0 direct_tty=0
   case "${1##*/}" in
     sudo) direct_sudo=1 ;;
     recipe_exec_update) case "${2:-}" in tty|n) direct_sudo=1 ;; esac ;;
+    sw_exec_tty) direct_sudo=1; direct_tty=1 ;;
   esac
   # After Ctrl-C, start nothing new (an updater's fallback command included).
   [ "$AIUP_INTERRUPTED" -eq 0 ] || return 130
@@ -971,7 +984,7 @@ run_with_heartbeat() {
           [ -z "$sudo_pids" ] || exit 124
           break
         fi
-        if [ "$UPDATE_REPORT_ACTIVE" -eq 1 ] && [ "$AIUP_VERBOSE" -eq 0 ] && [ -t 4 ] && [ -z "${NO_COLOR:-}" ]; then
+        if [ "$direct_tty" -eq 0 ] && [ "$UPDATE_REPORT_ACTIVE" -eq 1 ] && [ "$AIUP_VERBOSE" -eq 0 ] && [ -t 4 ] && [ -z "${NO_COLOR:-}" ]; then
           if [ "$UPDATE_REPORT_COMPLETED" -lt "${#UPDATE_REPORT_TOOLS[@]}" ]; then
             progress="$(printf '[%s/%s] %.24s' "$((UPDATE_REPORT_COMPLETED + 1))" "${#UPDATE_REPORT_TOOLS[@]}" "$UPDATE_REPORT_CURRENT_TOOL")"
           else
@@ -2449,7 +2462,7 @@ catalog_category() {
           fi
           ;;
         __cat:*) printf '%s\n' "${1#__cat:}" ;;
-        di:*|usr:*|mas:*) printf 'detected\n' ;;
+        di:*|usr:*|mas:*|sw:*) printf 'detected\n' ;;
         *) printf 'coding-agents\n' ;;
       esac
       ;;
@@ -2607,6 +2620,7 @@ catalog_kind() {
     bc:*) printf "brew-cask\n"; return ;;
     usr:*) printf "recipe\n"; return ;;
     mas:*) printf "mas\n"; return ;;
+    sw:*) printf "softwareupdate\n"; return ;;
   esac
   local manifest_kind
   case "$AIUP_CHANNEL_MAP" in
@@ -4909,6 +4923,7 @@ version_of_tool() {
       version="$(mas_app_version "$tool")"
       printf '%s\n' "${version:-not installed}"
       return 0 ;;
+    sw:*) printf 'not installed\n'; return 0 ;;
   esac
   ensure_system_npm_prefix
   if [ "$tool" = 'npm' ]; then
@@ -5197,7 +5212,7 @@ live_source_spec() {
     # The v2 installer downloads the native build of this npm release.
     opencode) printf 'npm\t@opencode/cli\n' ;;
     aider) printf 'pypi\taider-chat\n' ;;
-    bf:*|bc:*|usr:*|mas:*|goose|screenpipe) return 1 ;;
+    bf:*|bc:*|usr:*|mas:*|sw:*|goose|screenpipe) return 1 ;;
     *)
       kind="$(catalog_kind "$tool")"
       case "$kind" in
@@ -6083,6 +6098,7 @@ install_method_of() {
   case "$1" in
     usr:*) printf 'recipe\n'; return ;;
     mas:*) printf 'mas\n'; return ;;
+    sw:*) printf 'softwareupdate\n'; return ;;
   esac
   channel_overridden "$1" && { generic_method "$1"; return; }
   case "$1" in
@@ -6172,6 +6188,7 @@ tool_is_present() {
     bc:*) brew_cask_installed "${1#bc:}"; return ;;
     usr:*) recipe_present "$1"; return ;;
     mas:*) mas_app_present "$1"; return ;;
+    sw:*) sw_lookup "$1"; return ;;
   esac
   local tool="$1"
   local bin cmd expected
@@ -10167,8 +10184,8 @@ recipe_cmd_approve() {
 }
 
 # ----- Mac App Store (mas) ------------------------------------------------------
-# aiup settings mas auto|report|off. report is the default. auto updates App
-# Store apps with mas upgrade (no sudo), and off leaves them out. Rows
+# aiup settings mas auto|report|off. The default, auto, updates App Store
+# apps with mas upgrade (no sudo). The off setting leaves them out. Rows
 # use the id mas:APPID and the app's name as the label.
 
 # mas list lines as id<TAB>name<TAB>version; outdated lines as
@@ -10345,15 +10362,266 @@ mas_check_status() {
   CHECK_STATUS=current
 }
 
-# Reads recipes and the App Store lists into this shell before workers start.
+# ----- Apple Software Update ---------------------------------------------------
+
+# A row holds ID, exact Apple label, title, version, restart flag, and kind.
+# Encode the label losslessly so an ID can be passed to holds and exports.
+sw_parse_list() {
+  python3 - "$1" "$2" <<'PYSWLIST'
+import re, sys
+from pathlib import Path
+from urllib.parse import quote
+
+data = Path(sys.argv[1]).read_text(encoding="utf-8")
+current = re.match(r"(\d+)(?:\.|$)", sys.argv[2])
+header = re.compile(r"^\s*[*-]\s+Label:\s*(.+?)\s*$")
+field = re.compile(r"(?:^|,\s*|\t+)([A-Za-z][A-Za-z ]*):[ \t]*")
+controls = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+items = {}
+label = ""
+for raw in data.splitlines():
+    match = header.fullmatch(raw)
+    if match:
+        label = match[1]
+        if label.startswith("-") or controls.search(label) or label in items:
+            raise SystemExit(1)
+        items[label] = {}
+        continue
+    if re.match(r"^\s*[*-]\s+", raw):
+        raise SystemExit(1)
+    if not label:
+        continue
+    line = raw.strip()
+    fields = list(field.finditer(line))
+    for i, match in enumerate(fields):
+        end = fields[i + 1].start() if i + 1 < len(fields) else len(line)
+        items[label][match[1]] = controls.sub(" ", line[match.end():end]).strip(" ,")
+
+if not items and not re.search(r"(?im)^\s*No new software available\.?\s*$", data):
+    raise SystemExit(1)
+rows = []
+for label, fields in items.items():
+    title = fields.get("Title") or label
+    version = fields.get("Version")
+    if not version:
+        raise SystemExit(1)
+    kind = "update"
+    if any(re.match(r"(?i)(?:macOS|OS X)\b", value) for value in (label, title)):
+        target = re.match(r"(\d+)(?:\.|$)", version)
+        if not target or not current:
+            kind = "review"
+        elif target[1] != current[1]:
+            kind = "major"
+    restart = int(fields.get("Action", "").lower() == "restart")
+    rows.append(("sw:" + quote(label, safe=""), label, title, version, str(restart), kind))
+for row in rows:
+    print("\t".join(row))
+PYSWLIST
+}
+
+sw_load() {
+  [ "$AIUP_SW_READY" -eq 0 ] || return 0
+  AIUP_SW_READY=1
+  if capture_fixture_enabled || [ -n "${AIUP_FAKE_PROVIDER_COMMAND:-}" ]; then return 0; fi
+  if ! AIUP_SW_MODE="$(preferences setting system)"; then
+    AIUP_SW_NOTE='macOS updates were not checked. Fix your aiup preferences first.'
+    return 0
+  fi
+  local raw='' version
+  ! ensure_dir "$STATE_DIR" || raw="$(mktemp "$STATE_DIR/.softwareupdate.XXXXXX" 2>/dev/null)" || raw=''
+  if [ -n "$raw" ] && LC_ALL=C bounded_provider_capture "$raw" 60 /bin/sh -c 'exec /usr/sbin/softwareupdate --list 2>&1' </dev/null; then
+    version="$(/usr/bin/sw_vers -productVersion 2>/dev/null)" || version=''
+    if AIUP_SW_ROWS="$(sw_parse_list "$raw" "$version" 2>/dev/null)"; then
+      rm -f "$raw"
+      return 0
+    fi
+  fi
+  [ -z "$raw" ] || rm -f "$raw"
+  AIUP_SW_NOTE='Could not check macOS updates. Try again or open Software Update in System Settings.'
+}
+
+sw_ids() {
+  local id
+  while IFS=$'\t' read -r id _; do
+    [ -z "$id" ] || printf '%s\n' "$id"
+  done <<< "$AIUP_SW_ROWS"
+}
+
+sw_lookup() {
+  local row
+  sw_load
+  AIUP_SW_ROW=''
+  while IFS= read -r row; do
+    case "$row" in "$1"$'\t'*) AIUP_SW_ROW="$row"; return 0 ;; esac
+  done <<< "$AIUP_SW_ROWS"
+  return 1
+}
+
+# Title, label, and version come from the same snapshot used for the install.
+sw_label_of() {
+  local title
+  sw_lookup "$1" || return 0
+  IFS=$'\t' read -r _ _ title _ <<< "$AIUP_SW_ROW"
+  printf '%s\n' "$title"
+}
+
+sw_list_only_note() {
+  case "$1" in
+    major) printf 'Major macOS upgrade. Install it from System Settings.\n' ;;
+    review) printf 'Could not determine the macOS version. Review this update in System Settings.\n' ;;
+    *) [ "$AIUP_SW_MODE" != report ] || printf 'macOS updates are set to report. Change with aiup settings system auto.\n' ;;
+  esac
+}
+
+sw_check_status() {
+  local tool="$1" restart kind policy
+  CHECK_STATUS=unverified
+  CHECK_NOTE=''
+  if ! sw_lookup "$tool"; then
+    if [ -n "$AIUP_SW_NOTE" ]; then CHECK_NOTE="$AIUP_SW_NOTE"
+    else CHECK_STATUS=skipped; CHECK_NOTE='This update is no longer listed.'
+    fi
+    return 0
+  fi
+  IFS=$'\t' read -r _ _ _ CHECK_AVAILABLE restart kind <<< "$AIUP_SW_ROW"
+  policy="$(policy_reason "$tool")" || { CHECK_NOTE='Fix your aiup preferences first.'; return 0; }
+  CHECK_NOTE="${policy:-$(sw_list_only_note "$kind")}"
+  CHECK_STATUS=skipped
+  [ -z "$CHECK_NOTE" ] || return 0
+  CHECK_STATUS=update
+  [ "$AIUP_SW_MODE" != ask ] || CHECK_NOTE='aiup asks before installing in a terminal.'
+  if [ "$restart" -eq 1 ]; then CHECK_NOTE="${CHECK_NOTE:+$CHECK_NOTE }Restart needed after installation."; fi
+}
+
+# Use --all only for a full run in which every advertised update is eligible.
+# A held or excluded Apple ID may have disappeared from the current list.
+sw_can_install_all() {
+  [ "$AIUP_SW_ALL" -eq 1 ] || return 1
+  policy_reasons_prime || return 1
+  case $'\n'"$AIUP_POLICY_REASONS" in *$'\n'sw:*) return 1 ;; esac
+  local id kind
+  while IFS=$'\t' read -r id _ _ _ _ kind; do
+    [ -n "$id" ] && [ "$kind" = update ] || return 1
+  done <<< "$AIUP_SW_ROWS"
+}
+
+# sudo and Apple's volume-owner prompt both need the terminal's input and
+# output. Keep the password prompt off the log and out of heartbeat redraws.
+sw_exec_tty() {
+  exec /usr/bin/sudo /usr/sbin/softwareupdate "$@" </dev/tty >/dev/tty 2>&1
+}
+
+sw_install() {
+  local rc=0 err=''
+  AIUP_SW_INSTALL_NOTE=''
+  if [ "$AIUP_SW_TTY" -eq 1 ]; then
+    if [ "$DRY_RUN" -eq 0 ]; then printf '\n' >/dev/tty; fi
+    run_step_with_timeout "$VENDOR_STEP_SECONDS" 'Install macOS updates' sw_exec_tty "$@" || rc=$?
+  elif [ "$DRY_RUN" -eq 1 ]; then
+    run_step_with_timeout "$VENDOR_STEP_SECONDS" 'Install macOS updates' /usr/bin/sudo -n /usr/sbin/softwareupdate "$@" || rc=$?
+  else
+    err="$(mktemp "$STATE_DIR/.softwareupdate-errors.XXXXXX" 2>/dev/null)" || {
+      AIUP_SW_INSTALL_NOTE='Could not open the macOS update log. Try again.'
+      return 0
+    }
+    LC_ALL=C run_step_with_timeout "$VENDOR_STEP_SECONDS" 'Install macOS updates' /usr/bin/sudo -n /usr/sbin/softwareupdate "$@" </dev/null 2>"$err" || rc=$?
+    if [ "$rc" -ne 0 ] && grep -Eiq '^sudo:.*(password is required|terminal is required|no tty present)' "$err"; then
+      AIUP_SW_INSTALL_NOTE='macOS updates need an administrator password: run aiup in a terminal.'
+    fi
+    cat "$err" >&2
+    rm -f "$err"
+  fi
+  [ "$AIUP_INTERRUPTED" -eq 0 ] || return 130
+  [ "$rc" -ne 0 ] || return 0
+  if [ -z "$AIUP_SW_INSTALL_NOTE" ]; then
+    if [ "$AIUP_SW_TTY" -eq 0 ]; then
+      AIUP_SW_INSTALL_NOTE='macOS updates could not finish: run aiup in a terminal. A Mac user password may be needed.'
+    else
+      AIUP_SW_INSTALL_NOTE='macOS updates could not finish. Review the Software Update output above.'
+    fi
+    if [ "$AIUP_STEP_TIMED_OUT" -eq 1 ]; then AIUP_SW_INSTALL_NOTE="macOS updates timed out. $AIUP_SW_INSTALL_NOTE"; fi
+  fi
+}
+
+sw_run_update() {
+  local tool="$1" label version restart kind note
+  if ! sw_lookup "$tool"; then
+    if [ -n "$AIUP_SW_NOTE" ]; then
+      UPDATE_REPORT_NOTE="$AIUP_SW_NOTE"
+      update_status_set deferred
+      result_record deferred "$tool"
+    else
+      UPDATE_REPORT_NOTE='This update is no longer listed.'
+      update_status_set skipped
+      result_record skipped "$tool"
+    fi
+    return 0
+  fi
+  IFS=$'\t' read -r _ label _ version restart kind <<< "$AIUP_SW_ROW"
+  note="$(sw_list_only_note "$kind")"
+  if [ -n "$note" ]; then
+    UPDATE_REPORT_NOTE="Available: $version. $note"
+    update_status_set skipped
+    result_record skipped "$tool"
+    return 0
+  fi
+  if [ -z "$AIUP_SW_CONSENT" ]; then
+    AIUP_SW_CONSENT=allow
+    if [ -t 0 ] && tty_usable; then AIUP_SW_TTY=1; fi
+    if [ "$AIUP_SW_MODE" = ask ] && [ "$DRY_RUN" -eq 0 ]; then
+      if [ "$AIUP_SW_TTY" -eq 0 ]; then AIUP_SW_CONSENT=tty
+      elif ! confirm_tty 'Install the available macOS updates? [y/N] '; then AIUP_SW_CONSENT=declined
+      fi
+    fi
+  fi
+  case "$AIUP_SW_CONSENT" in
+    tty) note='Approval needed: run aiup in a terminal.' ;;
+    declined) note='Installation declined.' ;;
+  esac
+  if [ -n "$note" ]; then
+    UPDATE_REPORT_NOTE="Available: $version. $note"
+    update_status_set deferred
+    result_record deferred "$tool"
+    return 0
+  fi
+  if [ "$AIUP_SW_BULK_DONE" -eq 0 ]; then
+    if sw_can_install_all; then
+      AIUP_SW_BULK_DONE=1
+      sw_install --install --all --agree-to-license || return $?
+      if [ "$DRY_RUN" -eq 0 ] && [ -z "$AIUP_SW_INSTALL_NOTE" ]; then
+        case $'\n'"$AIUP_SW_ROWS"$'\n' in *$'\t1\tupdate\n'*) AIUP_SW_REBOOT=1 ;; esac
+      fi
+    else
+      sw_install --install --agree-to-license "$label" || return $?
+    fi
+  fi
+  if [ -n "$AIUP_SW_INSTALL_NOTE" ]; then
+    UPDATE_REPORT_NOTE="$AIUP_SW_INSTALL_NOTE Available: $version."
+    update_status_set deferred
+    result_record deferred "$tool"
+  elif [ "$DRY_RUN" -eq 1 ]; then
+    UPDATE_REPORT_NOTE="Would install $version."
+    update_status_set planned
+  else
+    if [ "$restart" -eq 1 ]; then
+      UPDATE_REPORT_NOTE='Restart needed to finish this update.'
+      AIUP_SW_REBOOT=1
+    fi
+    update_status_set updated
+    result_record completed "$tool"
+  fi
+}
+
+# Reads recipes and the Apple lists into this shell before workers start.
 # --all is for a plain run; otherwise only what TOOLS name.
 extra_items_prime() {
   local tool
-  if [ "${1:-}" = --all ]; then recipes_ready || true; mas_load; return 0; fi
+  if [ "${1:-}" = --all ]; then recipes_ready || true; mas_load; sw_load; return 0; fi
   for tool in "$@"; do
     case "$tool" in
       usr:*) recipes_ready || true ;;
       mas:*) mas_load ;;
+      sw:*) sw_load ;;
     esac
   done
 }
@@ -10375,9 +10643,9 @@ manifest_rows=[l.split('\t') for l in Path(manifest).read_text().splitlines() if
 ids={r[0] for r in manifest_rows}
 aliases={('bc:' if r[2]=='brew-cask' else 'bf:')+r[6]:r[0] for r in manifest_rows if len(r)>6 and r[6] and r[2] in ('brew-cask','brew-formula')}
 args=[aliases.get(a,a) for a in args]
-def valid_id(tool): return tool in ids or bool(re.fullmatch(r'b[cf]:[a-z0-9][a-z0-9@+._/-]*|usr:[a-z0-9][a-z0-9-]{0,39}|mas:[0-9]{1,15}',tool))
-DEFAULTS={'cleanup':'auto','recipes':'off','mas':'report'}
-CHOICES={'cleanup':('auto','review'),'recipes':('on','off'),'mas':('auto','report','off')}
+def valid_id(tool): return tool in ids or bool(re.fullmatch(r'b[cf]:[a-z0-9][a-z0-9@+._/-]*|usr:[a-z0-9][a-z0-9-]{0,39}|mas:[0-9]{1,15}|sw:(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+',tool))
+DEFAULTS={'cleanup':'auto','recipes':'on','mas':'auto','system':'auto'}
+CHOICES={'cleanup':('auto','review'),'recipes':('on','off'),'mas':('auto','report','off'),'system':('report','ask','auto')}
 def read():
     data=json.loads(path.read_text()) if path.exists() else {'excluded':[], 'holds':{}, 'groups':{}}
     if not isinstance(data,dict) or not isinstance(data.get('excluded'),list) or not isinstance(data.get('holds'),dict) or not isinstance(data.get('groups'),dict): raise ValueError('Invalid preferences')
@@ -10422,7 +10690,7 @@ try:
         data=read()
         if action in ('exclude','include','hold','unhold'):
             tool=args[0]
-            if not valid_id(tool): raise ValueError('Use a catalog ID, a bf:/bc: Homebrew ID, a usr: recipe ID or a mas: App Store ID')
+            if not valid_id(tool): raise ValueError('Use an ID from aiup check or aiup list.')
             if action=='exclude': data['excluded']=sorted(set(data['excluded']+[tool]))
             elif action=='include': data['excluded']=[t for t in data['excluded'] if t!=tool]
             elif action=='unhold': data['holds'].pop(tool,None)
@@ -10440,9 +10708,8 @@ try:
             data['groups'][name]=list(dict.fromkeys(args[1:]))
         elif action=='group-remove': data['groups'].pop(args[0],None)
         elif action=='merge':
-            # aiup import: add another Mac's preferences to these. Exclusions
-            # are added, a later hold date wins, a group of the same name is
-            # replaced, and the cleanup setting is taken from the file.
+            # aiup import merges exclusions and keeps the later hold date.
+            # Valid imported settings and groups replace local entries.
             incoming=json.loads(args[0])
             if not isinstance(incoming,dict): raise ValueError('Invalid imported preferences')
             for tool in incoming.get('excluded') or []:
@@ -10456,8 +10723,11 @@ try:
             for name,tools in (incoming.get('groups') or {}).items():
                 kept=[t for t in tools if t in ids] if isinstance(tools,list) else []
                 if re.fullmatch(r'[a-z0-9][a-z0-9-]{0,39}',name) and kept: data['groups'][name]=list(dict.fromkeys(kept))
-            if incoming.get('cleanup') in ('auto','review'): data['cleanup']=incoming['cleanup']
+            for key in ('cleanup','system'):
+                if incoming.get(key) in CHOICES[key]: data[key]=incoming[key]
         else: raise ValueError('Unknown preference operation')
+        for key in ('recipes','system'):
+            if data.get(key)==DEFAULTS[key]: data.pop(key)
         temp=lock/'next.json'
         with temp.open('x') as handle:
             os.chmod(temp,0o600);json.dump(data,handle,indent=2);handle.write('\n')
@@ -10570,11 +10840,13 @@ for line in sys.stdin:
 
 cmd_welcome() {
   {
-    printf 'Welcome to aiup\tAIUP updates supported installed tools and Homebrew packages. It does not install the entire catalog.\n'
+    printf 'Welcome to aiup\taiup updates supported installed tools, Homebrew packages, and Apple software.\n'
     printf '1 · Look before changing anything\taiup plan shows intended actions; aiup attention brings problems and next steps together.\n'
     printf '2 · Choose your cleanup preference\tAutomatic: aiup settings cleanup auto. Review first: aiup settings cleanup review. Cleanup finishes Homebrew uninstall for confirmed missing apps; it does not purge personal preferences.\n'
-    printf '3 · Run maintenance\taiup updates installed tools. Downloads may be needed and app updaters may ask running apps to close. Save your work first.\n'
-    printf 'App Store updates\taiup reports updates by default when mas is installed. To install them through aiup, run aiup settings mas auto.\n'
+    printf '3 · Run maintenance\tDownloads may be needed and app updaters may ask running apps to close. Save your work first.\n'
+    printf 'macOS updates\taiup installs updates for your macOS version by default. It may ask for a password. Restart when a result says you need to.\n'
+    printf 'App Store updates\taiup installs updates by default when mas is installed. Use aiup settings mas report to only list them.\n'
+    printf 'Recipes\tApproved recipes run by default. Review yours with aiup recipe.\n'
     printf '4 · Browse and recover\taiup list browses tools. aiup resume retries unfinished work after interruption. aiup history and aiup cleanup history show saved results.\n'
     printf 'Display and preferences\tUse --plain to turn off colors, --show-unchanged for complete results, and aiup settings to review preferences. Status words remain readable without color.\n'
     printf 'What aiup manages\taiup manages catalog tools; detected software is only listed. aiup owners shows ownership and paths, and aiup coverage shows what aiup supports. Finding two copies never makes aiup remove one.\n'
@@ -10613,7 +10885,7 @@ plan_ready_card() {
 # card with what's new; the rest are grouped. Nothing is installed.
 cmd_plan() {
   inventory_load apps
-  local tool policy path mode row status current latest text link i checked=0 up_to_date='' ready_count=0
+  local tool policy path mode row status current latest text link i shade note label checked=0 up_to_date='' ready_count=0 available_count=0
   local -a ready_tools=() ready_cards=()
   mode="$(preferences setting cleanup)" || return 1
   AIUP_CHECK_SILENT=1
@@ -10621,11 +10893,31 @@ cmd_plan() {
     checked=1
     local ready=''
     for row in ${UPDATE_REPORT_ROWS[@]+"${UPDATE_REPORT_ROWS[@]}"}; do
-      IFS=$'\t' read -r tool status current latest _ <<< "$row"
+      # Check rows end with three zeroes for run-log fields. Remove them
+      # before read so an empty note stays empty.
+      IFS=$'\t' read -r tool status current latest shade note <<< "${row%$'\t0\t0\t0'}"
+      case "$tool" in
+        sw:*)
+          ready_tools+=("$tool")
+          ready_count=$((ready_count + 1))
+          label="$(sw_label_of "$tool")"
+          if [ "$latest" != 'not installed' ] && [ "$latest" != unknown ]; then
+            available_count=$((available_count + 1))
+          fi
+          if [ "$status" = update ]; then
+            ready_cards+=("macOS updates · $label ($tool)"$'\t'"Install $latest. ${note:-aiup installs this update automatically.}")
+          elif [ "$status" = skipped ]; then
+            ready_cards+=("macOS updates · $label ($tool)"$'\t'"Available: $latest. $note")
+          else
+            ready_cards+=("macOS updates · $label ($tool)"$'\t'"$note")
+          fi
+          continue ;;
+      esac
       case "$status" in
         update)
           ready_tools+=("$tool")
           ready_count=$((ready_count + 1))
+          available_count=$((available_count + 1))
           if [[ "$tool" == mas:* ]] && [ "$AIUP_MAS_MODE" = report ]; then
             ready_cards+=("$tool · update available $current → $latest"$'\t''Run aiup settings mas auto to let aiup install App Store updates.')
           else
@@ -10643,18 +10935,17 @@ cmd_plan() {
     done < <(printf '%s' "$ready" | release_notes_lookup)
   fi
   AIUP_CHECK_SILENT=0
-  # cmd_check loaded the App Store snapshot in this shell. The selection
-  # below inherits it, even when the check had no installed tools to report.
-  mas_load
   {
     if [ "$checked" -eq 1 ]; then
       printf 'Preview only · no packages will change\t%s available, from a read-only check. Exact download sizes depend on each updater; aiup never replaces an open app. Run aiup to apply automatic updates.\n' \
-        "$ready_count $([ "$ready_count" -eq 1 ] && printf update || printf updates)"
+        "$available_count $([ "$available_count" -eq 1 ] && printf update || printf updates)"
     else
       printf 'Preview only · no packages will change\tThe version check could not run, so this lists what a run would check. Exact download sizes depend on each updater; aiup never replaces an open app.\n'
     fi
+    [ -z "$AIUP_SW_NOTE" ] || printf 'macOS updates\t%s\n' "$AIUP_SW_NOTE"
     while IFS= read -r tool; do
       [ -n "$tool" ] || continue
+      case "$tool" in sw:*) plan_ready_card "$tool" || true; continue ;; esac
       policy="$(policy_reason "$tool")" || return 1
       if [ -n "$policy" ]; then printf '%s · leave unchanged\t%s\n' "$tool" "$policy"
       elif path="$(brew_moved_app_for_tool "$tool")"; then printf '%s · review location\t%s; no cleanup or reinstall.\n' "$tool" "$path"
@@ -11010,7 +11301,7 @@ update_report_begin() {
   [ "$UPDATE_REPORT_ACTIVE" -eq 0 ] || return 0
   local tool version
   if [ "$UPDATE_REPORT_MODE" = update ]; then policy_reasons_prime || return 1; else policy_reasons_prime || true; fi
-  # Recipes and the App Store lists are read once here, so the version
+  # Recipes and the Apple lists are read once here, so the version
   # workers below share them; new or changed recipes are asked about first.
   extra_items_prime "$@"
   recipes_prepare "$@"
@@ -11034,6 +11325,10 @@ update_report_begin() {
   if [ "$AIUP_MAS_READY" -eq 1 ] && [ -n "$AIUP_MAS_NOTE" ]; then
     printf '  %s\n' "$AIUP_MAS_NOTE" >&4
     info "$AIUP_MAS_NOTE"
+  fi
+  if [ -n "$AIUP_SW_NOTE" ]; then
+    printf '  %s\n' "$AIUP_SW_NOTE" >&4
+    info "$AIUP_SW_NOTE"
   fi
   printf '  Reading installed versions…\n' >&4
   inventory_load apps
@@ -11082,13 +11377,17 @@ update_report_record() {
   after='not installed'
   # Nothing was installed or changed for these results: reuse the version read
   # at the start instead of probing the tool again.
-  if [ "$known" -eq 1 ] && { [ "$DRY_RUN" -eq 1 ] || case "$status" in current|self-updated|deferred|cancelled) true ;; *) false ;; esac; }; then
+  if [[ "$tool" == sw:* ]]; then
+    if [ "$status" = updated ] && sw_lookup "$tool"; then
+      IFS=$'\t' read -r _ _ _ after _ <<< "$AIUP_SW_ROW"
+    fi
+  elif [ "$known" -eq 1 ] && { [ "$DRY_RUN" -eq 1 ] || case "$status" in current|self-updated|deferred|cancelled) true ;; *) false ;; esac; }; then
     after="$before"
   elif tool_is_present "$tool"; then
     after="$(version_of_tool "$tool")"
   fi
   if [ "$DRY_RUN" -eq 1 ]; then
-    case "$status" in self-updated|deferred) ;; *) status=planned ;; esac
+    case "$tool:$status" in *:self-updated|*:deferred|sw:*:skipped) ;; *) status=planned ;; esac
     UPDATE_REPORT_WARNING=0
   fi
   before="$(printf '%s' "$before" | tr '\t\r\n' '   ')"
@@ -11132,8 +11431,8 @@ run_tool_update() {
   profile_mark "update $tool"
   update_report_warnings
   UPDATE_REPORT_WARNINGS=$((UPDATE_REPORT_WARNINGS + UPDATE_REPORT_WARNING))
-  case "$rc:$AIUP_LAST_UPDATE_STATUS" in
-    0:current|0:self-updated|0:deferred|0:cancelled|0:skipped|0:planned) ;;
+  case "$tool:$rc:$AIUP_LAST_UPDATE_STATUS" in
+    sw:*|*:0:current|*:0:self-updated|*:0:deferred|*:0:cancelled|*:0:skipped|*:0:planned) ;;
     *)
       if capture_fixture_enabled || [ "${AIUP_BREW_CACHE_READY:-0}" != 1 ] || [ "$(brew_install_fingerprint)" != "$brew_before" ]; then
         brew_cache_invalidate; brew_cache_load
@@ -11150,13 +11449,14 @@ run_tool_update() {
   return "$rc"
 }
 
-# Recipe and App Store rows as TOOL<TAB>LABEL<TAB>CHANNEL lines, for the report.
+# Extra rows as TOOL<TAB>LABEL<TAB>CHANNEL lines, for the report.
 update_report_labels() {
   local tool label tab=$'\t'
   for tool in ${UPDATE_REPORT_TOOLS[@]+"${UPDATE_REPORT_TOOLS[@]}"}; do
     case "$tool" in
       usr:*) label="$(recipe_label_of "$tool")"; printf '%s\t%s\trecipe\n' "$tool" "${label//$tab/ }" ;;
       mas:*) label="$(mas_label_of "$tool")"; printf '%s\t%s\tmas\n' "$tool" "${label//$tab/ }" ;;
+      sw:*) label="$(sw_label_of "$tool")"; printf '%s\t%s\tmacOS updates\n' "$tool" "$label" ;;
     esac
   done
 }
@@ -11173,7 +11473,7 @@ from pathlib import Path
 from collections import Counter
 color, width, seconds, logfile, mode, save_only, show_all, as_json, interrupted, label_lines = sys.argv[1:]
 color = color == "1"
-# Recipe (usr:ID) and App Store (mas:APPID) rows carry a label and a channel.
+# Extra rows carry a label and a channel.
 labels = {}
 for line in label_lines.split("\n"):
     parts = line.split("\t")
@@ -11184,7 +11484,10 @@ def ink(text, code):
 def clean(text):
     return re.sub(r"[\x00-\x1f\x7f-\x9f]", "", re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text))
 def shown(tool):
-    label = clean(labels.get(tool, ("", ""))[0])
+    label, channel = labels.get(tool, ("", ""))
+    label = clean(label)
+    if tool.startswith("sw:"):
+        return channel + (": " + label if label else "") + " (" + tool + ")"
     return label + " (" + tool + ")" if label else tool
 def extra(tool):
     if tool not in labels: return {}
@@ -11199,7 +11502,8 @@ for line in sys.stdin:
     if len(fields) < 6: continue
     tool, status, before, after, category, note = map(clean, fields[:6])
     start, end, warning = map(int, fields[6:9]) if len(fields) >= 9 else (0, 0, 0)
-    before, after = version(before), version(after)
+    if not tool.startswith("sw:"):
+        before, after = version(before), version(after)
     known = lambda v: bool(re.fullmatch(r"(?:v?\d[0-9A-Za-z._,+-]*|r\d+)", v))
     if mode == "update" and status in ("completed", "current"):
         if before == "not installed" and known(after): status = "installed"
@@ -11312,11 +11616,23 @@ run_tool_update_impl() {
     update_status_set skipped
     result_record skipped "$tool"
     info "$tool: $policy"
-    case "$tool" in mas:*) return 0 ;; esac
+    case "$tool" in
+      mas:*) return 0 ;;
+      sw:*)
+        if sw_lookup "$tool"; then
+          local version
+          IFS=$'\t' read -r _ _ _ version _ <<< "$AIUP_SW_ROW"
+          UPDATE_REPORT_NOTE="Available: $version. $policy"
+        fi
+        return 0 ;;
+    esac
     tool_is_present "$tool" || { append_failure "$tool"; return 1; }
     return 0
   fi
-  case "$tool" in mas:*) mas_run_update "$tool"; return $? ;; esac
+  case "$tool" in
+    mas:*) mas_run_update "$tool"; return $? ;;
+    sw:*) sw_run_update "$tool"; return $? ;;
+  esac
   if missing_app="$(brew_moved_app_for_tool "$tool")"; then
     UPDATE_REPORT_NOTE="App may have moved: $missing_app. Review with aiup attention; no cleanup or reinstall."
     update_status_set skipped; result_record skipped "$tool"; return 0
@@ -13090,7 +13406,10 @@ check_tool_status() {
   CHECK_STATUS=unverified
   CHECK_AVAILABLE="$current"
   CHECK_NOTE='No read-only release source for this tool yet. A normal run still updates it.'
-  case "$tool" in usr:*) recipe_check_status "$tool" "$current"; return 0 ;; esac
+  case "$tool" in
+    usr:*) recipe_check_status "$tool" "$current"; return 0 ;;
+    sw:*) sw_check_status "$tool"; return 0 ;;
+  esac
   policy="$(policy_reason "$tool")" || { CHECK_NOTE='Preferences could not be read; resolve before updating.'; return 1; }
   if [ -n "$policy" ]; then CHECK_STATUS=skipped; CHECK_NOTE="$policy"; return 0; fi
   case "$tool" in mas:*) mas_check_status "$tool" "$current"; return 0 ;; esac
@@ -13215,7 +13534,11 @@ cmd_check() {
     [ "$AIUP_CHECK_SILENT" = 1 ] || recipes_report_problems
     while IFS= read -r tool; do [ -z "$tool" ] || selected+=("$tool"); done < <(installed_update_tools)
   fi
-  [ -n "${selected[0]+x}" ] || { printf 'No installed catalog tools found.\n'; return 0; }
+  if [ -z "${selected[0]+x}" ]; then
+    [ -z "$AIUP_SW_NOTE" ] || printf '%s\n' "$AIUP_SW_NOTE"
+    printf 'No updates or installed tools to check.\n'
+    return 0
+  fi
   brew_metadata_refresh_if_stale
   profile_mark "Homebrew metadata freshness"
   UPDATE_REPORT_MODE=check
@@ -13275,8 +13598,8 @@ release_notes_lookup() {
   local tool version input=''
   while IFS=$'\t' read -r tool version; do
     [ -n "$tool" ] && [ -n "$version" ] || continue
-    # Recipes and App Store apps have no release notes source.
-    case "$tool" in usr:*|mas:*) continue ;; esac
+    # These rows do not use the catalog release notes sources.
+    case "$tool" in usr:*|mas:*|sw:*) continue ;; esac
     input="${input}${tool}"$'\t'"${version}"$'\t'"$(catalog_docs_url "$tool")"$'\t'"$(catalog_kind "$tool")"$'\t'"$(catalog_npm_pkg "$tool")"$'\t'"$(catalog_uv_pkg "$tool")"$'\n'
   done
   [ -n "$input" ] || return 0
@@ -13531,6 +13854,9 @@ doc = {"schema": "aiup-export-v1", "exported": datetime.date.today().isoformat()
        "preferences": {"excluded": [tool for tool in excluded if portable(tool)] if isinstance(excluded, list) else [],
                        "holds": {tool: until for tool, until in holds.items() if portable(tool)} if isinstance(holds, dict) else {},
                        "groups": data.get("groups") or {}, "cleanup": data.get("cleanup", "")}}
+system = data.get("system", "auto")
+if system in ("report", "ask", "auto"):
+    doc["preferences"]["system"] = system
 text = json.dumps(doc, indent=2) + "\n"
 if not target:
     sys.stdout.write(text); raise SystemExit(0)
@@ -13567,7 +13893,10 @@ brew_name = re.compile(r"[A-Za-z0-9][A-Za-z0-9@+._/-]*")
 def strings(value): return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
 # Tool ids as preferences store them; anything else (a newline, say) is dropped.
 tool_id = re.compile(r"[A-Za-z0-9:@._/+-]+")
-def portable(tool): return not tool.startswith("usr:") and tool_id.fullmatch(tool)
+sw_id = re.compile(r"sw:(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+")
+def portable(tool):
+    if tool.startswith("sw:"): return sw_id.fullmatch(tool)
+    return not tool.startswith("usr:") and tool_id.fullmatch(tool)
 def tool_ids(value): return [v for v in strings(value) if portable(v)]
 def mapping(value): return value if isinstance(value, dict) else {}
 for tool in strings(doc.get("tools")):
@@ -13586,6 +13915,8 @@ for tool, until in mapping(prefs.get("holds")).items():
 clean = {"excluded": tool_ids(prefs.get("excluded")), "holds": holds,
          "groups": {k: tool_ids(v) for k, v in mapping(prefs.get("groups")).items() if isinstance(k, str) and tool_id.fullmatch(k)},
          "cleanup": prefs.get("cleanup") if prefs.get("cleanup") in ("auto", "review") else ""}
+if prefs.get("system") in ("report", "ask", "auto"):
+    clean["system"] = prefs["system"]
 print("prefs\t" + json.dumps(clean, separators=(",", ":")))
 for tool in clean["excluded"]: print("excluded\t" + tool)
 PYIMPORT
@@ -13624,6 +13955,7 @@ if p["excluded"]: parts.append("excluded "+", ".join(p["excluded"]))
 if p["holds"]: parts.append("held "+", ".join(t+" through "+d for t,d in p["holds"].items()))
 if p["groups"]: parts.append("groups "+", ".join(p["groups"]))
 if p["cleanup"]: parts.append("cleanup "+p["cleanup"])
+if p.get("system"): parts.append("macOS updates "+p["system"])
 print("; ".join(parts) + " (added to yours)" if parts else "none")')"
   [ "${#present[@]}" -eq 0 ] || printf '  Already here: %s\n' "$(plural_count "${#present[@]}" tool)"
   [ "${#unknown[@]}" -eq 0 ] || printf '  Not in this version of aiup, skipped: %s\n' "${unknown[*]}"
@@ -13656,6 +13988,7 @@ cmd_explain() {
   brew_cache_load
   ensure_system_npm_prefix
   case "$tool" in
+    sw:*) cmd_check "$tool"; return $? ;;
     di:*)
       scan_inventory_index || return 1
       print_catalog_preview "$tool"
@@ -13710,7 +14043,11 @@ cmd_remove_named() {
   local -a named=()
   resolved="$(resolve_tools "$@")" || return 1
   while IFS= read -r tool; do
-    [ -n "$tool" ] && named+=("$tool")
+    case "$tool" in
+      sw:*) error 'aiup remove cannot remove macOS updates.'; return 1 ;;
+      '') ;;
+      *) named+=("$tool") ;;
+    esac
   done <<< "$resolved"
   [ "${#named[@]}" -gt 0 ] || return 1
   if remove_user_data_preview "${named[@]}" && [ "$DRY_RUN" -ne 1 ] &&
@@ -13732,16 +14069,17 @@ cmd_remove_named() {
 
 usage() {
   cat <<EOF2
-aiup $AIUP_VERSION · keeps the AI and developer tools on this Mac current
+aiup $AIUP_VERSION · updates software on this Mac
 
 Everyday:
-  aiup                     Update installed catalog tools, Homebrew packages and enabled recipes
-                           (also: full, core). Report App Store updates by default.
+  aiup                     Update installed catalog tools, Homebrew packages, macOS software,
+                           App Store apps through mas, and approved recipes (also: full, core)
   aiup list                Interactive catalog: browse, install, update, remove, docs (press ? for keys)
   aiup check [tools...]    Compare installed and latest versions, with what's new; changes nothing
   aiup plan                Preview what a run would do, with release notes for each update
   aiup only <tools...>     Update (or install, where supported) just these tools.
-                           Name a recipe as usr:ID and an App Store app as mas:APPID
+                           Use usr:ID for recipes, mas:APPID for App Store apps,
+                           or a sw: ID from aiup check for an Apple update
   aiup install             Pick catalog tools to install
   aiup remove [tools...]   Pick installed tools to uninstall, or name them
 
@@ -13764,17 +14102,19 @@ Understand a tool:
 
 Preferences:
   aiup preferences         Show exclusions, holds and named groups
-  aiup exclude|include TOOL      Exclude or restore a catalog tool
+  aiup exclude|include TOOL      Exclude or restore a tool or update by ID
   aiup hold TOOL YYYY-MM-DD      Hold through a date (inclusive)
   aiup unhold TOOL               Remove a hold
   aiup group set NAME TOOLS...   Save a named group
   aiup group check|run NAME      Check or update a group's installed members
   aiup group remove NAME         Remove a group
   aiup settings cleanup auto|review  Clean removed-app records automatically, or review first
+  aiup settings system report|ask|auto  List macOS updates, ask before installing, or install
+                                 automatically (the default). Restart when needed.
   aiup settings mas auto|report|off  App Store updates through the mas command: update them
-                                 automatically, report them (the default), or leave them out
+                                 automatically (the default), report them, or leave them out
   aiup settings recipes on|off   Run your own recipes for tools the catalog does not know
-                                 (off by default; see aiup recipe)
+                                 (on by default; each recipe still needs approval)
   aiup recipe [list]             Your recipes and whether each one is approved
   aiup recipe add ID             Add a template for a new recipe to the recipe file
   aiup recipe approve [ID]       Show new or changed recipes and ask before each one runs
@@ -13787,10 +14127,8 @@ Preferences:
 Other computers and schedules:
   aiup fleet [COMMAND]     Run aiup here and on every computer in your fleet list at once, over SSH.
                            COMMAND is update (default), check, plan, doctor, attention, resume,
-                           retry, version or system; --dry-run, --force, --verbose pass through
-  aiup fleet --system      A plain update, then aiup system --yes, on each Linux and Windows computer.
-                           Typing it is the approval; sudo never prompts, and fleet never reboots.
-                           macOS has no aiup system, so a Mac skips it
+                           retry, or version. Update includes system updates. Options such as
+                           --dry-run, --force, and --verbose pass through.
   aiup fleet list          Show the fleet list (one SSH host or alias per line)
   aiup fleet add HOST...   Add SSH hosts or aliases; aiup fleet remove HOST... drops them
   aiup fleet discover      With Tailscale: find tailnet computers that answer aiup version
@@ -13848,14 +14186,15 @@ Settings (environment variables, set to 0 to turn off):
   AIUP_BREW_ATTESTATIONS   Have Homebrew verify bottle attestations when gh is signed in
   AIUP_NO_PAGER=1          Print aiup logs without a pager
 
-Scans are local (PATH, app bundles, Homebrew inventory); nothing about your Mac
-is uploaded. Update runs are unattended: Homebrew confirmations are accepted
-and updaters receive no terminal input. A run asks only before adding a new
-Homebrew tap, before switching an app to Homebrew, before installing an
-npm release that lost its provenance record, and before a new or changed
-recipe runs (in a terminal; without one, the recipe waits for
-\`aiup recipe approve\`). App Store updates are reported by default. They need
-mas and an App Store sign-in. mas never uses sudo. Runs keep required infrastructure
+Inventory scans use local paths, app bundles, and Homebrew records. The Apple
+Software Update check contacts Apple. aiup applies macOS updates by default
+and may ask for an administrator or Mac user password in a terminal. Major
+macOS upgrades stay in System Settings. aiup never restarts your Mac.
+Homebrew confirmations are accepted. aiup may ask before adding a tap,
+switching an app to Homebrew, installing an npm release that lost its
+provenance record, or running a new or changed recipe. A recipe without
+approval waits when there is no terminal. App Store updates install by default
+when mas is installed and you are signed in. Runs keep required infrastructure
 (currently fzf) current, then update installed tools; missing tools are added
 only by \`aiup install\` or \`aiup only <tool>\`, dependencies first
 (brew, then npm/uv, then the tool). The initial Homebrew installer stays
@@ -13902,6 +14241,9 @@ resolve_tools() {
         case "${arg#mas:}" in ''|*[!0-9]*) error "Invalid App Store ID: $arg"; return 1 ;; esac
         [ "${#arg}" -le 19 ] || { error "Invalid App Store ID: $arg"; return 1; }
         out+=("$arg") ;;
+      sw:*)
+        case "${arg#sw:}" in ''|*[!A-Za-z0-9._~%-]*) error "Invalid macOS update ID: $arg"; return 1 ;; esac
+        out+=("$arg") ;;
       *)
         if catalog_manifest_field "$arg" 1 >/dev/null 2>&1; then out+=("$arg")
         else error "Unknown tool: $arg"; return 1; fi ;;
@@ -13912,6 +14254,8 @@ resolve_tools() {
 
 should_skip_install_for_missing() {
   local tool="$1"
+  # Software Update decides whether a saved update is still available.
+  case "$tool" in sw:*) return 1 ;; esac
   if capture_fixture_enabled; then
     if [ "$NO_INSTALL" -eq 1 ] && [ "$(catalog_state_for_tool "$tool")" != installed ]; then
       warn "Skipping missing tool: $tool"
@@ -13930,6 +14274,7 @@ should_skip_install_for_missing() {
 # canonical so holds/exclusions cannot be bypassed by a second Homebrew identity.
 installed_update_tools() {
   local tool name
+  sw_ids
   for tool in "${TOOLS_CATALOG[@]}"; do tool_is_present "$tool" && printf '%s\n' "$tool"; done
   catalog_brew_index_init
   # node is owned by the npm updater, not a separate catalog formula.
@@ -13940,8 +14285,7 @@ installed_update_tools() {
   for name in $(printf '%s\n' "$AIUP_BREW_CASK_VERSIONS" | awk 'NF {print $1}'); do
     catalog_covers_brew "$name" || printf 'bc:%s\n' "$name"
   done
-  # App Store apps, then your own recipes. Both need extra_items_prime in the
-  # calling shell first, since this usually runs in a subshell.
+  # The Apple lists and recipes are primed in the caller before this subshell.
   mas_installed_ids
   recipes_installed_ids
 }
@@ -13956,6 +14300,7 @@ cmd_update_installed() {
   brew_cache_load
   ensure_system_npm_prefix
   AIUP_RECIPES_ASK=1
+  AIUP_SW_ALL=1
   extra_items_prime --all
   recipes_report_problems
   while IFS= read -r tool; do [ -z "$tool" ] || selected+=("$tool"); done < <(installed_update_tools)
@@ -14267,8 +14612,8 @@ brew_attestations_setup() {
 # Prints npm or uv when TOOL can update in a lane.
 lane_kind_for() {
   local tool="$1" policy formula
-  # Recipes and App Store apps stay in the main sequence.
-  case "$tool" in bf:*|bc:*|usr:*|mas:*) return 1 ;; esac
+  # Recipes and Apple updates stay in the main sequence.
+  case "$tool" in bf:*|bc:*|usr:*|mas:*|sw:*) return 1 ;; esac
   case "$AIUP_REQUIRED_UPDATED" in *"|$tool|"*) return 1 ;; esac
   # A missing tool stays in the main sequence, which skips it unless asked to install.
   if [ "$NO_INSTALL" -eq 1 ] && ! tool_is_present "$tool"; then return 1; fi
@@ -14291,7 +14636,7 @@ lane_kind_for() {
 
 # True when TOOL only uses Homebrew, so it can run while the lanes do.
 lane_safe_beside() {
-  case "$1" in bf:*|bc:*) return 0 ;; usr:*|mas:*) return 1 ;; esac
+  case "$1" in bf:*|bc:*) return 0 ;; usr:*|mas:*|sw:*) return 1 ;; esac
   ! tool_custom_updater "$1" || return 1
   case "$(catalog_kind "$1")" in brew-formula|brew-cask) return 0 ;; esac
   return 1
@@ -14576,6 +14921,7 @@ main_update() {
     if [ "$UPDATE_REPORT_ACTIVE" -eq 1 ]; then print_update_report; post_update_cleanup_line
     else print_result_summary; print_summary_versions; fi
   fi
+  [ "$AIUP_SW_REBOOT" -eq 0 ] || printf 'Reboot needed to finish macOS updates.\n'
   [ "$AIUP_INTERRUPTED" -eq 0 ] || return 130
   if [ "${#FAILED_TOOLS[@]}" -gt 0 ]; then
     printf '\nFailed tools: %s\n' "${FAILED_TOOLS[*]}" >&2
@@ -14804,20 +15150,23 @@ parse_args() {
     settings)
       case "${args[1]:-}" in
         cleanup) [ "${#args[@]}" -eq 3 ] || { usage_error 'expected: aiup settings cleanup auto|review'; return 2; }; preferences cleanup "${args[2]}" ;;
+        system) [ "${#args[@]}" -eq 3 ] || { usage_error 'expected: aiup settings system report|ask|auto'; return 2; }; preferences system "${args[2]}" ;;
         mas) [ "${#args[@]}" -eq 3 ] || { usage_error 'expected: aiup settings mas auto|report|off'; return 2; }; preferences mas "${args[2]}" ;;
         recipes) [ "${#args[@]}" -eq 3 ] || { usage_error 'expected: aiup settings recipes on|off'; return 2; }; preferences recipes "${args[2]}" ;;
         '')
-          local settings_cleanup settings_mas settings_recipes
+          local settings_cleanup settings_system settings_mas settings_recipes
           settings_cleanup="$(preferences setting cleanup)" || return 1
+          settings_system="$(preferences setting system)" || return 1
           settings_mas="$(preferences setting mas)" || return 1
           settings_recipes="$(preferences setting recipes)" || return 1
           {
             printf 'Cleanup mode · %s\tChange with: aiup settings cleanup auto|review\n' "$settings_cleanup"
-            printf 'App Store updates · %s\tDefault: report. Change with aiup settings mas auto|report|off. Needs the mas command.\n' "$settings_mas"
-            printf 'Recipes · %s\tChange with: aiup settings recipes on|off. Edit them with: aiup recipe\n' "$settings_recipes"
+            printf 'macOS updates · %s\tAutomatic by default. Use aiup settings system report|ask|auto to change it.\n' "$settings_system"
+            printf 'App Store updates · %s\tAutomatic by default when mas is installed. Use aiup settings mas auto|report|off to change it.\n' "$settings_mas"
+            printf 'Recipes · %s\tOn by default. Each recipe needs approval. Use aiup settings recipes on|off to change it.\n' "$settings_recipes"
             printf 'Tool exclusions, holds and groups\tView all values: aiup preferences. Exclude Homebrew apps with their bc:<name> ID.\n'
           } | ui_cards settings ;;
-        *) usage_error 'expected: aiup settings [cleanup auto|review | mas auto|report|off | recipes on|off]'; return 2 ;;
+        *) usage_error 'expected: aiup settings [cleanup auto|review | system report|ask|auto | mas auto|report|off | recipes on|off]'; return 2 ;;
       esac
       ;;
     recipe)
@@ -15010,8 +15359,8 @@ state_sweep_stale_temporaries() {
 # Every run word is a fixed word, so nothing typed reaches a remote shell.
 # ---------------------------------------------------------------------------
 
-FLEET_RUN_COMMANDS=" update check plan doctor attention resume retry version system "
-FLEET_USAGE="aiup fleet [update|check|plan|doctor|attention|resume|retry|version|system] | fleet --system | fleet list | fleet add HOST... | fleet remove HOST... | fleet discover [--add] [--all-owners]"
+FLEET_RUN_COMMANDS=" update check plan doctor attention resume retry version "
+FLEET_USAGE="aiup fleet [update|check|plan|doctor|attention|resume|retry|version] | fleet list | fleet add HOST... | fleet remove HOST... | fleet discover [--add] [--all-owners]"
 # No agent, X11 or port forwarding and no local command, whatever ~/.ssh/config
 # says, so a fleet host gets nothing from this Mac but the aiup words. No
 # shared connection either, since an open ControlMaster connection keeps the
@@ -15024,8 +15373,6 @@ FLEET_MAX_HOSTS=64
 FLEET_NOT_FOUND_WINDOWS="is not recognized as an internal or external command"
 FLEET_TAB="$(printf '\t')"
 FLEET_TMP_DIR=""
-# Set by fleet_main for --system: "system" and the flags it may take.
-FLEET_SYSTEM_WORDS=""
 # A line longer than this many bytes is cut; a computer's log stops at
 # FLEET_MAX_LOG bytes with one marker line. A step whose raw output passes
 # FLEET_MAX_CAPTURE bytes is stopped, so a runaway or hostile host can never
@@ -15036,8 +15383,6 @@ FLEET_MAX_CAPTURE=67108864
 FLEET_LINE_CUT=" [line cut, longer than 8 KiB]"
 FLEET_LOG_FULL="[aiup fleet: this log reached 16 MiB; the rest is not saved]"
 FLEET_FLOODED="aiup fleet: stopped this computer's run, it wrote more than 64 MiB"
-# What an aiup from before --yes says to `aiup system --yes`.
-FLEET_SYSTEM_TOO_OLD="unknown option '--yes' for aiup system"
 
 # sed -E expressions, run with LC_ALL=C, that clean one line of output:
 # terminal escape sequences, C0 controls and DEL, C1 controls written as UTF-8,
@@ -15246,13 +15591,13 @@ fleet_safe_name() {
 
 fleet_has_flag() { grep -qx "$2" "$1" 2>/dev/null; }
 
-# fleet_log_lines PADDED LOG FLAGS STEP: print each cleaned line after the
+# fleet_log_lines PADDED LOG FLAGS: print each cleaned line after the
 # computer's name and append it to LOG, cutting long lines and stopping the log
 # at FLEET_MAX_LOG bytes; then add what the lines said to FLAGS, one word a line.
 fleet_log_lines() {
   local LC_ALL=C
-  local padded="$1" log="$2" flags="$3" step="$4" line trimmed bytes=0 full=0
-  local not_found=0 deferred=0 sudo=0 reboot=0 needs_auto=0 no_system=0 too_old=0
+  local padded="$1" log="$2" flags="$3" line trimmed bytes=0 full=0
+  local not_found=0 deferred=0 sudo=0 reboot=0
   [ "$log" = /dev/null ] || bytes="$(wc -c < "$log" 2>/dev/null | tr -d ' ')"
   case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
   ! fleet_has_flag "$flags" logfull || full=1
@@ -15261,14 +15606,9 @@ fleet_log_lines() {
     printf '%s  %s\n' "$padded" "$line"
     case "$line" in *"$FLEET_NOT_FOUND_WINDOWS"*) not_found=1 ;; esac
     case "$line" in *"run aiup in a terminal"*|*"run aiup in a desktop terminal"*) deferred=1 ;; esac
-    case "$line" in *"needs sudo; run aiup in a terminal"*) sudo=1 ;; esac
+    case "$line" in *"needs sudo; run aiup in a terminal"*|*"macOS updates need an administrator password:"*) sudo=1 ;; esac
     trimmed="${line#"${line%%[![:space:]]*}"}"
     case "$trimmed" in "Reboot needed"*) reboot=1 ;; esac
-    if [ "$step" = system ]; then
-      case "$line" in *"aiup system needs a terminal"*) needs_auto=1 ;; esac
-      case "$line" in *"$FLEET_SYSTEM_TOO_OLD"*) too_old=1 ;; esac
-      case "$line" in *"unknown command 'system'"*) no_system=1 ;; esac
-    fi
     [ "$full" -eq 0 ] || continue
     bytes=$((bytes + ${#line} + 1))
     if [ "$bytes" -gt "$FLEET_MAX_LOG" ]; then
@@ -15283,9 +15623,6 @@ fleet_log_lines() {
   [ "$deferred" -eq 0 ] || printf 'deferred\n' >> "$flags"
   [ "$sudo" -eq 0 ] || printf 'sudo\n' >> "$flags"
   [ "$reboot" -eq 0 ] || printf 'reboot\n' >> "$flags"
-  [ "$needs_auto" -eq 0 ] || printf 'needsauto\n' >> "$flags"
-  [ "$no_system" -eq 0 ] || printf 'nosystem\n' >> "$flags"
-  [ "$too_old" -eq 0 ] || printf 'tooold\n' >> "$flags"
   return 0
 }
 
@@ -15299,11 +15636,11 @@ fleet_cap() {
   [ "$(head -c 1 | wc -c | tr -d ' ')" = 0 ] || printf 'flooded\n' >> "$1"
 }
 
-# fleet_run_step LABEL LOCAL PADDED LOG FLAGS STEP WORDS...: run one aiup
+# fleet_run_step LABEL LOCAL PADDED LOG FLAGS WORDS...: run one aiup
 # command and follow its output. Returns the command's exit status.
 fleet_run_step() {
-  local label="$1" is_local="$2" padded="$3" log="$4" flags="$5" step="$6" code
-  shift 6
+  local label="$1" is_local="$2" padded="$3" log="$4" flags="$5" code
+  shift 5
   {
     if [ "$is_local" -eq 1 ]; then
       bash "$(tui_runtime_path)" "$@"
@@ -15313,7 +15650,7 @@ fleet_run_step() {
     fi
   } </dev/null 2>&1 | fleet_cap "$flags" | \
     LC_ALL=C sed -E -l "${FLEET_CLEAN_SED[@]}" "${FLEET_REDACT_SED[@]}" | \
-    fleet_log_lines "$padded" "$log" "$flags" "$step"
+    fleet_log_lines "$padded" "$log" "$flags"
   code="${PIPESTATUS[0]}"
   if fleet_has_flag "$flags" flooded; then
     printf '%s  %s\n' "$padded" "$FLEET_FLOODED"
@@ -15323,11 +15660,10 @@ fleet_run_step() {
   return "$code"
 }
 
-# fleet_run_one LABEL LOCAL(0|1) PADDED_LABEL LOG STATUS_FILE WORDS...: WORDS,
-# then aiup system when FLEET_SYSTEM_WORDS is set. Writes "CODE SECONDS
-# FAILED_WORD" to STATUS_FILE and what the output said to STATUS_FILE.flags.
+# fleet_run_one LABEL LOCAL(0|1) PADDED_LABEL LOG STATUS_FILE WORDS...
+# Writes "CODE SECONDS" to STATUS_FILE and output markers to STATUS_FILE.flags.
 fleet_run_one() {
-  local label="$1" is_local="$2" padded="$3" log="$4" status_file="$5" start code step_code step failed=-
+  local label="$1" is_local="$2" padded="$3" log="$4" status_file="$5" start code
   local flags="$5.flags"
   shift 5
   start=$SECONDS
@@ -15335,44 +15671,23 @@ fleet_run_one() {
   if [ -L "$log" ] || ! : 2>/dev/null > "$log"; then log=/dev/null; fi
   [ "$log" = /dev/null ] || chmod 600 "$log" 2>/dev/null || true
   : > "$flags"
-  step="${1:-update}"
-  case "$step" in -*) step=update ;; esac
-  fleet_run_step "$label" "$is_local" "$padded" "$log" "$flags" "$step" "$@"
+  fleet_run_step "$label" "$is_local" "$padded" "$log" "$flags" "$@"
   code=$?
-  # macOS has no aiup system, so there is nothing to do there.
-  [ "$step" != system ] || [ "$code" -ne 2 ] || ! fleet_has_flag "$flags" nosystem || code=0
-  [ "$code" -eq 0 ] || failed="$step"
-  # aiup system runs after a failed update too, but not when the computer could
-  # not be reached, has no aiup, or the run was stopped (Ctrl-C or too much output).
-  if [ -n "$FLEET_SYSTEM_WORDS" ] && [ "$code" -ne 127 ] && [ "$code" -lt 128 ] && \
-      ! fleet_has_flag "$flags" notfound && ! fleet_has_flag "$flags" flooded; then
-    printf '%s  aiup fleet: now `aiup %s`\n' "$padded" "$FLEET_SYSTEM_WORDS"
-    fleet_has_flag "$flags" logfull || printf 'aiup fleet: now `aiup %s`\n' "$FLEET_SYSTEM_WORDS" >> "$log"
-    # shellcheck disable=SC2086  # fixed command and flag words
-    fleet_run_step "$label" "$is_local" "$padded" "$log" "$flags" system $FLEET_SYSTEM_WORDS
-    step_code=$?
-    [ "$step_code" -ne 2 ] || ! fleet_has_flag "$flags" nosystem || step_code=0
-    if [ "$code" -eq 0 ] && [ "$step_code" -ne 0 ]; then code=$step_code; failed=system; fi
-  fi
-  printf '%s %s %s\n' "$code" $((SECONDS - start)) "$failed" > "$status_file"
+  printf '%s %s\n' "$code" $((SECONDS - start)) > "$status_file"
 }
 
-# fleet_describe CODE LOCAL(0|1) FLAGS_FILE FAILED_WORD MAIN_WORD
+# fleet_describe CODE LOCAL(0|1) FLAGS_FILE
 fleet_describe() {
-  local code="$1" is_local="$2" flags="$3" failed="$4" main="$5"
+  local code="$1" is_local="$2" flags="$3"
   if [ "$code" -eq 0 ]; then
-    if [ "$main" = system ] && fleet_has_flag "$flags" nosystem; then printf 'skipped: no aiup system'
-    elif fleet_has_flag "$flags" sudo; then printf 'deferred: sudo password'
+    if fleet_has_flag "$flags" sudo; then printf 'deferred: sudo password'
     elif fleet_has_flag "$flags" deferred; then printf 'done, some deferred'
-    elif fleet_has_flag "$flags" nosystem; then printf 'done, no aiup system'
     else printf 'done'
     fi
   elif fleet_has_flag "$flags" flooded; then printf 'stopped: too much output'
   elif [ "$is_local" -eq 0 ] && [ "$code" -eq 255 ]; then printf 'could not connect over SSH'
   elif [ "$code" -eq 127 ] || fleet_has_flag "$flags" notfound; then printf 'aiup not found on its PATH'
   elif [ "$code" -eq 130 ]; then printf 'stopped'
-  elif [ "$failed" = system ] && fleet_has_flag "$flags" tooold; then printf 'aiup too old for fleet system'
-  elif [ "$failed" = system ] && fleet_has_flag "$flags" needsauto; then printf 'needs settings system auto'
   else printf 'something failed (exit %s)' "$code"
   fi
 }
@@ -15388,9 +15703,7 @@ fleet_stop_all() {
 # fleet_run WORDS...: this Mac plus every listed host that is not this Mac.
 fleet_run() {
   local file names host labels="" local_label="" remote_count=0 width=0 index label is_local
-  local padded logs code seconds failed good=0 total=0 any_ssh=0 any_auto=0 any_old=0 any_reboot=0 shown summary="" note
-  local main="${1:-update}"
-  case "$main" in -*) main=update ;; esac
+  local padded logs code seconds good=0 total=0 any_ssh=0 any_reboot=0 shown summary="" note
   file="$(fleet_file)"
   names="$(fleet_self_names)"
   while IFS= read -r host; do
@@ -15428,7 +15741,6 @@ $labels"
 $labels
 EOF_FLEET_WIDTH
   shown="\`aiup${*:+ $*}\`"
-  [ -z "$FLEET_SYSTEM_WORDS" ] || shown="$shown, then \`aiup $FLEET_SYSTEM_WORDS\`"
   printf 'aiup fleet: running %s on %s\n' "$shown" "$(printf '%s' "$labels" | sed '/^$/d' | paste -s -d, - | sed 's/,/, /g')"
   trap fleet_stop_all INT TERM
   index=0
@@ -15453,20 +15765,14 @@ EOF_FLEET_RUN
     [ "$index" -ne 1 ] || is_local=1
     code=1
     seconds=0
-    failed=-
-    [ ! -f "$FLEET_TMP_DIR/$index" ] || read -r code seconds failed < "$FLEET_TMP_DIR/$index"
+    [ ! -f "$FLEET_TMP_DIR/$index" ] || read -r code seconds < "$FLEET_TMP_DIR/$index"
     [ "$code" -ne 0 ] || good=$((good + 1))
     [ "$is_local" -eq 1 ] || [ "$code" -ne 255 ] || fleet_has_flag "$FLEET_TMP_DIR/$index.flags" flooded || any_ssh=1
-    if [ "$code" -ne 0 ] && [ "$failed" = system ]; then
-      if fleet_has_flag "$FLEET_TMP_DIR/$index.flags" tooold; then any_old=1
-      elif fleet_has_flag "$FLEET_TMP_DIR/$index.flags" needsauto; then any_auto=1
-      fi
-    fi
     note=""
     if fleet_has_flag "$FLEET_TMP_DIR/$index.flags" reboot; then note="  reboot needed"; any_reboot=1; fi
     [ "$is_local" -eq 0 ] || note="$note (this computer)"
     summary="$summary$(printf "  %-${width}s  %-28s %7s%s" "$label" \
-      "$(fleet_describe "$code" "$is_local" "$FLEET_TMP_DIR/$index.flags" "$failed" "$main")" \
+      "$(fleet_describe "$code" "$is_local" "$FLEET_TMP_DIR/$index.flags")" \
       "$(fleet_duration "$seconds")" "$note")
 "
   done <<EOF_FLEET_SUMMARY
@@ -15479,8 +15785,6 @@ EOF_FLEET_SUMMARY
   printf '\naiup fleet: %s computer%s, %s done, %s not\n%s' "$total" "$note" "$good" $((total - good)) "$summary"
   printf 'Full output for each computer: %s\n' "$logs"
   [ "$any_ssh" -eq 0 ] || printf 'A host that could not connect needs key-based SSH that works with `ssh HOST aiup version` (no password or host-key prompt).\n'
-  [ "$any_old" -eq 0 ] || printf 'A computer that says "aiup too old for fleet system" has an aiup from before fleet system. Update aiup on that computer, or run aiup system there.\n'
-  [ "$any_auto" -eq 0 ] || printf 'A computer that says "needs settings system auto" has an older aiup. Update aiup there, or run aiup system on that computer.\n'
   [ "$any_reboot" -eq 0 ] || printf 'aiup fleet never restarts a computer. Restart the ones that need it when it suits you.\n'
   [ "$good" -eq "$total" ]
 }
@@ -15693,15 +15997,13 @@ EOF_FLEET_RESULTS
 
 # fleet_main ARGS...: the whole command line (flags may appear anywhere).
 fleet_main() {
-  local word sub="" seen_fleet=0 add_all=0 all_owners=0 with_system=0 pass="" system_pass=" --yes" hosts=""
+  local word sub="" seen_fleet=0 add_all=0 all_owners=0 pass="" hosts=""
   for word in "$@"; do
     case "$word" in
-      --dry-run|--verbose) pass="$pass $word"; system_pass="$system_pass $word" ;;
-      --force|--show-unchanged|--refresh) pass="$pass $word" ;;
+      --dry-run|--verbose|--force|--show-unchanged|--refresh) pass="$pass $word" ;;
       --plain) export NO_COLOR=1 ;;
       --add) add_all=1 ;;
       --all-owners) all_owners=1 ;;
-      --system) with_system=1 ;;
       -*) usage_error "unknown option '$word' for aiup fleet"; return 2 ;;
       *)
         if [ "$seen_fleet" -eq 0 ]; then seen_fleet=1
@@ -15722,10 +16024,6 @@ fleet_main() {
     usage_error "expected: aiup fleet discover --all-owners"
     return 2
   fi
-  if [ "$with_system" -eq 1 ] && [ "$sub" != update ]; then
-    usage_error "expected: aiup fleet --system (a plain update, then aiup system)"
-    return 2
-  fi
   case "$sub" in
     add|remove)
       [ -n "$hosts" ] || { usage_error "expected: aiup fleet $sub HOST..."; return 2; }
@@ -15740,9 +16038,6 @@ fleet_main() {
     discover) fleet_discover "$add_all" "$all_owners" ;;
     *)
       case "$FLEET_RUN_COMMANDS" in *" $sub "*) ;; *) usage_error "expected: $FLEET_USAGE"; return 2 ;; esac
-      # aiup system has no approval flag; it takes only --dry-run and --verbose.
-      [ "$sub" != system ] || pass="$system_pass"
-      [ "$with_system" -eq 0 ] || FLEET_SYSTEM_WORDS="system$system_pass"
       [ "$sub" = update ] || pass=" $sub$pass"
       # shellcheck disable=SC2086  # fixed command and flag words
       set -- $pass

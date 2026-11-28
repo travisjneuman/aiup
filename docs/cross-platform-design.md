@@ -43,16 +43,16 @@ Legend: **Same** means the behavior and output contract match macOS. **Adapted**
 
 | Command (macOS source) | Linux | Windows |
 | --- | --- | --- |
-| `aiup`, `aiup full`, `aiup core` (`cmd_update_installed`) | Adapted. Updates installed catalog tools on user-level channels without prompts. Catalog tools on system channels follow `settings system` (section 7.3). Packages you installed with Linuxbrew and the user-level managers (rustup, mise, npm, pnpm, bun, uv, pipx, cargo, go, gem, editor extensions) update too, one lane per manager, as `settings extras` says (section 6.8). Linuxbrew follows `update_installed_brew_extra`. Firmware from fwupd is only reported. Never installs missing tools (`NO_INSTALL=1`). | Adapted. Same, with scoop in place of Linuxbrew and no fwupd. winget and choco catalog tools follow `settings system`. |
+| `aiup`, `aiup full`, `aiup core` (`cmd_update_installed`) | Runs available system upgrades first (section 7.3), then installed catalog tools and enabled package lanes, including Linuxbrew and fwupd (section 6.8). | Same order. The system pass covers winget, Chocolatey and Windows Update. Scoop is a package lane. |
 | `aiup list` (`cmd_catalog_browse`, `pick_catalog_tools`) | Same picker, keys and row marks (`row_state_mark`). The `homebrew` pseudo-category becomes `packages` ("Other packages"), filled from every available package manager's inventory. `detected` stays. | Same. `packages` is filled from winget, scoop, choco and Appx inventory. |
 | `aiup list --plain`, `--detected`, `--category`, `--view`, `--sort` (`print_list`, `print_inventory_definition`) | Same. `--category` accepts the catalog categories plus `packages`, `packages/<manager>` and `detected` (macOS: `homebrew/casks` and friends). | Same. |
-| `aiup check [tools...]` (`cmd_check`) | Same, including release notes (`print_release_notes`) and "Newer on another channel" hints (`print_channel_hints`). Latest versions come from each tool's active channel (section 6). | Same. |
-| `aiup plan` (`cmd_plan`) | Same. Steps that need sudo are marked `needs sudo`. | Same. Steps that may raise a UAC prompt are marked `may ask Windows for approval`; choco steps outside an elevated terminal are marked `needs an elevated terminal`. |
+| `aiup check [tools...]` (`cmd_check`) | Shows release notes and channel hints. Without tool names, it also lists pending system updates. | Same. |
+| `aiup plan` (`cmd_plan`) | Previews tool and system updates. Steps that need sudo are marked `needs sudo`. | Same. Tool cards can mark steps that may need UAC approval or an elevated terminal. |
 | `aiup only <tools...>` (`main_update` with `NO_INSTALL=0`) | Same. Installing a tool on a system channel is an explicit user action, so a visible sudo prompt is allowed. | Same. |
 | `aiup install` (`cmd_install_interactive`) | Same. | Same. |
 | `aiup remove [tools...]`, `uninstall` (`cmd_remove_named`, `cmd_remove_interactive`, `run_tool_remove`) | Same confirmation flow. User data paths come from `catalog/tool-meta.tsv` (macOS: `tool_user_data_paths`) and go to the freedesktop Trash (section 9.7). | Same. User data goes to the Recycle Bin. |
 | `aiup attention`, `owners`, `duplicates` (`cmd_overview`) | Same. `duplicates` walks every PATH entry (`which_all_unique_list`). | Same. PATH lookup honors `PATHEXT`. |
-| `aiup resume`, `aiup retry` (`run_history resume|retry`) | Same, reading each tool's newest saved result across retained runs. | Same. |
+| `aiup resume`, `aiup retry` (`run_history resume\|retry`) | Selects work by its newest saved result across retained runs, including system manager rows. Selected system managers run before tool jobs. | Same. |
 | `aiup history [tool]`, `aiup logs [tool]` (`run_history`) | Same. `logs` pages through `$PAGER` or `less -FRX` in a terminal; `AIUP_NO_PAGER=1` prints. | Same. Uses `$PAGER` or `less` when one is on PATH (Git for Windows ships `less`); otherwise prints without a pager. |
 | `aiup explain <tool>` (`cmd_explain`) | Same: detection, channel, owner, path, version, next action. Adds the distro and whether sudo would be needed. | Same. Adds install scope (user or machine) and whether elevation would be needed. |
 | `aiup preview <tool>` (`print_catalog_preview`) | Same. | Same. |
@@ -64,13 +64,13 @@ Legend: **Same** means the behavior and output contract match macOS. **Adapted**
 | `aiup exclude|include TOOL`, `hold TOOL DATE`, `unhold TOOL` (`preferences`) | Same. Valid ids are catalog ids plus `pkg:<manager>:<name>` package ids (macOS: `bf:`/`bc:` Homebrew ids). | Same. |
 | `aiup group set|check|run|remove` (`preferences group-*`) | Same. | Same. |
 | `aiup settings cleanup auto|review` (`preferences cleanup`) | Accepted and stored so exports stay portable; it has no effect here and says so. | Same as Linux. |
-| `aiup settings system report|ask|auto` | New (section 7.3). | New. |
-| `aiup settings extras [MANAGER auto|report|off]` | New (section 6.8). With no words it lists every lane and its setting. | New. Same lanes without Linuxbrew and fwupd, plus scoop. |
+| `aiup settings system report\|ask\|auto` | Defaults to `auto` (section 7.3). | Same. |
+| `aiup settings extras [MANAGER auto\|report\|off]` | With no arguments it lists every lane and its setting (section 6.8). | Windows has a Scoop lane in place of Linuxbrew and fwupd. |
 | `aiup settings aur review|trust` | New (section 7.2). | Not offered; exits 1 with "AUR is Linux only". |
 | `aiup channel [TOOL [CHANNEL]]`, `--policy` (`cmd_channel`, `cmd_channel_policy`, `channels_load`, `channels_apply_policy`) | Adapted. Channel names are the provider names in section 6.3. `--policy newest|keep|system|<manager>`. `system` means the distro manager; `brew` is accepted and means Linuxbrew. | Adapted. `--policy newest|keep|winget|scoop|choco`. `system` is accepted and means winget. |
 | `aiup export [FILE]`, `aiup import FILE` (`cmd_export`, `cmd_import`) | Same schema `aiup-export-v1` with additive keys (section 9.4). | Same. |
 | `aiup notify [--always]` (`cmd_notify`, `standard_path_setup`) | Adapted. Desktop notification through `notify-send`, then `gdbus` (section 9.6). Schedules nothing; docs show a systemd user timer and a crontab line. | Adapted. Toast through Windows PowerShell (section 9.6). Docs show a Task Scheduler entry. |
-| `aiup system` | New. Runs the full system upgrade for the distro manager (section 7.3), always with a visible sudo prompt and a `[y/N]` question first. | New. Runs `winget upgrade --all` (UAC prompts are Windows' own) and, only in an elevated terminal, `choco upgrade all`. Asks `[y/N]` first. |
+| `aiup system [--yes]` | Runs only the system pass. Prompts once in `ask` and `report` modes unless you pass `--yes`. | Same. Chocolatey and Windows Update require elevation. |
 | `aiup cleanup homebrew`, `cleanup bc:<name>`, `cleanup <detected-app-id> [--apply]`, `cleanup history` (`cmd_cleanup`, `cmd_cleanup_homebrew`, `detected_cleanup_paths`) | macOS only. Substitute: `aiup remove TOOL` moves known user data to the Trash. `cleanup history` works (it only reads run history). | Same as Linux. |
 | `aiup inventory [--plain|--refresh]` (`print_inventory_definition`) | Same JSON shape, with records from the Linux detection sources (section 8). | Same, Windows sources. |
 | `aiup catalog [--json|--markdown]` (`print_catalog_definition`) | Adapted. Adds `--platform linux|windows|all` (default: the current one); each tool carries its targets for that platform. Definition export only: no scan, no state. | Same. |
@@ -703,7 +703,7 @@ Reads go through `ctx.run_read(argv, timeout, max_bytes, cwd=None, env=None)` (W
 | `mise` | `mise.py` | all | user | mise | no | **no** | `mise ls --json` (pinned, installed tools only); latest from `mise outdated --json` | `mise upgrade NAME...`, always by name, never `--bump`. Runs as one job before the parallel lanes. Install and remove: left to mise. |
 | `gem` | `gem.py` | all | user | ruby | no | yes | `Gem.user_dir` `specifications/`; latest from `gem outdated`, else RubyGems.org | `gem update --user-install NAME...`, always by name, so system gems are never touched. Remove: `gem uninstall --user-install --executables`. |
 | `vscode-ext` | `vscode_ext.py` | all | user | editor | no | yes | `extensions.json` in each editor's extensions folder; latest unknown ahead of time | Bulk only: `CLI --update-extensions` for each of `code`, `code-insiders`, `codium`, `cursor`, `windsurf` whose `--help` lists that option. |
-| `fwupd` | `fwupd.py` | linux | system | main | no | yes | `fwupdmgr --version`; pending devices from `fwupdmgr get-updates --json` | Report only. aiup never installs firmware; the note says to run `fwupdmgr update`. |
+| `fwupd` | `fwupd.py` | linux | system | main | no | yes | `fwupdmgr --version` and `fwupdmgr get-updates --json` | Refreshes metadata when due and runs `fwupdmgr update`. Both steps use sudo. Reports firmware waiting to apply at the next boot. |
 | `vendor` | `vendor.py` | all | user | vendor | no | yes | the tool's `--version`; latest from manifest `endpoint` (column 8) when present, else unverified | Self-update command, falling back to the install script (`on_fail="next"`). |
 | `script` | `script.py` | all | user | vendor | no | yes | the tool's `--version` | Download then run (section 6.7). Used for installs when a tool has no `vendor:` updater. |
 
@@ -766,7 +766,7 @@ aiup settings extras MANAGER auto|report|off
 | Setting | Plain `aiup` run |
 | --- | --- |
 | `auto` | Updates the lane's packages. |
-| `report` | Lists each package that is behind with "Update available: V. aiup settings extras M auto updates it in a plain run." and runs nothing. `aiup only pkg:M:NAME` still updates it. |
+| `report` | Lists pending updates for the lane. Most lanes can still update a named package with `aiup only pkg:M:NAME`. Firmware requires the `auto` lane setting. |
 | `off` | Leaves the lane alone: a plain run does not read it, and `aiup only pkg:M:NAME` says how to turn it on. The packages still show in `aiup list`. |
 
 Lanes in run order, with their defaults:
@@ -776,9 +776,9 @@ Lanes in run order, with their defaults:
 | `brew` | auto | not a lane |
 | `scoop` | not a lane | auto |
 | `rustup`, `mise`, `npm`, `pnpm`, `bun`, `uv`, `pipx`, `cargo`, `go`, `gem`, `vscode-ext` | auto | auto |
-| `fwupd` | report (`auto` is refused) | not a lane |
+| `fwupd` | auto | not a lane |
 
-The default is stored as no entry in `preferences.json` (`"extras": {"manager": "report"}`), so a later change to a default reaches everyone who never set it. `aiup system` still covers the system managers; they are not lanes.
+An omitted lane setting uses the default. Set an override in `preferences.json`, for example `"extras": {"fwupd": "report"}`. The system managers run in a separate pass before the lanes.
 
 `aiup export` writes the lane settings that differ from the defaults, and `aiup import` merges them in. Reading `preferences.json` or an import is lenient: a lane or a setting this version does not know is dropped with no error (`prefs.valid_extras`), and a lane a newer aiup wrote is kept in the file untouched. A report-only lane never takes `auto` from a file.
 
@@ -805,30 +805,30 @@ What each provider offers as a candidate:
 | `mise` | `mise upgrade NAME...`, always | (always bulk) |
 | `gem` | `gem update --user-install NAME...` | the same, one name |
 | `vscode-ext` | `CLI --update-extensions`, one step per editor | (bulk only) |
-| `fwupd` | none: report only | (report only) |
+| `fwupd` | `fwupdmgr update -y --no-reboot-check --no-metadata-check` with prompts disabled | (bulk only) |
 | `npm`, `pnpm`, `bun`, `go`, `brew`, `scoop` | none | one package per job |
 
 mise is not `targeted_update`: a mise upgrade may replace a runtime another lane uses (Node under npm). Its one bulk job runs before the parallel lanes start. Every mise command aiup runs starts in your home folder (`mise -C HOME ls|outdated|upgrade`, with the read also run there), so the folder you run aiup in never decides what mise reads or upgrades, and a tool only a project config pins is left alone.
 
 **Shared runtimes.** A plain run leaves out a mise tool whose install folder holds another lane's packages, such as a mise Node that holds npm globals or a mise Python that a uv or pipx tool's virtual environment points at (`plan.hold_shared_runtimes`, which reads each other lane's paths and the `home =` line of a `pyvenv.cfg`). The row says "Update with aiup only pkg:mise:NAME (other packages use this NAME)." Naming it updates it.
 
-A `bulk_only` provider (`vscode-ext`, `fwupd`) has no per-package jobs: its lane gives the one id `pkg:<manager>:*`. A `report_only` provider (`fwupd`) never runs a step in a plain run or with `aiup only`; its note names the command that installs the updates. A resumed or retried `pkg:<manager>:*` for a per-package lane is planned again from that lane's packages, so it runs only what is still behind.
+A `bulk_only` provider (`vscode-ext`, `fwupd`) has one job, `pkg:<manager>:*`. Firmware in `auto` mode refreshes metadata when due and runs the update command even if the first listing shows nothing pending. Its sudo steps also follow `aiup settings system`. A resumed or retried `pkg:<manager>:*` for a per-package lane is planned again so it runs only what is still behind.
 
 **Hooks for later sources.** Two tables in `engine/plan.py` keep new item sources out of the core loop:
 
-- `EXTRA_SOURCES`: the functions that give a plain run's ids after the catalog, in run order. Today it holds `extras_ids`. A recipe source (`usr:` ids) is added here.
-- `ID_RESOLVERS`: how a job for an id outside the catalog is resolved, keyed by id prefix. Today it holds `pkg:`. A recipe source adds its prefix and a resolver that sets the job's target, provider and installed version, the same as `_resolve_package`.
+- `EXTRA_SOURCES` adds package and recipe IDs after the catalog in a plain run.
+- `ID_RESOLVERS` maps the `pkg:` and `usr:` prefixes to their job resolvers. Recipes are on by default and each new or changed recipe needs terminal approval. See [recipes](recipes.md).
 
 ---
 
 ## 7. Privilege policy
 
-macOS today: aiup never calls sudo itself; Homebrew may, and while any sudo runs under aiup the progress line reads "sudo password:" and stays put (`process_tree_has_sudo`, `run_with_heartbeat`). The same rules carry over, plus what Linux and Windows need.
+On macOS, Apple software updates and approved recipes that request it use sudo. Homebrew can also ask for administrator access. The progress line reads "sudo password:" while sudo runs under aiup.
 
 ### 7.1 Linux
 
 - aiup refuses to run as root (euid 0) unless `AIUP_ALLOW_ROOT=1`. User-level installs would land in root's home, and AUR helpers refuse root.
-- sudo is used only by system-scope providers (`pacman`, `aur` through its helper, `apt`, `dnf`, `zypper`, `snap`), only for an explicit action (`aiup only`, `aiup install`, `aiup remove`, `aiup system`, a picker action) or an update the `settings system` rule allows (7.3).
+- System providers that can use sudo are `pacman`, `aur` through its helper, `apt`, `dnf`, `zypper`, `snap` and `fwupd`. An approved recipe can also request sudo.
 - User-level managers (`npm`, `pnpm`, `bun`, `uv`, `pipx`, `cargo`, `go`, `brew`, `nix`, `flatpak --user`, `vendor`, `script`) never run under sudo. A provider that marks such a step `privilege="sudo"` is a bug; `engine/privilege.py` refuses the step.
 - aiup runs `sudo <argv>` with the real terminal as stdin and lets sudo ask. It never uses `sudo -S`, never reads, stores, pipes or caches a password, and never starts a `sudo -v` keep-alive loop. sudo's own timestamp policy applies as it would in the user's shell.
 - Without a terminal (`aiup notify`, cron, agent shells), system steps run as `sudo -n`. If sudo would need a password, the tool is recorded `deferred` with the note "needs sudo; run aiup in a terminal" and the run goes on. Nothing hangs waiting for input nobody can see.
@@ -843,28 +843,31 @@ AUR packages are user-submitted build scripts. aiup only uses an existing helper
 
 ### 7.3 `settings system report|ask|auto` and `aiup system`
 
-Applies to catalog tools whose active channel is system-scope. Packages on system managers are not lanes (section 6.8): `aiup system` updates them.
+A plain run calls each available provider's `system_upgrade` before catalog and package jobs. The engine tags catalog jobs that are covered by the system pass and reads their installed versions again after the upgrade. Named tool and group runs leave out the system pass. Resume and retry select system managers from saved results. Pacman defers named updates to a full run.
 
 | Setting | Plain `aiup` run |
 | --- | --- |
-| `report` | Never touches system packages. The report lists them with "update with: aiup system" or "aiup only TOOL". |
-| `ask` (default) | In a terminal, one question before any system step, naming each command that will run with sudo (for pacman: "This runs a full system upgrade: sudo pacman -Syu"). No terminal: same as `report`, tools `deferred`. |
-| `auto` | Runs the steps without the question. sudo still asks for a password on screen when its policy needs one. |
+| `report` | Lists pending system upgrades and defers the system pass. |
+| `ask` | Shows the system commands and asks once in a terminal. Without a terminal, the system pass is deferred. |
+| `auto` (default) | Runs the steps without an aiup prompt. sudo can still ask for its password in a terminal. |
 
-Because pacman cannot update one package safely (`targeted_update=False`), a pacman-channel tool that is behind is updated only through `aiup system` or an approved full upgrade in a plain run; otherwise it is `deferred` with that note. `aiup only TOOL` on a pacman tool asks once and then runs `sudo pacman -Syu`, saying so first.
+When a system or firmware row is deferred by the setting or a sudo password request, the update report prints the applicable unindented marker. See [fleet](fleet.md#system-updates) for the three marker lines.
 
-`aiup system` runs each available system provider's `system_upgrade` in turn, with a `[y/N]` question first unless `settings system auto`:
+`aiup system [--yes]` runs only the system pass. It asks first in `ask` or `report` mode unless you pass `--yes`. The plain run and the standalone command use these upgrades.
 
 | Manager | Command |
 | --- | --- |
-| pacman (with AUR helper) | `paru -Syu` or `yay -Syu` as the user (interactive per 7.2), else `sudo pacman -Syu` |
-| apt | `sudo apt-get update`, then `sudo apt-get upgrade --with-new-pkgs` (new dependencies such as a new kernel package are installed; never `dist-upgrade` or `full-upgrade`, so nothing is removed) |
+| pacman and AUR | `paru -Syu` or `yay -Syu` as the user when a helper is available. Otherwise `sudo pacman -Syu`. A plain run without a terminal can upgrade the official repositories separately if AUR review needs a terminal. |
+| apt | `sudo apt-get update`, then `sudo apt-get upgrade --with-new-pkgs`. Allows new dependencies such as a new kernel package. |
 | dnf | `sudo dnf upgrade --refresh` |
 | zypper | `sudo zypper dup` (Tumbleweed) or `sudo zypper update` |
 | snap | `sudo snap refresh` |
-| flatpak | `flatpak update -y` (both installations; system one through polkit) |
+| flatpak | `flatpak update -y` for both installations. The system installation uses polkit. |
 | winget | `winget upgrade --all --silent --accept-package-agreements --accept-source-agreements --disable-interactivity` |
-| choco | `choco upgrade all -y`, only in an elevated terminal |
+| choco | `choco upgrade all -y`, in an already elevated session |
+| Windows Update | Built-in Windows Update Agent, in an already elevated session. Installs pending software updates that require neither interactive input nor a new license approval. |
+
+Plain `aiup check` and `aiup plan` list pending system updates, in `system_updates` with JSON. A plain run and `aiup system` report reboot status and services to restart when those signals are available. JSON includes `reboot`. aiup never reboots a computer or restarts a service.
 
 ### 7.4 Windows
 
@@ -872,7 +875,8 @@ Because pacman cannot update one package safely (`targeted_update=False`), a pac
 - winget: installers that need machine scope show their own UAC prompt. That prompt is Windows asking the user, so it is allowed for the same actions sudo is allowed on Linux (7.3), and only in an interactive session. Steps are marked `uac-possible`; the progress line shows "waiting for Windows approval" while a step runs past 5 seconds with a UAC-capable installer. Without an interactive desktop (SSH, scheduled task), machine-scope winget steps are `deferred` with "needs Windows approval; run aiup in a desktop terminal".
 - New winget installs ask for `--scope user` when the package offers it, so most installs need no approval.
 - choco needs administrator rights for almost everything. choco steps are `elevated-required`: they run only when aiup is already elevated (`Platform.is_elevated()`: token elevation through `ctypes`). Otherwise they are `deferred` with the exact command and "run from an elevated terminal".
-- When aiup runs elevated, it prints one note at start: user-level tools will be installed for this account and choco steps are enabled.
+- Windows Update can list pending software updates without an elevated run. Installation requires elevation. aiup reports `Run aiup elevated to install Windows updates.` when installation is deferred for that reason.
+- When aiup runs elevated, it prints a reminder that user-level tools will be installed for this account.
 - scoop, npm, uv, pipx, cargo, go, vendor and script steps never need elevation. A provider marking them otherwise is refused by `engine/privilege.py`.
 
 ### 7.5 `engine/privilege.py` API (WP6)

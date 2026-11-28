@@ -9,7 +9,6 @@ aiup fleet add desk laptop pi       # SSH hosts or aliases, saved on this comput
 aiup fleet                          # update this computer and the three others
 aiup fleet check                    # what each one has waiting, changes nothing
 aiup fleet --dry-run                # what each one would do
-aiup fleet --system                 # update, then system packages, on each one
 ```
 
 ## How it reaches the other computers
@@ -74,11 +73,10 @@ A computer counts as answering only when its reply looks like an aiup version. A
 ## What a run does
 
 ```bash
-aiup fleet [update|check|plan|doctor|attention|resume|retry|version|system]
-aiup fleet --system
+aiup fleet [update|check|plan|doctor|attention|resume|retry|version]
 ```
 
-`update` (the default) runs plain `aiup` everywhere. The other words run that aiup command everywhere. `--dry-run`, `--force`, `--show-unchanged`, `--verbose` and `--refresh` pass through. No other text you type is sent to a remote shell.
+`update` (the default) runs plain `aiup` on this computer and each computer in the list. Each computer uses its own settings for system updates, catalog tools, package lanes and recipes. The other words run that aiup command on each computer. `--dry-run`, `--force`, `--show-unchanged`, `--verbose` and `--refresh` pass through. No other text you type is sent to a remote shell.
 
 Every line of output starts with the computer's name. Terminal codes and control characters (C1 and bidi controls too) are taken out first, and each byte that isn't part of a UTF-8 character is shown as the replacement character `�` (U+FFFD), so a computer can't change your terminal or make a line read differently from what it holds. Secrets are hidden (see below), and then a line longer than 8 KiB is cut, so a cut never shows part of a secret. At the end a summary shows each computer's result and time:
 
@@ -91,28 +89,22 @@ aiup fleet: 4 computers, 3 done, 1 not
 Full output for each computer: ~/.local/state/aiup/fleet
 ```
 
-Each computer's full output from the newest run is saved in the fleet log folder: `~/.local/share/aiup/fleet` on macOS, `${XDG_STATE_HOME:-~/.local/state}/aiup/fleet` on Linux and `%LOCALAPPDATA%\aiup\state\fleet` on Windows. The logs hold the same cleaned lines you see. Both hide the user and password in a URL, `Authorization` values, and common token shapes (GitHub, GitLab, `sk-` API keys, npm, Slack and AWS access key IDs) as `***`. On macOS and Linux the folder is readable only by you (mode 700) and each log too (mode 600). A log stops at 16 MiB with one line that says so. Each log is named after its host, and a host whose name had to change to make a file name, such as `user@desk`, gets a short hash added so two hosts never share a log. A computer that writes more than 64 MiB in one step is stopped, and its summary row says "stopped: too much output". The limit counts each step on its own, so `aiup fleet --system` allows 64 MiB for the update and 64 MiB for `aiup system`, but a computer stopped during the update doesn't go on to `aiup system`. On Linux and Windows, fleet stops this computer's own run together with everything that run started. A Mac's run that is over the limit stops the next time it writes.
+Each computer's full output from the newest run is saved in the fleet log folder: `~/.local/share/aiup/fleet` on macOS, `${XDG_STATE_HOME:-~/.local/state}/aiup/fleet` on Linux and `%LOCALAPPDATA%\aiup\state\fleet` on Windows. The logs hold the same cleaned lines you see. Both hide the user and password in a URL, `Authorization` values, and common token shapes (GitHub, GitLab, `sk-` API keys, npm, Slack and AWS access key IDs) as `***`. On macOS and Linux the folder is readable only by you (mode 700) and each log too (mode 600). A log stops at 16 MiB with one line that says so. Each log is named after its host, and a host whose name had to change to make a file name, such as `user@desk`, gets a short hash added so two hosts never share a log. A computer that writes more than 64 MiB in one step is stopped, and its summary row says "stopped: too much output". On Linux and Windows, fleet stops this computer's own run together with everything that run started. A Mac's run that is over the limit stops the next time it writes.
 
-A fleet run has no terminal on the other end, so anything that needs one is put off, the same as any run without a terminal. That covers sudo password prompts, provenance questions and system package updates set to `ask`. The summary says "done, some deferred", and `aiup attention` on that computer shows what's left. `aiup fleet resume` retries it, or run `aiup resume` on that computer to answer the prompts. On Linux and Windows, `aiup settings system auto` on a computer lets plain runs there do system package updates without asking.
+A fleet run has no terminal on the other end. Sudo password prompts, provenance questions and system updates set to `ask` can leave work deferred. The summary can show `done, some deferred` or `deferred: sudo password`. `aiup attention` on that computer shows what's left. `aiup fleet resume` picks up saved unfinished work. Run `aiup resume` in a terminal on that computer if you need to answer prompts.
 
 Exit status is 0 when every computer finished, 1 when any did not, 2 for a mistyped command and 130 after Ctrl-C.
 
 Ctrl-C stops this computer's run and closes every SSH connection. Fleet runs remote commands without a terminal, so closing the connection does not reliably stop aiup on the other computer: it may keep going until it next writes output or until it's done. Check that computer with `aiup fleet attention` or with `aiup history` there.
 
-## System packages
+## System updates
 
-`aiup fleet system` runs `aiup system` on every computer: each Linux or Windows system package manager's full upgrade. `aiup fleet --system` runs a plain update and then `aiup system` on each computer, one after the other. `aiup system` still runs after an update that failed, but not on a computer that could not be reached or has no aiup. `--dry-run` and `--verbose` pass through to `aiup system`; no other flag does.
+System updates default to `auto` on each computer. The other settings are `report` to list pending updates and `ask` to approve them in a terminal. Remote sudo runs as `sudo -n`. Windows Update and Chocolatey require an already elevated session. To run just the system pass, use `aiup system [--yes]` on the Linux or Windows computer itself.
 
-A fleet run has no terminal on the other end, so `aiup system` can't ask its usual question there. Typing `aiup fleet system` or `aiup fleet --system` is your answer, so fleet sends `aiup system --yes`. A computer with an aiup from before `--yes` refuses it and shows "aiup too old for fleet system". Update aiup on that computer, or run `aiup system` there. sudo runs as `sudo -n`, so it never prompts: a computer where sudo needs a password shows "deferred: sudo password", and what needed sudo is put off. Run `aiup system` in a terminal there for that part.
+When you start fleet on Linux or Windows, the footer lists computers for each system deferral it recognizes. It prints one of these lines for each matching reason, followed by `Computers: ` and the host list.
 
-On Windows, an SSH login to an administrator account gets an elevated session, with no UAC prompt. So `aiup fleet system` on such a computer runs the winget and Chocolatey steps that need administrator rights right away. A standard account gets no elevation, and those steps are put off as in any run without a terminal.
+- `System updates deferred: settings system is ask. Run aiup settings system auto or run aiup in a terminal.`
+- `System updates deferred: settings system is report. Run aiup check to list them or aiup settings system auto to install them on the next run.`
+- `System updates deferred: sudo needs a password. Run aiup in a terminal.`
 
-Fleet never reboots or restarts anything. When `aiup system` on a computer prints a line that starts with `Reboot needed`, its summary row says "reboot needed" and you restart it when it suits you. macOS has no `aiup system`, so a Mac shows "done, no aiup system" for that part.
-
-```text
-aiup fleet: 4 computers, 3 done, 1 not
-  laptop  done, no aiup system          2m41s (this computer)
-  desk    done                          6m12s
-  pi      done                          4m05s  reboot needed
-  server  deferred: sudo password       1m20s
-```
+Fleet marks a computer `reboot needed` in the summary when its output starts a line with `Reboot needed`. You can restart it when it suits you. aiup never reboots computers or restarts services.

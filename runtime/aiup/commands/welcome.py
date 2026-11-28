@@ -26,7 +26,7 @@ def guide(os_name: str) -> List[Tuple[str, str]]:
                           "gem, Scoop and similar managers")}.get(os_name, "")
     first = "AIUP updates supported installed tools" + (" and " + extras if extras else "") + "."
     if os_name in ("linux", "windows"):
-        first += " Run aiup system for your other package managers."
+        first += " A plain run starts with full system upgrades by default."
     return [
         ("Welcome to aiup", first + " It does not install the entire catalog."),
         ("1 · Look before changing anything",

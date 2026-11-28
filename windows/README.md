@@ -66,6 +66,12 @@ This installs to `%ProgramFiles%\aiup` and adds its `bin` folder to the machine 
 
 Add `-AllUsers` (from an elevated terminal) to remove an every-account install. This removes the PATH entry, the commands in `bin` that this installer made, and the launcher. Your settings, history and downloads stay. The installer prints a `Remove-Item -Recurse -Force -LiteralPath` line for each folder it kept, so you can remove them yourself. It doesn't uninstall any tools aiup installed.
 
+## System updates
+
+A plain `aiup` runs the available system upgrades first, then updates installed catalog tools and enabled package lanes. The system pass includes `winget upgrade --all`, `choco upgrade all`, and Windows software updates through the built-in Windows Update Agent. Catalog tools covered by a full upgrade are rechecked afterward.
+
+`aiup check` and `aiup plan` list pending updates. Use `aiup system [--yes]` to run just the system pass. Windows Update installation requires an already elevated session and skips updates that need interactive input or a license you haven't accepted. aiup reports when a reboot is needed and leaves the restart to you.
+
 ## Privileges
 
 aiup runs as you and never elevates itself silently.
@@ -73,7 +79,7 @@ aiup runs as you and never elevates itself silently.
 - Steps that may show a UAC prompt (winget packages that install for every account, and `winget upgrade --all`) run only from a terminal on the desktop you're using, so you see Windows ask, or when aiup already runs elevated. Over ssh, or with no terminal, they're reported as `deferred` with "needs Windows approval; run aiup in a desktop terminal".
 - winget can't run in some sessions, such as ssh on Windows Server. aiup then lists winget as unavailable and carries on with the other managers. If a winget read stops answering, aiup waits for its time limit once, then skips winget for the rest of that run.
 - Steps that need an elevated terminal, such as Chocolatey, run only when aiup is already running elevated. Otherwise they're `deferred` with "Run from an elevated terminal:" and the command.
-- During a plain `aiup` update run, system-wide steps follow `aiup settings system`: `report` never runs them, `ask` (the default) needs one yes in a terminal, and `auto` runs them. Actions you pick yourself (`aiup only`, `install`, `remove`, `system`, or the picker) run them in front of you.
+- During a plain `aiup` run, the system pass follows `aiup settings system`. The default, `auto`, runs it without an aiup prompt. Use `report` to list pending updates or `ask` for one prompt in a terminal. Named tool runs stay scoped to the tools you choose.
 
 aiup never stores a password, and it never uses sudo on Windows. When it runs elevated, it says so: user-level tools still install for that account, and a normal terminal is enough for everyday runs.
 

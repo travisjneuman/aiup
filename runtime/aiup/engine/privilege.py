@@ -35,12 +35,17 @@ if TYPE_CHECKING:
     from aiup.engine.context import Context
     from aiup.providers.base import Provider
 
-SUDO_PROVIDERS = frozenset({"pacman", "aur", "apt", "dnf", "zypper", "snap"})
+SUDO_PROVIDERS = frozenset({"pacman", "aur", "apt", "dnf", "zypper", "snap", "fwupd"})
 # User recipes: sudo only for an approved recipe that asks for it (catalog/recipes.py).
 RECIPE_PROVIDER = "recipe"
 PRIVILEGED = frozenset({"sudo", "helper-sudo", "polkit", "uac-possible", "elevated-required"})
 
 SUDO_NEEDS_TERMINAL = "needs sudo; run aiup in a terminal"
+SYSTEM_ASK_DEFERRED = ("System updates deferred: settings system is ask. "
+                       "Run aiup settings system auto or run aiup in a terminal.")
+SYSTEM_REPORT_DEFERRED = ("System updates deferred: settings system is report. "
+                          "Run aiup check to list them or aiup settings system auto to install them on the next run.")
+SYSTEM_SUDO_DEFERRED = "System updates deferred: sudo needs a password. Run aiup in a terminal."
 NEEDS_TERMINAL = "needs a terminal; run aiup in a terminal"
 WINDOWS_APPROVAL = "needs Windows approval; run aiup in a desktop terminal"
 ROOT_REFUSED = ("aiup runs as your user and uses sudo only for system package managers. "
@@ -81,6 +86,10 @@ def decide(step: Step, provider: "Provider", op: str, explicit: bool, ctx: "Cont
     ``explicit`` is True for ``only``, ``install``, ``remove``, ``system`` and
     picker actions. ``tool`` only fills in the deferred note.
     """
+    if op == "system" or (step.privilege in PRIVILEGED and provider.name != RECIPE_PROVIDER):
+        gate = _settings_gate(provider, op, explicit, ctx, tool)
+        if gate:
+            return _defer(gate)
     if step.privilege == "none":
         if step.interactive and not ctx.interactive:
             return _defer(NEEDS_TERMINAL)
@@ -89,9 +98,6 @@ def decide(step: Step, provider: "Provider", op: str, explicit: bool, ctx: "Cont
         return _defer("refused: unknown privilege " + step.privilege)
     if provider.name == RECIPE_PROVIDER:
         return _recipe(step, ctx)
-    gate = _settings_gate(provider, op, explicit, ctx, tool)
-    if gate:
-        return _defer(gate)
     if step.privilege == "sudo":
         if step.interactive and not ctx.interactive:
             return _defer(NEEDS_TERMINAL)
@@ -107,6 +113,8 @@ def decide(step: Step, provider: "Provider", op: str, explicit: bool, ctx: "Cont
     # elevated-required
     if host.is_elevated(ctx.platform):
         return _allow()
+    if provider.name == "windows-update":
+        return _defer("Run aiup elevated to install Windows updates.")
     return _defer("Run from an elevated terminal: " + " ".join(step.argv))
 
 
@@ -157,6 +165,8 @@ def _settings_gate(provider: "Provider", op: str, explicit: bool, ctx: "Context"
     A dry run plans the step as if the question were answered yes, unless
     ``settings system report`` says it never runs in a plain run.
     """
+    if provider.name == "fwupd":
+        explicit = False
     if ctx.dry_run and (explicit or ctx.settings.system != "report"):
         return ""
     if explicit:
@@ -171,6 +181,12 @@ def _settings_gate(provider: "Provider", op: str, explicit: bool, ctx: "Context"
         return ""
     if setting == "ask" and ctx.interactive and ctx.system_approved is True:
         return ""
+    if op == "system" or provider.name == "fwupd":
+        if setting == "report":
+            return SYSTEM_REPORT_DEFERRED
+        if not ctx.interactive:
+            return SYSTEM_ASK_DEFERRED
+        return "System updates were not approved."
     if not provider.targeted_update:
         return provider.name + " updates only as a full system upgrade; run aiup system"
     return report_note(tool)
@@ -178,11 +194,12 @@ def _settings_gate(provider: "Provider", op: str, explicit: bool, ctx: "Context"
 
 def needs_question(step: Step, provider: "Provider", op: str, explicit: bool, ctx: "Context") -> bool:
     """True when this step waits for the one ``settings system ask`` question."""
-    if step.privilege not in PRIVILEGED or ctx.settings.system == "auto" or not ctx.interactive:
+    if ((op != "system" and step.privilege not in PRIVILEGED) or ctx.settings.system == "auto"
+            or not ctx.interactive or ctx.dry_run):
         return False
     if provider.name == RECIPE_PROVIDER:
         return False
-    if explicit:
+    if explicit and provider.name != "fwupd":
         return _asks_when_explicit(provider, op)
     return ctx.settings.system == "ask"
 
@@ -274,7 +291,7 @@ def ask_yes_no(ctx: "Context", question: str) -> str:
 def shown_command(step: Step, provider: "Provider", ctx: "Context") -> str:
     """How a privileged step is named in the question (``sudo pacman -Syu``)."""
     prefix = "sudo " if step.privilege == "sudo" and not host.is_root() and ctx.os_name != "windows" else ""
-    return prefix + " ".join(step.argv)
+    return prefix + (step.label if provider.name == "windows-update" else " ".join(step.argv))
 
 
 def sudo_password_refused(wrap: Tuple[str, ...], tail: Sequence[str], helper: bool = False) -> bool:

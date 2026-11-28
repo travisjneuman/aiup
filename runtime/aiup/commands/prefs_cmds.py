@@ -103,9 +103,9 @@ def _show_settings(ctx: "Context", ids: IdRules) -> None:
          "Change with: aiup settings cleanup auto|review. It is stored so exports stay portable; "
          "it has no effect on this system."),
         ("System package managers · " + prefs.system,
-         "Change with: aiup settings system report|ask|auto. report: a plain run lists system package updates "
-         "and changes nothing. ask: a plain run asks first in a terminal. auto: a plain run applies them. "
-         "aiup system runs a full system upgrade."),
+         "Change with aiup settings system report|ask|auto. report lists system updates. ask prompts once in a "
+         "terminal and defers system updates without one. auto runs them first and is the default. "
+         "aiup system runs just the full system upgrades."),
     ]
     if ctx.os_name == "linux":
         cards.append(("AUR packages · " + prefs.aur,
@@ -121,9 +121,8 @@ def _show_settings(ctx: "Context", ids: IdRules) -> None:
                       "the catalog tool when its copy is the one that runs first, otherwise by the package "
                       "manager."))
     cards.append(("User recipes · " + prefs.recipes,
-                  "Change with: aiup settings recipes on|off. on: a plain run, aiup check and aiup only usr:ID "
-                  "use the recipes in your recipes file, each only after you approve it. off: aiup never reads "
-                  "that file outside aiup recipe commands. See: aiup recipe"))
+                  "Change with aiup settings recipes on|off. on is the default and each recipe still needs "
+                  "your approval. off keeps aiup from reading the file outside aiup recipe commands."))
     cards.append(("Tool exclusions, holds and groups",
                   "View all values: aiup preferences. Exclude a package with its pkg:<manager>:<name> ID. "
                   "To skip a whole package manager: aiup settings extras MANAGER off."))

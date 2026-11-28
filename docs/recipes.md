@@ -6,16 +6,16 @@ A recipe tells aiup how to check and update one tool the catalog doesn't cover, 
 
 Recipes work the same way on macOS, Linux and Windows. The few macOS differences are listed under [macOS](#macos).
 
-## Turn recipes on
+## Recipe setting
 
-Recipes are off by default. While they are off, aiup never reads the recipes file, except in `aiup recipe` commands.
+Recipes are on by default. Each new or changed recipe needs terminal approval before aiup can run it. You can approve it ahead of time with `aiup recipe approve [ID]`.
 
 ```bash
-aiup settings recipes on     # use approved recipes in plain runs, aiup check and aiup only
-aiup settings recipes off    # back to the default
+aiup settings recipes on     # use approved recipes
+aiup settings recipes off    # leave recipes out
 ```
 
-The setting is stored in `preferences.json` as `"recipes": "on"`. A missing key means off.
+The setting is stored in `preferences.json`. A missing key means on.
 
 ## Where the file is
 
@@ -142,7 +142,7 @@ A recipe doesn't change how anything else is updated. Catalog tools and packages
 
 ## Safety
 
-- Off by default. While off, aiup reads the file only in `aiup recipe` commands.
+- While recipes are off, aiup reads the file only in `aiup recipe` commands.
 - On macOS and Linux, you must own both recipe files and the folder that holds them. Remove group and other write permissions with `chmod go-w`. aiup refuses symbolic links at those paths. On Windows the files must be inside your user profile folder, and aiup refuses file links there too.
 - `recipes.conf` must be a regular file of at most 64 KiB of UTF-8 text, with at most 100 recipes and lines of at most 1024 characters. A NUL byte, Unicode format character or Unicode line or paragraph separator causes aiup to refuse the whole file. For hidden or direction-changing characters it gives the line number. An unreadable or unsafe approvals file prevents aiup from saving an approval.
 - A recipe with a mistake (an unknown key, a missing or repeated key, a bad value) is refused on its own, with its ID and line number. The others still load. Two recipes with the same ID are both refused.

@@ -13,7 +13,7 @@ How to use aiup from your own scripts: JSON output, exit status, and the export 
 
 ## JSON output
 
-`--json` works with update runs (`aiup`, `aiup full`, `aiup core`, `aiup only`, `aiup resume`, `aiup retry`, `aiup group run`), with `aiup check` and `aiup group check`, and on Linux and Windows with `aiup system` and `aiup coverage --new`. The results go to stdout as one JSON document. Progress, notes and any prompt go to stderr, so a pipe gets only the JSON.
+`--json` works with update runs (`aiup`, `aiup full`, `aiup core`, `aiup only`, `aiup resume`, `aiup retry`, `aiup group run`) and with `aiup check` and `aiup group check`. On Linux and Windows it also works with `aiup plan`, `aiup system` and `aiup coverage --new`. The results go to stdout as one JSON document. Progress, notes and any prompt go to stderr, so a pipe gets only the JSON.
 
 ```bash
 aiup check --json > check.json
@@ -59,7 +59,7 @@ Other commands refuse `--json` with exit status 2.
 
 ### Linux and Windows
 
-aiup on Linux and Windows (new, so far run on Arch Linux, Windows 11 and Windows Server 2022) writes the same two schemas with the same fields, plus two more. Scripts that read the macOS fields keep working.
+aiup on Linux and Windows uses the same check and run schemas. It adds these fields to both.
 
 - `platform` at the top level: `linux` or `windows`.
 - `channel` on each tool: the install channel aiup used or checked there, such as `apt`, `winget` or `npm`. It's an empty string when there isn't one.
@@ -102,9 +102,9 @@ After a plain `aiup` run, aiup compares what it sees installed (catalog tools, `
 
 It compares with the snapshot the last plain run saved and leaves that snapshot alone. With no snapshot yet, `first` is true, it saves one, and `saved` says whether that worked. `since` is the snapshot's time in seconds since 1970, or null. `action` is one of `none` (a plain run already updates it), `lane` (turn on that package manager's lane), `system` (`aiup system` updates it), `recipe` (add a recipe with `aiup recipe add ID`) or `catalog` (ask for a catalog entry on the issue page). `command` is the command or link to use, or an empty string.
 
-#### Pending system updates in `aiup check`
+#### Pending system updates in checks and plans
 
-A plain `aiup check` on Linux also lists what `aiup system` would install, read without sudo and without refreshing the system's own package lists:
+On Linux and Windows, a plain `aiup check` and `aiup plan` list pending system updates using each manager's read-only source. Listings can depend on the manager's cached metadata or be unavailable in the current session.
 
 | Manager | Read with |
 | --- | --- |
@@ -112,22 +112,23 @@ A plain `aiup check` on Linux also lists what `aiup system` would install, read 
 | apt | `apt list --upgradable`, from the package lists as the last `apt-get update` left them |
 | dnf | `dnf -C check-update`, from the cached metadata (exit 100 means updates) |
 | zypper | `zypper --no-refresh list-updates`, from the cached metadata |
+| Windows Update | The built-in Windows Update Agent lists pending software updates by title |
 
-With `--json` they go in a `system_updates` field of the check document, one entry per manager:
+With `--json` they go in `system_updates`, one entry per manager. Checks use `aiup-check-v1`. Plans use `aiup-plan-v1` and add a `checked` flag for the tool check.
 
 ```json
 "system_updates": [
-  {"manager": "pacman", "listed": true, "count": 1, "updates": [{"name": "linux", "installed": "6.17.8.arch1-1", "latest": "6.17.9.arch1-1"}], "note": "Checked against the mirrors with checkupdates in the last 15 minutes."}
+  {"manager": "pacman", "channel": "pacman", "listed": true, "count": 1, "updates": [{"name": "linux", "installed": "6.17.8.arch1-1", "latest": "6.17.9.arch1-1"}], "note": "Checked against the mirrors with checkupdates in the last 15 minutes."}
 ]
 ```
 
-`listed` is false when the list could not be read, and `note` says why. The field is an empty list on Windows and is left out when tools are named.
+`listed` is false when the list could not be read, and `note` says why. Unavailable version fields are empty strings. Named checks omit `system_updates`. Update runs in `report` mode can also include the field.
 
-#### Reboot and restarts after `aiup system`
+#### System runs, reboots and service restarts
 
-`aiup system` asks once before it upgrades. With no terminal it stops and says it needs one, unless `aiup settings system auto` is set there or you pass `--yes`, which answers that question in advance (`aiup fleet system` sends it). sudo still runs as `sudo -n` when there is no terminal.
+A plain run handles available system managers first, with rows named `system:MANAGER`. Resume and retry pick eligible saved system rows along with saved tool work. Use `aiup system` for just the system managers. With the default `auto` setting or with `--yes`, that command skips the confirmation. With `ask` or `report`, it otherwise asks once and needs a terminal. Without a terminal, sudo runs as `sudo -n`.
 
-After a system upgrade ran, `aiup system` ends with exactly one of these lines:
+When a system or firmware upgrade runs and aiup has a reboot signal to read, it prints one of these lines:
 
 - `Reboot needed: ` and a short reason
 - `No reboot needed.`
@@ -141,8 +142,10 @@ Services that need a restart follow on one line, `Services to restart: ...`. aiu
 | Arch | The running kernel (`uname -r`) has no `/usr/lib/modules/<release>` folder any more |
 | Fedora | `dnf needs-restarting -r` (exit 1 with "Reboot is required") and `-s` for services. It comes with dnf-plugins-core. |
 | openSUSE | `/run/reboot-needed` and `zypper needs-rebooting` (exit 102) |
+| Linux firmware | fwupd device and update history states for firmware waiting to apply at the next boot |
+| Windows Update | The installer result and the Windows Update Agent's restart status |
 
-The lines go to stderr. With `--json` the run document gets a `reboot` field, null when nothing ran or no check applies (Windows):
+The lines go to stderr. JSON from a plain run or `aiup system` includes a `reboot` field. It is null when no applicable reboot status was collected.
 
 ```json
 "reboot": {"needed": true, "reason": "the running kernel 6.17.8-arch1-1 is no longer installed", "services": []}
@@ -160,9 +163,11 @@ When `aiup system --json` stops before it runs anything (no system package manag
 
 `aiup notify` prints one summary line and shows a macOS notification when updates are ready. See [notify.md](notify.md) for cron and launchd examples.
 
-## App Store apps (macOS)
+## Apple software and App Store updates (macOS)
 
-Install `mas` with `brew install mas` and sign in to the App Store app. The lane defaults to `report`, which lists available updates. Use `aiup settings mas auto` to update apps or `aiup settings mas off` to skip them. App IDs look like `mas:APPID`. Linux and Windows ignore these IDs when importing preferences from a Mac.
+A plain run checks Apple software updates through `softwareupdate` and installs eligible updates by default. `aiup check` and `aiup plan` show them as `sw:` items. The ID contains the URL-encoded update label. Check and run JSON carry them in the tool rows. Major macOS upgrades stay listed for you to install in System Settings. When an installed update calls for a restart, aiup prints `Reboot needed to finish macOS updates.` Restart the Mac when you're ready.
+
+Install `mas` with `brew install mas` and sign in to the App Store app to update its apps. The lane defaults to `auto`. Use `aiup settings mas report` to list updates or `aiup settings mas off` to skip them. App IDs look like `mas:APPID`. Linux and Windows ignore these IDs when importing preferences from a Mac.
 
 ## Export and import
 

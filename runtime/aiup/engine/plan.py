@@ -11,7 +11,7 @@ user-level package manager that no catalog tool covers. A plain run updates
 them like Homebrew extras on macOS (``update_installed_brew_extra``), on the
 package lanes ``aiup settings extras`` turns on (design section 6.8):
 ``auto`` updates them, ``report`` lists their updates only, ``off`` leaves
-the manager alone. Packages on system managers are left to ``aiup system``.
+the manager alone. Full system upgrades cover their own packages.
 
 One owner per command (section 8.4): a package the catalog covers, or whose
 command another lane owns first, is never queued. When a manager can update
@@ -77,6 +77,7 @@ class Job:
     action: Optional[Action] = None
     retire: Tuple[Copy, ...] = ()
     notes: List[str] = field(default_factory=list)
+    system_manager: str = ""                   # row id of the full system upgrade that covers this tool
 
     @property
     def package(self) -> bool:
@@ -122,7 +123,8 @@ def order_tools(catalog: "Catalog", tools: Sequence[str]) -> List[str]:
 
 
 def plan_jobs(ctx: "Context", catalog: "Catalog", tools: Sequence[str], op: str, explicit: bool,
-              prefs: Preferences, choices: ChannelChoices, installed_only: bool = False) -> List[Job]:
+              prefs: Preferences, choices: ChannelChoices, installed_only: bool = False,
+              system_coverage: Optional[Mapping[str, str]] = None) -> List[Job]:
     """Plan every tool. ``op`` is "update" or "install".
 
     ``installed_only`` drops tools with no copy here instead of listing them
@@ -131,8 +133,13 @@ def plan_jobs(ctx: "Context", catalog: "Catalog", tools: Sequence[str], op: str,
     """
     jobs = resolve_jobs(ctx, catalog, tools, op, explicit, prefs, choices, installed_only)
     hold_shared_runtimes(ctx, jobs)
+    if system_coverage:
+        for job in jobs:
+            if job.status == "run" and job.op == "update" and job.installed is not None:
+                job.system_manager = system_coverage.get(job.channel, "")
     providers = {job.provider.name: job.provider for job in jobs
-                 if job.status == "run" and job.provider is not None and job.op == "update"}
+                 if job.status == "run" and job.provider is not None and job.op == "update"
+                 and not job.system_manager}
     prefetch_outdated(ctx, providers.values())
     _parallel(ctx, jobs, lambda job: _finish(ctx, job))
     return group_bulk(ctx, jobs)
@@ -426,7 +433,7 @@ def _resolve_package(ctx: "Context", job: Job, prefs: Preferences, installed_onl
     lanes = extras_lanes(ctx.os_name)
     if job.op != "update" or manager not in lanes or not name:
         job.stop(ABSENT if installed_only else "skipped",
-                 "aiup updates packages from {} in a run; aiup system covers the rest.".format(
+                 "Named package updates are available for these lanes: {}.".format(
                      ", ".join(channel_label(m) for m in lanes) or "no manager"))
         return
     if ctx.settings.extras_mode(ctx.os_name, manager) == "off":
@@ -570,7 +577,7 @@ def _choose_op(job: Job, res: Resolution) -> None:
 def _finish(ctx: "Context", job: Job) -> None:
     """Latest version, the self-updated rule, and the provider's action."""
     provider, target = job.provider, job.target
-    if provider is None or target is None:
+    if provider is None or target is None or job.system_manager:
         return
     if job.op == "update" and job.installed is not None:
         current = job.installed.version
@@ -583,7 +590,8 @@ def _finish(ctx: "Context", job: Job) -> None:
         if kind == "self-updated":
             job.stop("self-updated", self_updated_note(current, channel_label(target.channel), latest.version))
             return
-        if kind == "current" and not ctx.force:
+        firmware_auto = provider.name == "fwupd" and ctx.settings.extras_mode(ctx.os_name, "fwupd") == "auto"
+        if kind == "current" and not ctx.force and not firmware_auto:
             job.stop("current", "")
             return
         report = _report_note(ctx, job, provider, latest, kind)
@@ -615,13 +623,15 @@ def _finish(ctx: "Context", job: Job) -> None:
 def _report_note(ctx: "Context", job: Job, provider: "Provider", latest: Latest, kind: str) -> str:
     """The note for a package update a report lane lists without running, else "".
 
-    A report-only provider (firmware) never runs in a plain run; another
+    A report-only provider never runs in a plain run; another
     report lane still runs when the package is asked for by name.
     """
     if not job.package or kind not in ("update", "unverified"):
         return ""
     manager = job.channel
-    if not provider.report_only and (job.explicit or ctx.settings.extras_mode(ctx.os_name, manager) != "report"):
+    if not provider.report_only and ctx.settings.extras_mode(ctx.os_name, manager) != "report":
+        return ""
+    if job.explicit and manager != "fwupd" and not provider.report_only:
         return ""
     if provider.report_only:
         return latest.unverified_reason or PENDING_UPDATE_NOTE

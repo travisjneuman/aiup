@@ -1,28 +1,23 @@
-"""Firmware updates through fwupd, reported only (design doc sections 6.3 and 6.8).
-
-Channel ``fwupd``, Linux only. ``fwupdmgr get-updates --json`` says which
-devices have a firmware update; ``aiup check`` and a plain run show the
-count. aiup never installs firmware: a firmware update can need a reboot
-or AC power, and a failed one can leave a device unusable, so you start it
-yourself with ``fwupdmgr update``. The lane can be ``report`` or ``off``,
-never ``auto``.
-"""
+"""Read and apply Linux firmware updates using the configured fwupd remotes."""
 
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
-from aiup.model import Action, Installed, Latest, Target
+from aiup.model import Action, Installed, Latest, Step, Target
 from aiup.providers.base import Provider, ReadMemo
 from aiup.providers.script import empty_action, read_command, version_token, which
 
 if TYPE_CHECKING:
     from aiup.engine.context import Context
 
-INSTALL_HINT = "aiup only reports firmware updates. Install them with: fwupdmgr update"
 _READ_TIMEOUT = 60.0
 _READ_MAX = 4 * 1024 * 1024
+_UPDATE_TIMEOUT = 3600.0
+_NOTHING_TO_DO = 2
+_REBOOT_STATES = (1, 4, "pending", "needs-reboot")  # FwupdUpdateState values in JSON
+_NO_PROMPTS = ("--no-remote-check", "--no-unreported-check")
 _MEMO = ReadMemo(ttl=300.0)
 
 
@@ -51,7 +46,7 @@ def pending_devices(ctx: "Context") -> Optional[List[str]]:
         except ValueError:
             data = None
         if not isinstance(data, dict):
-            return [] if getattr(result, "ok", False) else None
+            return [] if result.returncode == _NOTHING_TO_DO else None
         names: List[str] = []
         for device in data.get("Devices") or ():
             if isinstance(device, dict) and device.get("Releases"):
@@ -69,7 +64,7 @@ def fwupd_version(ctx: "Context") -> str:
 
 
 class FwupdProvider(Provider):
-    """Firmware updates from fwupd (LVFS). Reported, never installed."""
+    """Firmware updates from fwupd, which may finish applying on the next boot."""
 
     name = "fwupd"
     oses = frozenset({"linux"})
@@ -78,7 +73,6 @@ class FwupdProvider(Provider):
     exclusive = False
     targeted_update = True
     bulk_only = True
-    report_only = True
     bulk_label = "firmware"
 
     def available(self, ctx: "Context") -> bool:
@@ -104,14 +98,53 @@ class FwupdProvider(Provider):
             return Latest(fwupd_version(ctx) or "installed", self.name)
         shown = ", ".join(sorted(set(devices))[:3]) + (" and more" if len(set(devices)) > 3 else "")
         count = len(devices)
-        return Latest("", self.name, "{} firmware update{} waiting ({}). {}".format(
-            count, "s are" if count != 1 else " is", shown, INSTALL_HINT), pending=True)
+        return Latest("", self.name, "{} firmware update{} waiting ({}).".format(
+            count, "s are" if count != 1 else " is", shown), pending=True)
 
     def install(self, ctx: "Context", target: Target) -> Action:
-        return empty_action(target, "install", INSTALL_HINT, "skipped")
+        return empty_action(target, "install", "aiup only updates firmware on existing devices.", "skipped")
+
+    def metadata_refresh(self, ctx: "Context") -> Optional[Action]:
+        tool = _fwupdmgr(ctx)
+        if tool is None:
+            return None
+        # fwupdmgr skips remotes with fresh metadata unless --force is used.
+        step = Step((tool, "refresh") + _NO_PROMPTS, "fwupdmgr refresh", privilege="sudo",
+                    timeout=_READ_TIMEOUT, ok_codes=(0, _NOTHING_TO_DO))
+        return Action(self.name, "update", self.name, (step,))
 
     def update(self, ctx: "Context", target: Target) -> Action:
-        return empty_action(target, "update", INSTALL_HINT, "skipped")
+        tool = _fwupdmgr(ctx)
+        if tool is None:
+            return empty_action(target, "update", "fwupdmgr was not found.", "skipped")
+        step = Step((tool, "update", "-y", "--no-reboot-check", "--no-metadata-check") + _NO_PROMPTS,
+                    "fwupdmgr update", privilege="sudo", timeout=_UPDATE_TIMEOUT,
+                    ok_codes=(0, _NOTHING_TO_DO))
+        return Action(target.package, "update", self.name, (step,))
+
+    def reboot_status(self, ctx: "Context") -> Optional[Tuple[Optional[bool], str, Tuple[str, ...]]]:
+        tool = _fwupdmgr(ctx)
+        if tool is None:
+            return None
+        checked = True
+        for command in ("get-devices", "get-history"):
+            result = ctx.run_read((tool, command, "--json"), _READ_TIMEOUT, _READ_MAX)
+            if result.returncode == _NOTHING_TO_DO:
+                continue
+            try:
+                data = json.loads(result.stdout)
+            except ValueError:
+                data = None
+            devices = data.get("Devices") if isinstance(data, dict) else None
+            if not isinstance(devices, list):
+                checked = False
+                continue
+            if any(isinstance(device, dict) and device.get("UpdateState") in _REBOOT_STATES
+                   for device in devices):
+                return True, "fwupd has firmware waiting to apply at the next boot", ()
+        if checked:
+            return False, "", ()
+        return None, "fwupd could not report whether firmware is waiting for a reboot", ()
 
     def remove(self, ctx: "Context", target: Target) -> Action:
         return empty_action(target, "remove", "aiup does not remove firmware.", "skipped")

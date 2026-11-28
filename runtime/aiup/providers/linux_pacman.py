@@ -3,12 +3,11 @@
 Rules from design doc sections 6.3, 7.1 and 7.3:
 
 - pacman cannot update one package safely (``targeted_update = False``).
-  Every update is a full ``pacman -Syu``. ``pacman -Sy PKG`` is never built:
-  it is a partial upgrade, which Arch does not support.
+  Full system runs use ``pacman -Syu``. Named updates defer to a full run
+  because Arch does not support partial upgrades.
 - A new install uses ``pacman -S --needed PKG`` only when the system is in
   step with its package databases and those databases match the mirrors.
-  Otherwise the install runs as ``pacman -Syu --needed PKG``, a full upgrade
-  with the install, and the action's note says so before anything runs.
+  Otherwise the install asks the user to run a full system upgrade first.
 - Latest versions are read offline first. ``checkupdates`` (pacman-contrib)
   refreshes a private copy of the sync databases under aiup's cache folder
   with fakeroot, so the real databases are never touched and no root is used.
@@ -356,17 +355,12 @@ def pacnew_files(limit: int = 200) -> Tuple[str, ...]:
     return tuple(sorted(found))
 
 
-def full_upgrade_argv(ctx: "Context", extra: Sequence[str] = ()) -> Tuple[str, ...]:
-    """``pacman -Syu`` (plus ``extra``), with ``--noconfirm`` only without a terminal."""
-    argv: List[str] = ["pacman", "-Syu"]
-    if not ctx.interactive:
-        argv.append("--noconfirm")
-    argv.extend(extra)
-    return tuple(argv)
-
-
-FULL_UPGRADE_NOTE = ("pacman cannot update one package safely, so this runs a full "
-                     "system upgrade: sudo pacman -Syu")
+def repository_upgrade(ctx: "Context") -> Action:
+    """The full upgrade of official repositories without an AUR helper."""
+    argv = ("pacman", "-Syu") if ctx.interactive else ("pacman", "-Syu", "--noconfirm")
+    step = system_step(ctx, argv, "pacman -Syu")
+    return Action(tool="system", op="update", channel="pacman", steps=(step,),
+                  note="This runs a full system upgrade: sudo pacman -Syu")
 
 
 # ---------------------------------------------------------------------------
@@ -437,7 +431,7 @@ class PacmanProvider(Provider):
                      for p in sorted(local_packages(ctx).values()) if p.name not in skip)
 
     def install(self, ctx: "Context", target: Target) -> Action:
-        """``pacman -S --needed`` when the databases are current, else ``pacman -Syu --needed``."""
+        """Install when the package databases are current, without upgrading the whole system."""
         name = package_name(target)
         if sync_is_current(ctx):
             argv: List[str] = ["pacman", "-S", "--needed"]
@@ -446,20 +440,13 @@ class PacmanProvider(Provider):
             argv.extend(["--", target.package])
             step = system_step(ctx, argv, "pacman -S --needed " + target.package)
             return Action(tool=name, op="install", channel=self.name, steps=(step,))
-        argv_full = full_upgrade_argv(ctx, ("--needed", "--", target.package))
-        step = system_step(ctx, argv_full, "pacman -Syu --needed " + target.package)
-        note = ("The package databases are not current, so installing {} runs a full system "
-                "upgrade with it: sudo pacman -Syu --needed {}").format(name, target.package)
-        return Action(tool=name, op="install", channel=self.name, steps=(step,), note=note)
+        return Action(tool=name, op="install", channel=self.name, steps=(), result="deferred",
+                      note="Run aiup to upgrade the system before installing this package.")
 
     def update(self, ctx: "Context", target: Target) -> Action:
-        """A full ``pacman -Syu``; pacman has no safe single-package update."""
-        name = package_name(target)
-        note = FULL_UPGRADE_NOTE
-        if is_ignored(ctx, name):
-            note += ". {} is held by IgnorePkg or IgnoreGroup in pacman.conf, so it stays as it is".format(name)
-        step = system_step(ctx, full_upgrade_argv(ctx), "pacman -Syu")
-        return Action(tool=name, op="update", channel=self.name, steps=(step,), note=note)
+        """A named update cannot safely upgrade a single pacman package."""
+        return Action(tool=package_name(target), op="update", channel=self.name, steps=(), result="deferred",
+                      note="pacman updates this package with the rest of the system. Run aiup to update it.")
 
     def remove(self, ctx: "Context", target: Target) -> Action:
         """``pacman -Rs PKG``. pacman refuses when another package needs it."""
@@ -493,9 +480,7 @@ class PacmanProvider(Provider):
         """``sudo pacman -Syu``. With an AUR helper, the aur provider's upgrade covers both."""
         if not self.available(ctx) or aur_helper(ctx) is not None:
             return None
-        step = system_step(ctx, full_upgrade_argv(ctx), "pacman -Syu")
-        return Action(tool="system", op="update", channel=self.name, steps=(step,),
-                      note="This runs a full system upgrade: sudo pacman -Syu")
+        return repository_upgrade(ctx)
 
     def metadata_refresh(self, ctx: "Context") -> Optional[Action]:
         """None: ``pacman -Sy`` on its own sets up a partial upgrade, so aiup never runs it.

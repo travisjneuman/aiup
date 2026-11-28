@@ -55,7 +55,7 @@ WINDOWS_POLICIES = ("system", "winget", "scoop", "choco")
 # Package lanes a plain run looks at, with their defaults (section 6.8), in run
 # order: toolchains first, so cargo and npm see the new rustup and mise tools.
 # auto: update; report: list updates only; off: leave the manager alone.
-# System managers are not here: they stay with aiup system (section 7.3).
+# Full system upgrades are planned separately from the package lanes.
 _USER_LANES: Tuple[Tuple[str, str], ...] = (
     ("rustup", "auto"), ("mise", "auto"),
     ("npm", "auto"), ("pnpm", "auto"), ("bun", "auto"),
@@ -63,11 +63,9 @@ _USER_LANES: Tuple[Tuple[str, str], ...] = (
     ("vscode-ext", "auto"),
 )
 EXTRAS_DEFAULTS: Mapping[str, Tuple[Tuple[str, str], ...]] = {
-    "linux": (("brew", "auto"),) + _USER_LANES + (("fwupd", "report"),),
+    "linux": (("brew", "auto"),) + _USER_LANES + (("fwupd", "auto"),),
     "windows": (("scoop", "auto"),) + _USER_LANES,
 }
-# Lanes that can never be auto (firmware: aiup only reports it).
-REPORT_ONLY_LANES = frozenset({"fwupd"})
 # Every lane on any OS: a preferences file may come from another computer.
 ALL_LANES = frozenset(name for lanes in EXTRAS_DEFAULTS.values() for name, _ in lanes)
 BULK_ID = re.compile(r"pkg:([a-z0-9][a-z0-9-]*):\*")
@@ -94,11 +92,11 @@ class PreferencesError(AiupError):
 class Settings:
     """The user settings the engine follows (``aiup settings``)."""
 
-    system: str = "ask"      # 7.3: report | ask | auto
+    system: str = "auto"     # 7.3: report | ask | auto
     aur: str = "review"      # 7.2: review | trust
     cleanup: str = "auto"    # stored for portability; no effect here
     extras: Mapping[str, str] = field(default_factory=dict)   # 6.8: lane -> auto | report | off, non-defaults only
-    recipes: str = "off"     # on | off: user recipes (catalog/recipes.py); off never reads recipes.conf
+    recipes: str = "on"      # on | off: user recipes (catalog/recipes.py); off never reads recipes.conf
 
     def extras_mode(self, os_name: str, manager: str) -> str:
         """auto, report or off for one lane; "off" for a manager that is not a lane here."""
@@ -111,7 +109,7 @@ def lane_mode(extras: Mapping[str, str], os_name: str, manager: str) -> str:
     if not default:
         return "off"
     value = extras.get(manager, default)
-    if value not in EXTRAS_SETTINGS or (value == "auto" and manager in REPORT_ONLY_LANES):
+    if value not in EXTRAS_SETTINGS:
         return default
     return value
 
@@ -125,12 +123,12 @@ class Preferences:
     groups: Dict[str, List[str]] = field(default_factory=dict)
     cleanup: str = "auto"
     welcomed: bool = False
-    system: str = "ask"
+    system: str = "auto"
     aur: str = "review"
     extras: Dict[str, str] = field(default_factory=dict)
     extra: Dict[str, object] = field(default_factory=dict)
     extras_unknown: Dict[str, object] = field(default_factory=dict)   # lanes or settings from a newer aiup, kept
-    recipes: str = "off"
+    recipes: str = "on"
 
     def settings(self) -> Settings:
         """The settings part."""
@@ -145,12 +143,12 @@ class Preferences:
                      "cleanup": self.cleanup})
         if self.welcomed:
             data["welcomed"] = True
-        if self.system != "ask":
+        if self.system != "auto":
             data["system"] = self.system
         if self.aur != "review":
             data["aur"] = self.aur
-        if self.recipes == "on":
-            data["recipes"] = "on"
+        if self.recipes == "off":
+            data["recipes"] = "off"
         else:
             data.pop("recipes", None)
         lanes: Dict[str, object] = {k: v for k, v in self.extras_unknown.items() if k not in self.extras}
@@ -237,9 +235,9 @@ def _parse(data: object, ids: IdRules) -> Preferences:
                 or any(not isinstance(t, str) or not ids.managed(t) for t in tools)):
             raise PreferencesError("Invalid group")
     cleanup = _choice(data, "cleanup", CLEANUP_SETTINGS, "auto", "Invalid cleanup setting")
-    system = _choice(data, "system", SYSTEM_SETTINGS, "ask", "Invalid system setting")
+    system = _choice(data, "system", SYSTEM_SETTINGS, "auto", "Invalid system setting")
     aur = _choice(data, "aur", AUR_SETTINGS, "review", "Invalid aur setting")
-    recipes = _choice(data, "recipes", RECIPES_SETTINGS, "off", "Invalid recipes setting")
+    recipes = _choice(data, "recipes", RECIPES_SETTINGS, "on", "Invalid recipes setting")
     raw_extras = data.get("extras", {})
     extras = valid_extras(raw_extras)
     known = {"excluded", "holds", "groups", "cleanup", "welcomed", "system", "aur", "recipes"}
@@ -260,13 +258,11 @@ def valid_extras(value: object) -> Dict[str, str]:
 
     Anything else (a lane or setting from a newer aiup, a wrong type) is
     dropped without an error, so a newer aiup's file never stops this one.
-    ``auto`` for a report-only lane is dropped too.
     """
     if not isinstance(value, dict):
         return {}
     return {k: v for k, v in value.items()
-            if isinstance(k, str) and k in ALL_LANES and isinstance(v, str) and v in EXTRAS_SETTINGS
-            and not (v == "auto" and k in REPORT_ONLY_LANES)}
+            if isinstance(k, str) and k in ALL_LANES and isinstance(v, str) and v in EXTRAS_SETTINGS}
 
 
 
@@ -303,11 +299,11 @@ def read_settings(dirs: Dirs) -> Settings:
     def pick(key: str, allowed: Tuple[str, ...], default: str) -> str:
         value = data.get(key) if isinstance(data, dict) else None
         return str(value) if value in allowed else default
-    return Settings(system=pick("system", SYSTEM_SETTINGS, "ask"),
+    return Settings(system=pick("system", SYSTEM_SETTINGS, "auto"),
                     aur=pick("aur", AUR_SETTINGS, "review"),
                     cleanup=pick("cleanup", CLEANUP_SETTINGS, "auto"),
                     extras=valid_extras(data.get("extras")),
-                    recipes=pick("recipes", RECIPES_SETTINGS, "off"))
+                    recipes=pick("recipes", RECIPES_SETTINGS, "on"))
 
 
 # ----- writing -----------------------------------------------------------------
@@ -419,8 +415,6 @@ def set_extras(prefs: Preferences, manager: str, value: str, os_name: str) -> No
             manager, ", ".join(extras_lanes(os_name)) or "none on this system"))
     if value not in EXTRAS_SETTINGS:
         raise PreferencesError("Choose auto, report or off")
-    if value == "auto" and manager in REPORT_ONLY_LANES:
-        raise PreferencesError("aiup only reports " + manager + " updates. Choose report or off")
     extras = dict(prefs.extras)
     if value == default:
         extras.pop(manager, None)

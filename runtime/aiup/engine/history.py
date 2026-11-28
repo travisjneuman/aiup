@@ -186,6 +186,9 @@ def tools_to_rerun(ctx: "Context", action: str) -> List[Tuple[str, str]]:
             continue
         for row in run.tools():
             name = row.get("tool")
+            if name == row.get("channel") and not row.get("before") and not row.get("after"):
+                # Older system-only runs saved the manager name without a prefix.
+                name = "system:" + str(name)
             if isinstance(name, str) and name and name not in latest:
                 latest[name] = str(row.get("result", ""))
     return [(tool, result) for tool, result in latest.items() if result in wanted]

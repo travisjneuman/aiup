@@ -83,6 +83,7 @@ class RunState:
     gate: Gate = field(default_factory=Gate)
     upgraded: Set[str] = field(default_factory=set)     # non-targeted providers already run
     refreshed: Set[str] = field(default_factory=set)    # metadata refreshed this run
+    system_started: Set[str] = field(default_factory=set)  # system actions and firmware updates that ran
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
@@ -164,6 +165,8 @@ def _join(*parts: str) -> str:
 def _work(state: RunState, job: Job, sink: Sink, in_lane: bool) -> Tuple[Outcome, str]:
     """(outcome, version before)."""
     ctx, provider, target, action = state.ctx, job.provider, job.target, job.action
+    if job.system_manager and provider is not None and target is not None:
+        return _after_system(state, job, provider, target), job.before
     if provider is None or target is None or action is None:
         return Outcome("failed", job.note or "Nothing planned."), job.before
     live = _installed(ctx, provider, target)
@@ -202,6 +205,25 @@ def _work(state: RunState, job: Job, sink: Sink, in_lane: bool) -> Tuple[Outcome
     if ran.note or ran.warning:
         done = Outcome(done.result, _join(done.note, ran.note), done.after, warning=done.warning or ran.warning)
     return done, before
+
+
+def _after_system(state: RunState, job: Job, provider: "Provider", target: Target) -> Outcome:
+    """Read the installed copy once the full upgrade has settled, without another update."""
+    system = state.report.rows[job.system_manager]
+    if system.result == "planned":
+        return Outcome("planned", "Covered by the planned system upgrade.")
+    if system.result == "deferred":
+        return Outcome("deferred", system.note)
+    if system.result == "skipped":
+        return Outcome("skipped", system.note)
+    live = _installed(state.ctx, provider, target)
+    if live is None or not live.version:
+        return Outcome("unverified", "Could not read the installed version after the system upgrade.", "unknown")
+    if system.result == "failed" and live.version == job.before:
+        return Outcome("deferred", "The system upgrade failed before this tool changed.", live.version)
+    if live.version != job.before:
+        forget(state.ctx, job.tool, target.channel)
+    return Outcome("completed", "Covered by the system upgrade.", live.version)
 
 
 def _moved_up(ctx: "Context", provider: "Provider", target: Target, op: str,
@@ -577,6 +599,12 @@ def _launch(state: RunState, tool: str, step: Step, decision: PrivilegeDecision,
                                    idle_timeout=idle, contain=contain, cwd=step.cwd or None)
         finally:
             forget_provider(provider)
+    helper = step.privilege == "helper-sudo" and not ctx.interactive
+    sudo_refused = sudo_password_refused(decision.wrap, result.tail, helper)
+    if op == "system" or (provider is not None and provider.name == "fwupd" and step.label == "fwupdmgr update"):
+        if not sudo_refused and (result.returncode is not None or result.timed_out or result.interrupted):
+            with state.lock:
+                state.system_started.add(tool)
     if result.interrupted or (in_lane and state.interrupted and not result.ok(step.ok_codes)):
         state.cancel.set()
         _log(sink, "INTERRUPTED: " + step.label)
@@ -585,8 +613,7 @@ def _launch(state: RunState, tool: str, step: Step, decision: PrivilegeDecision,
     if result.ok(step.ok_codes):
         _log(sink, "DONE: " + step.label + (" (" + meaning[1] + ")" if meaning and meaning[1] else ""))
         return Outcome("ok", meaning[1]) if meaning and meaning[1] else _OK
-    helper = step.privilege == "helper-sudo" and not ctx.interactive
-    if sudo_password_refused(decision.wrap, result.tail, helper):
+    if sudo_refused:
         _log(sink, "DEFERRED: " + step.label + ": sudo needs a password and there is no terminal")
         return Outcome("deferred", SUDO_NEEDS_TERMINAL)
     if step.privilege == "polkit" and not ctx.interactive and _polkit_refused(result.tail):

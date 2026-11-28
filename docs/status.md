@@ -2,13 +2,15 @@
 
 Status date: **2026-11-28**
 
-Current version: **2026.11.28-02**
+Current version: **2026.11.28-03**
 
 ## Current product scope
 
 aiup is a local-first Bash TUI for macOS. A Python version for Linux and Windows is new, and so far it has run on Arch Linux, Windows 11 and Windows Server 2022 (see [Linux and Windows](#linux-and-windows)). On macOS the current implementation can:
 
 - scan installed managed tools and update only what is present;
+- list Apple software updates with `aiup check` and `aiup plan`, install eligible updates in a plain run, and leave major macOS upgrades for System Settings;
+- update App Store apps by default when `mas` is installed and signed in, and report when a macOS update needs a reboot;
 - require and maintain fzf as interactive infrastructure;
 - install, update, remove, or adopt catalog items through explicit actions;
 - browse the managed catalog, detected-only local software, and Homebrew inventory through focused views;
@@ -54,11 +56,13 @@ The public support baseline is macOS 14+ with Bash 3+, Python 3, and curl. Indiv
 
 ## Several computers
 
-`aiup fleet` (2026.11.10-01) runs aiup on this computer and on every computer in a local list at the same time, over SSH, from macOS, Linux or Windows. Optional Tailscale discovery finds tailnet computers that answer `aiup version`. See [fleet.md](fleet.md). Since 2026.11.28-01, `aiup fleet system` and `aiup fleet --system` also run the system package upgrade on each computer, with sudo that never prompts and no reboots.
+`aiup fleet` (2026.11.10-01) runs plain `aiup` on this computer and on every computer in a local list at the same time, over SSH. Each computer follows its own settings for system updates, installed tools and packages. Remote runs use `sudo -n` when they need sudo. Fleet marks computers that report a reboot is needed. Optional Tailscale discovery finds tailnet computers that answer `aiup version`. See [fleet.md](fleet.md).
 
 ## Linux and Windows
 
 New. So far it has run on Arch Linux, Windows 11 and Windows Server 2022; other distros and versions are untried. aiup on Linux and Windows is a Python 3.9+ program in `runtime/aiup/` with no third-party packages. It reads the same catalog as macOS, plus `catalog/platforms.tsv` for each tool's Linux and Windows install targets. A small launcher runs the published release named by the same `macos/release` pointer, checks every file against `runtime/FILES`, and runs the last validated release when offline. Install guides: [Linux](../linux/README.md) and [Windows](../windows/README.md). Design: [cross-platform design](cross-platform-design.md). Since 2026.11.28-01, a plain run also covers packages from npm, pnpm, bun, uv, pipx, cargo, go, gem, rustup, mise and editor extensions, each lane set with `aiup settings extras`, and optional [recipes](recipes.md) cover tools outside the catalog on every system.
+
+Plain runs start with available system upgrades, including Windows Update when elevated. They then handle catalog tools and package lanes, including firmware on Linux. Run `aiup system [--yes]` for just the system managers. System updates default to `auto` on all three platforms. Recipes default to on and each recipe still needs terminal approval.
 
 ## Current limitations
 

@@ -440,7 +440,7 @@ class DnfProvider(Provider):
         if not self.available(ctx):
             return None, ""
         result = run_c(ctx, _dnf("check-update"), timeout=CHECK_UPDATE_TIMEOUT, max_bytes=INVENTORY_MAX_BYTES)
-        note = "From dnf's cached metadata; aiup system refreshes it first."
+        note = "From dnf's cached metadata. aiup refreshes it before a system upgrade."
         if result.code == 0:
             return [], note
         if result.code != 100:

@@ -27,7 +27,7 @@ python3 --version
 
 aiup requires Bash 3 or newer, curl, and a working Python 3. Do not assume those commands exist merely because the machine runs macOS. If any is missing, install or restore it first through Apple or the upstream project; the curl-based command below cannot bootstrap a missing shell, downloader, or Python runtime.
 
-Homebrew and fzf do not need to be present before installation. When a selected action first needs them, aiup uses Homebrew's official installer and then the fzf formula. A supported Homebrew configuration requires current Xcode Command Line Tools; install them first with `xcode-select --install` if `xcode-select -p` fails. Homebrew's installer may request administrator authentication even though aiup does not call `sudo` directly.
+Homebrew and fzf do not need to be present before installation. When a selected action first needs them, aiup uses Homebrew's official installer and then the fzf formula. A supported Homebrew configuration requires current Xcode Command Line Tools; install them first with `xcode-select --install` if `xcode-select -p` fails. Homebrew's installer may request administrator authentication. aiup itself uses `sudo` for Apple software updates and for recipes that ask for it; without a terminal it uses `sudo -n`, which never asks for a password.
 
 ## Install and persist PATH (macOS)
 

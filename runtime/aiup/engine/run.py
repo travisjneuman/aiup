@@ -6,13 +6,14 @@ runs prepared actions for packages and detected items (``aiup remove
 pkg:...|det:...``), both through the same step runner, locks and log rules.
 
 An update run: plan every tool, ask the one ``settings system`` question when
-a system step needs it, run the main lane in order with parallel lanes beside
-it, clean user-level caches, then show the table (or ``--json``) and the
+needed, finish the full system upgrades first on plain runs, then run the
+main lane in order with parallel lanes beside it. Clean user-level caches,
+then show the table (or ``--json``) and the
 "Newer on another channel" hints. What's new prints after ``check`` only, as on macOS.
 A plain run then compares what is installed with the last run's snapshot
 (``engine/seen.py``) and prints one line when something new turned up.
 
-``aiup system`` ends with one reboot line from the distro's own signals
+Runs that did system upgrades end with one reboot line from the system's own signals
 (``Reboot needed: ...``, ``No reboot needed.`` or a line saying it could not
 tell) and, when known, the services that need a restart. It never reboots or
 restarts anything.
@@ -29,7 +30,7 @@ import json
 import os
 import signal
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -39,16 +40,17 @@ from aiup.model import Action, Step, Target
 from aiup.engine import cleanup, lanes
 from aiup.engine.channels import channel_hints, channel_label, find_copies, load_choices, print_channel_hints
 from aiup.engine.context import RunLog
-from aiup.engine.execute import (Outcome, RunState, _installed, _moved_up, execute_job, lock_note, run_steps,
-                                 skipped_row)
+from aiup.engine.execute import (Outcome, RunState, _installed, _moved_up, execute_job, forget_provider,
+                                 lock_note, run_steps, skipped_row)
 from aiup.engine.latest import forget
 from aiup.engine.lanes import Lanes, Sink
 from aiup.engine.plan import PACKAGE_PREFIX, Job, empty_result, installed_ids, plan_jobs
 from aiup.engine.prefs import IdRules, load_preferences
-from aiup.engine.privilege import (NEEDS_TERMINAL, ask_system, elevated_note, needs_question, root_refusal,
-                                   shown_command)
+from aiup.engine.privilege import (NEEDS_TERMINAL, SUDO_NEEDS_TERMINAL, SYSTEM_ASK_DEFERRED,
+                                   SYSTEM_REPORT_DEFERRED, SYSTEM_SUDO_DEFERRED, ask_system, elevated_note,
+                                   needs_question, root_refusal, shown_command)
 from aiup.engine.report import (INTERRUPTED_NOTE, RUN_SCHEMA, Progress, Report, Row, logs_dir, open_report,
-                                row_for)
+                                clean, row_for)
 
 from aiup.providers.base import Provider
 
@@ -68,6 +70,7 @@ EXIT_INTERRUPTED = 130
 FULL_UPGRADE_NOTE = "This runs a full system upgrade: "
 REMOVE_LOG = "remove.log"
 LOG_LIMIT = 1024 * 1024
+SHOWN_SYSTEM_UPDATES = 20
 
 
 @dataclass(frozen=True)
@@ -89,6 +92,7 @@ class RunRequest:
     explicit: bool = False
     show_unchanged: bool = False
     installed_only: bool = False
+    system_managers: Tuple[str, ...] = ()     # unfinished system rows chosen by resume/retry
 
 
 # ----- update runs -----------------------------------------------------------------
@@ -104,12 +108,22 @@ def run(ctx: "Context", catalog: "Catalog", request: RunRequest) -> int:
     choices = load_choices(ctx)
     report = open_report(ctx, "update")
     ctx.say("  Reading installed versions…")
+    plain = request.installed_only and not request.tools
     try:
+        actions = system_actions(ctx, plain=True) if plain or request.system_managers else []
+        if not plain:
+            wanted = set(request.system_managers)
+            if "pacman" in wanted and not any(p.name == "pacman" for p, _ in actions):
+                wanted.add("aur")
+            actions = [(p, a) for p, a in actions if p.name in wanted]
+        coverage = {p.name: _system_id(p, False) for p, _ in actions}
+        if "aur" in coverage and "pacman" not in coverage:
+            coverage["pacman"] = coverage["aur"]
         tools: Sequence[str] = request.tools
-        if request.installed_only and not tools:
+        if plain:
             tools = installed_ids(ctx, catalog)
         jobs = plan_jobs(ctx, catalog, tools, request.op, request.explicit, prefs, choices,
-                         installed_only=request.installed_only)
+                         installed_only=request.installed_only, system_coverage=coverage)
     except KeyboardInterrupt:
         report.interrupted = True
         report.close()
@@ -118,7 +132,14 @@ def run(ctx: "Context", catalog: "Catalog", request: RunRequest) -> int:
     except BaseException:
         report.close()
         raise
-    report.begin([row_for(j.tool, j.category, j.channel, j.before) for j in jobs])
+    report.begin([_system_row(p, False) for p, _ in actions] +
+                 [row_for(j.tool, j.category, j.channel, j.before) for j in jobs])
+    for manager in request.system_managers:
+        if manager not in coverage:
+            row = row_for("system:" + manager, "updates", manager, "")
+            row.before = row.after = ""
+            row.result, row.note = "skipped", "This system manager has no full upgrade here now."
+            report.record(row)
     for job in jobs:
         if job.status != "run":
             report.record(skipped_row(job))
@@ -126,14 +147,18 @@ def run(ctx: "Context", catalog: "Catalog", request: RunRequest) -> int:
     state = RunState(ctx=ctx, report=report, progress=None)
     with _signals_as_interrupt():
         try:
-            _approve(state, runnable)
+            _approve(state, runnable, actions)
+            _run_system_actions(state, actions, explicit=False)
+            if "pacman" in request.system_managers and coverage.get("pacman") == "system:aur":
+                aur = report.rows["system:aur"]
+                report.record(replace(aur, tool="system:pacman", channel="pacman"))
             _run_all(state, runnable)
         except KeyboardInterrupt:
             state.cancel.set()
         except BaseException:
             report.close()
             raise
-    return _finish(state, jobs, request, catalog)
+    return _finish(state, jobs, request, catalog, actions)
 
 
 def _refuse_root(ctx: "Context") -> None:
@@ -142,11 +167,17 @@ def _refuse_root(ctx: "Context") -> None:
         raise AiupError(refusal)
 
 
-def _approve(state: RunState, jobs: Sequence[Job]) -> None:
+def _approve(state: RunState, jobs: Sequence[Job], actions: Sequence[Tuple[Provider, Action]]) -> None:
     """Ask the one ``settings system ask`` question before any system step runs."""
     ctx = state.ctx
     commands: List[str] = []
     notes: List[str] = []
+    for provider, action in actions:
+        for step in action.steps:
+            if needs_question(step, provider, "system", False, ctx):
+                commands.append(shown_command(step, provider, ctx))
+    if commands:
+        notes.append("This runs a full system upgrade.")
     refreshed: Dict[str, bool] = {}
     for job in jobs:
         provider, action = job.provider, job.action
@@ -267,7 +298,8 @@ def _finish_lanes(state: RunState, lane_set: Lanes) -> None:
         state.report.record(row)
 
 
-def _finish(state: RunState, jobs: Sequence[Job], request: RunRequest, catalog: "Catalog") -> int:
+def _finish(state: RunState, jobs: Sequence[Job], request: RunRequest, catalog: "Catalog",
+            actions: Sequence[Tuple[Provider, Action]]) -> int:
     """Cleanup, the report, what is new since the last run, hints and the exit code."""
     ctx, report = state.ctx, state.report
     freed = 0
@@ -277,20 +309,45 @@ def _finish(state: RunState, jobs: Sequence[Job], request: RunRequest, catalog: 
         state.cancel.set()
     report.interrupted = state.interrupted
     report.close()
+    system_rows = [report.rows[_system_id(p, False)] for p, _ in actions]
+    firmware_rows = [r for r in report.rows.values() if r.channel == "fwupd"]
+    reboot = _run_reboot(state, system_rows, firmware_rows)
     changes = _since_last_run(state, catalog, request)
+    pending = (pending_system_updates(ctx, actions) if actions and ctx.settings.system == "report"
+               and not state.interrupted else [])
     if ctx.json_output:
         doc = report.json_document()
         if changes is not None:
             doc["since_last_run"] = changes
+        if request.installed_only or request.system_managers or firmware_rows:
+            doc["reboot"] = reboot
+        if pending:
+            doc["system_updates"] = pending
         _print_document(ctx, doc)
     else:
         report.print_table(request.show_unchanged)
+        lines = system_update_lines(pending)
+        if lines:
+            sys.stdout.write("\n".join(lines) + "\n")
+            sys.stdout.flush()
         line = cleanup.freed_line(freed)
         if line:
             ctx.say(line)
         new = changes.get("new") if changes is not None else None
         if isinstance(new, list) and new:
             ctx.say("  {} new since the last run: aiup coverage --new".format(len(new)))
+    upgraded = [p for p, _ in actions if _ran(report, p, False)]
+    if any(p.name == "aur" for p in upgraded) and not any(p.name == "pacman" for p, _ in actions):
+        pacman = ctx.provider("pacman")
+        if pacman is not None:
+            upgraded.append(pacman)
+    _system_notices(ctx, upgraded)
+    for line in reboot_lines(reboot):
+        ctx.say(line)
+    deferred = {r.note for r in system_rows + firmware_rows if r.result == "deferred"}
+    for note in (SYSTEM_ASK_DEFERRED, SYSTEM_REPORT_DEFERRED, SUDO_NEEDS_TERMINAL):
+        if note in deferred:
+            ctx.say(SYSTEM_SUDO_DEFERRED if note == SUDO_NEEDS_TERMINAL else note)
     if not state.interrupted and not ctx.json_output:
         _hints(ctx, jobs)
     if state.interrupted:
@@ -379,7 +436,7 @@ def _raise_interrupt(signum: int, frame: object) -> None:
 # ----- aiup system --------------------------------------------------------------------
 
 
-def system_actions(ctx: "Context") -> List[Tuple["Provider", Action]]:
+def system_actions(ctx: "Context", plain: bool = False) -> List[Tuple["Provider", Action]]:
     """(provider, action) for each available system manager with a full upgrade.
 
     An action without steps (held, not configured ...) stays in the list so
@@ -393,7 +450,71 @@ def system_actions(ctx: "Context") -> List[Tuple["Provider", Action]]:
             continue
         if action is not None:
             found.append((provider, action))
+    # A helper normally upgrades both sets of packages. When its review needs a terminal,
+    # official repositories can still be upgraded without bypassing the AUR review.
+    if plain and not ctx.interactive and any(p.name == "aur" and any(s.interactive for s in a.steps)
+                                            for p, a in found):
+        from aiup.providers.linux_pacman import repository_upgrade
+
+        pacman = ctx.provider("pacman")
+        if pacman is not None:
+            found.insert(0, (pacman, repository_upgrade(ctx)))
     return found
+
+
+def pending_system_updates(ctx: "Context", actions: Optional[Sequence[Tuple[Provider, Action]]] = None
+                           ) -> List[Dict[str, object]]:
+    """List pending updates for each manager with a full upgrade, using read-only sources."""
+    selected = system_actions(ctx, plain=True) if actions is None else actions
+    managers = [p for p, _ in selected]
+    if any(p.name == "aur" for p in managers) and not any(p.name == "pacman" for p in managers):
+        # The helper's full upgrade also applies the official repository updates.
+        pacman = ctx.provider("pacman")
+        if pacman is not None:
+            managers.insert(0, pacman)
+    entries: List[Dict[str, object]] = []
+    for provider in managers:
+        read = getattr(provider, "pending_system_updates", None)
+        rows, note = None, ""
+        try:
+            if read is not None:
+                rows, note = read(ctx)
+            else:
+                rows = [(name, "", latest.version) for name, latest in sorted(provider.outdated(ctx).items())
+                        if (latest.version or latest.pending) and not latest.managed] or None
+                if rows is None:
+                    note = "No pending updates were listed by the manager's read-only check."
+        except (NotImplementedError, OSError, ValueError, AiupError):
+            pass
+        updates = [{"name": redact(clean(name)), "installed": redact(clean(old)), "latest": redact(clean(new))}
+                   for name, old, new in (rows or [])]
+        entries.append({"manager": provider.name, "channel": provider.name, "listed": rows is not None,
+                        "count": len(updates), "updates": updates,
+                        "note": redact(clean(note or ("Could not read pending system updates." if rows is None else "")))})
+    return entries
+
+
+def system_update_lines(entries: Sequence[Dict[str, object]]) -> List[str]:
+    """Display the pending system lists for check and report-only runs."""
+    lines: List[str] = []
+    for entry in entries:
+        head = "System updates ({})".format(channel_label(str(entry["channel"])))
+        updates = entry["updates"]
+        if not entry["listed"] or not isinstance(updates, list):
+            lines.append("\n" + head)
+        elif not updates:
+            lines.append("\n" + head + ": none waiting")
+        else:
+            count = len(updates)
+            lines.append("\n{}: {} update{} waiting".format(head, count, "" if count == 1 else "s"))
+            for row in updates[:SHOWN_SYSTEM_UPDATES]:
+                versions = " {} -> {}".format(row["installed"] or "?", row["latest"]) if row["latest"] else ""
+                lines.append("  " + row["name"] + versions)
+            if count > SHOWN_SYSTEM_UPDATES:
+                lines.append("  {} more. aiup check --json lists them all.".format(count - SHOWN_SYSTEM_UPDATES))
+        if entry["note"]:
+            lines.append("  " + str(entry["note"]))
+    return lines
 
 
 def _system_stop(ctx: "Context", code: int, note: str) -> int:
@@ -420,7 +541,7 @@ def run_system(ctx: "Context") -> int:
     if not actions:
         return _system_stop(ctx, EXIT_OK, "No system package manager with a full upgrade was found here.")
     commands = [shown_command(step, provider, ctx) for provider, action in actions for step in action.steps]
-    # --yes (and aiup fleet system, which sends it) sets system_approved first.
+    # --yes sets system_approved first.
     if commands and ctx.settings.system != "auto" and not ctx.dry_run and ctx.system_approved is not True:
         if not ctx.interactive:
             return _system_stop(ctx, EXIT_FAILED, "aiup system " + NEEDS_TERMINAL + ".")
@@ -428,23 +549,18 @@ def run_system(ctx: "Context") -> int:
             return _system_stop(ctx, EXIT_OK, "Nothing changed.")
     ctx.system_approved = True
     report = open_report(ctx, "update")
-    rows = [_system_row(provider) for provider, _ in actions]
+    rows = [_system_row(provider, True) for provider, _ in actions]
     report.begin(rows)
-    state = RunState(ctx=ctx, report=report, progress=Progress(ctx, report, len(actions)))
-    sink = Sink(report.log_path, ctx.log) if report.log_path is not None else None
+    state = RunState(ctx=ctx, report=report, progress=None)
     with _signals_as_interrupt():
         try:
-            for provider, action in actions:
-                if state.interrupted or sink is None:
-                    break
-                _system_one(state, provider, action, sink)
+            _run_system_actions(state, actions, explicit=True)
         except KeyboardInterrupt:
             state.cancel.set()
     report.interrupted = state.interrupted
     report.close()
-    upgraded = [provider for provider, _ in actions if _ran(report, provider)]
-    started = any(row.result in ("updated", "failed", "cancelled") for row in report.rows.values())
-    reboot = reboot_status(ctx) if started and not ctx.dry_run else None
+    upgraded = [provider for provider, _ in actions if _ran(report, provider, True)]
+    reboot = _run_reboot(state, list(report.rows.values()), [])
     if ctx.json_output:
         doc = report.json_document()
         doc["reboot"] = reboot
@@ -452,7 +568,6 @@ def run_system(ctx: "Context") -> int:
     else:
         report.print_table(True)
     _system_notices(ctx, upgraded)
-    # Not indented: aiup fleet system looks for a line that starts with "Reboot needed".
     for line in reboot_lines(reboot):
         ctx.say(line)
     if state.interrupted:
@@ -460,22 +575,41 @@ def run_system(ctx: "Context") -> int:
     return EXIT_FAILED if any(r.result == "failed" for r in report.rows.values()) else EXIT_OK
 
 
-def _ran(report: Report, provider: "Provider") -> bool:
+def _run_system_actions(state: RunState, actions: Sequence[Tuple[Provider, Action]], explicit: bool) -> None:
+    if not actions or state.report.log_path is None:
+        return
+    state.progress = Progress(state.ctx, state.report, len(actions))
+    sink = Sink(state.report.log_path, state.ctx.log)
+    for provider, action in actions:
+        if state.interrupted:
+            break
+        _system_one(state, provider, action, sink, explicit)
+        if provider.name == "aur":
+            forget_provider(state.ctx.provider("pacman"))
+        if state.report.rows[_system_id(provider, explicit)].result == "updated":
+            state.refreshed.add(provider.name)
+
+
+def _system_id(provider: "Provider", explicit: bool) -> str:
+    return provider.name if explicit else "system:" + provider.name
+
+
+def _ran(report: Report, provider: "Provider", explicit: bool) -> bool:
     """True when the manager's upgrade ran (worked or failed part way)."""
-    row = report.rows.get(provider.name)
+    row = report.rows.get(_system_id(provider, explicit))
     return row is not None and row.result in ("updated", "failed")
 
 
-def _system_one(state: RunState, provider: "Provider", action: Action, sink: Sink) -> None:
-    row = _system_row(provider)
+def _system_one(state: RunState, provider: "Provider", action: Action, sink: Sink, explicit: bool) -> None:
+    row = _system_row(provider, explicit)
     row.start = sink.size()
     started = datetime.datetime.now()
     progress = state.progress
     if progress is not None:
         progress.start(provider.name)
-    sink.log.write("========== TOOL START: " + provider.name + " ==========")
+    sink.log.write("========== TOOL START: " + row.tool + " ==========")
     try:
-        outcome = _system_steps(state, provider, action, sink)
+        outcome = _system_steps(state, provider, action, sink, explicit)
     except KeyboardInterrupt:
         state.cancel.set()
         outcome = None
@@ -489,13 +623,13 @@ def _system_one(state: RunState, provider: "Provider", action: Action, sink: Sin
         row.note = " ".join(part for part in (action.note, outcome.note) if part)
     else:
         row.result, row.note = outcome.result, outcome.note
-    sink.log.write("========== TOOL DONE: " + provider.name + " ==========")
+    sink.log.write("========== TOOL DONE: " + row.tool + " ==========")
     row.end = sink.size()
     row.duration = int((datetime.datetime.now() - started).total_seconds())
     state.report.record(row)
 
 
-def _system_steps(state: RunState, provider: "Provider", action: Action, sink: Sink) -> "Outcome":
+def _system_steps(state: RunState, provider: "Provider", action: Action, sink: Sink, explicit: bool) -> Outcome:
     """The lock check, then the steps. An action without steps reports its own result."""
     if not action.steps:
         sink.log.write("NOT RUN: " + (action.note or "nothing to run"))
@@ -504,12 +638,12 @@ def _system_steps(state: RunState, provider: "Provider", action: Action, sink: S
     if held:
         sink.log.write("DEFERRED: " + held)
         return Outcome("deferred", held)
-    return run_steps(state, provider.name, provider, action.steps, "system", True, sink, False)
+    return run_steps(state, _system_id(provider, explicit), provider, action.steps, "system", explicit, sink, False)
 
 
-def _system_row(provider: "Provider") -> Row:
+def _system_row(provider: "Provider", explicit: bool) -> Row:
     """A row for one manager's full upgrade; it has no single version."""
-    row = row_for(provider.name, "updates", provider.name, "")
+    row = row_for(_system_id(provider, explicit), "updates", provider.name, "")
     row.before = row.after = ""
     return row
 
@@ -535,18 +669,36 @@ def _system_notices(ctx: "Context", providers: Sequence["Provider"]) -> None:
 SERVICES_SHOWN = 12
 
 
-def reboot_status(ctx: "Context") -> Optional[Dict[str, object]]:
+def _run_reboot(state: RunState, system_rows: Sequence[Row],
+                firmware_rows: Sequence[Row]) -> Optional[Dict[str, object]]:
+    started_system = [r for r in system_rows if r.tool in state.system_started]
+    firmware = any(r.tool in state.system_started for r in firmware_rows)
+    if not started_system and not firmware:
+        return None
+    windows_rows = [r for r in started_system if r.channel == "windows-update"]
+    windows_signal = False
+    if windows_rows:
+        from aiup.providers.win_update import REBOOT_NOTE
+
+        windows_signal = any(REBOOT_NOTE in r.note for r in windows_rows)
+    return reboot_status(state.ctx, firmware, bool(windows_rows), windows_signal)
+
+
+def reboot_status(ctx: "Context", firmware: bool = False, windows: bool = False,
+                  windows_signal: bool = False) -> Optional[Dict[str, object]]:
     """``{"needed": True|False|None, "reason": str, "services": [...]}`` from every system manager here.
 
-    Each manager with a ``reboot_status`` method answers from its distro's
-    own signals, read only. ``needed`` is None when none could tell. None
-    when no manager here has a check (Windows, or no distro manager).
+    The distro managers can report system signals after an upgrade. Firmware
+    and Windows Update are probed only after their own action ran.
     """
-    checked = False
-    needed: List[str] = []
+    checked = windows_signal
+    needed = ["Windows Update requires a restart"] if windows_signal else []
     unsure: List[str] = []
     services: List[str] = []
     for provider in ctx.providers():
+        if (provider.name == "fwupd" and not firmware) or (provider.name == "windows-update"
+                                                            and (not windows or windows_signal)):
+            continue
         check = getattr(provider, "reboot_status", None)
         if check is None:
             continue
@@ -577,7 +729,7 @@ def reboot_status(ctx: "Context") -> Optional[Dict[str, object]]:
 def reboot_lines(status: Optional[Dict[str, object]]) -> List[str]:
     """The reboot line (always exactly one when checked), then the services line when there are any.
 
-    ``aiup fleet system`` looks for a line that starts with ``Reboot needed``.
+    ``aiup fleet`` looks for a line that starts with ``Reboot needed``.
     """
     if status is None:
         return []

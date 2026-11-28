@@ -13,10 +13,8 @@ hidden (see aiup.redact). SSH runs in batch mode with every kind of forwarding
 off, so a host that would ask for a password or a new host key fails fast
 instead of waiting. Remote hosts need aiup on the PATH their SSH sessions get.
 
-``aiup fleet system`` runs ``aiup system`` everywhere, and ``aiup fleet
---system`` runs a plain update and then ``aiup system`` on each computer.
-Typing either one is the approval, so fleet sends ``aiup system --yes``; sudo
-still runs as ``sudo -n`` and never prompts. Fleet never reboots anything.
+The default runs plain ``aiup`` on each computer, including its system updates.
+There is no remote terminal, so sudo runs as ``sudo -n``. Fleet never reboots anything.
 
 ``aiup fleet discover`` is optional: when Tailscale is installed it lists the
 online, untagged tailnet computers owned by the same Tailscale user as this one
@@ -47,6 +45,7 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING, Dict, List, Optional, Sequence, Set, Tuple
 
 from aiup import paths
+from aiup.engine.privilege import SYSTEM_ASK_DEFERRED, SYSTEM_REPORT_DEFERRED, SYSTEM_SUDO_DEFERRED
 from aiup.errors import EXIT_FAILED, EXIT_INTERRUPTED, EXIT_OK, AiupError, UsageError
 from aiup.redact import redact
 
@@ -55,17 +54,14 @@ if TYPE_CHECKING:
 
 # Commands aiup fleet can run everywhere. Each is a fixed word, so nothing a
 # person types is ever passed through a remote shell.
-RUN_COMMANDS = ("update", "check", "plan", "doctor", "attention", "resume", "retry", "version", "system")
+RUN_COMMANDS = ("update", "check", "plan", "doctor", "attention", "resume", "retry", "version")
 LIST_COMMANDS = ("list", "add", "remove", "discover")
-FLEET_USAGE = ("aiup fleet [" + "|".join(RUN_COMMANDS) + "] | fleet --system | fleet list | "
+FLEET_USAGE = ("aiup fleet [" + "|".join(RUN_COMMANDS) + "] | fleet list | "
                "fleet add HOST... | fleet remove HOST... | fleet discover [--add] [--all-owners]")
 
 # The flags a fleet run passes on, as (Args attribute, flag).
 PASS_FLAGS = (("dry_run", "--dry-run"), ("force", "--force"), ("show_unchanged", "--show-unchanged"),
               ("verbose", "--verbose"), ("refresh", "--refresh"))
-# aiup system gets only these, plus --yes: typing `aiup fleet system` or
-# `aiup fleet --system` is the approval, since nobody can answer on the far end.
-SYSTEM_PASS_FLAGS = (("dry_run", "--dry-run"), ("verbose", "--verbose"))
 
 # An SSH destination: letters, digits and . _ @ -, never starting with "-" (so
 # it can never be read as an ssh option).
@@ -106,10 +102,7 @@ LOG_FULL = "[aiup fleet: this log reached 16 MiB; the rest is not saved]\n"
 # Lines from a remote aiup that change its summary row.
 _DEFERRED = ("run aiup in a terminal", "run aiup in a desktop terminal")
 _SUDO_DEFERRED = "needs sudo; run aiup in a terminal"
-_SYSTEM_NEEDS_AUTO = "aiup system needs a terminal"
-# What an aiup from before --yes says to `aiup system --yes`.
-_SYSTEM_TOO_OLD = "unknown option '--yes' for aiup system"
-_NO_SYSTEM = "unknown command 'system'"
+_SYSTEM_DEFERRALS = (SYSTEM_ASK_DEFERRED, SYSTEM_REPORT_DEFERRED, SYSTEM_SUDO_DEFERRED)
 _REBOOT = "Reboot needed"
 
 
@@ -346,14 +339,10 @@ class Outcome:
     code: int = EXIT_FAILED
     seconds: float = 0.0
     log: Optional[Path] = None
-    failed_step: str = ""          # the word whose exit status is code
-    step: str = ""                 # the word running now
     not_found: bool = False
     deferred: bool = False
     sudo_deferred: bool = False
-    needs_auto: bool = False       # aiup system was not approved there
-    too_old: bool = False          # that aiup's system has no --yes
-    no_system: bool = False        # that aiup has no aiup system (macOS)
+    system_deferrals: Set[str] = field(default_factory=set)
     reboot: bool = False
     flooded: bool = False
     log_file: Optional[IO[bytes]] = field(default=None, repr=False)
@@ -374,21 +363,16 @@ def local_argv(words: Sequence[str]) -> List[str]:
 def _words(command: str, args: "Args") -> List[str]:
     """One aiup command line: the word (none for update) and the flags it may take."""
     words = [] if command == "update" else [command]
-    for attr, flag in SYSTEM_PASS_FLAGS if command == "system" else PASS_FLAGS:
+    for attr, flag in PASS_FLAGS:
         if getattr(args, attr, False):
             words.append(flag)
-    if command == "system":
-        words.append("--yes")
     return words
 
 
 def remote_runs(args: "Args") -> List[List[str]]:
     """The aiup command lines every computer runs, in order."""
     command = args.subcommand or "update"
-    runs = [_words(command, args)]
-    if getattr(args, "fleet_system", False) and command == "update":
-        runs.append(_words("system", args))
-    return runs
+    return [_words(command, args)]
 
 
 def _step(words: Sequence[str], argv: List[str]) -> Step:
@@ -441,13 +425,15 @@ def _note(outcome: Outcome, text: str) -> None:
         outcome.sudo_deferred = True
     if text.lstrip().startswith(_REBOOT):
         outcome.reboot = True
-    if outcome.step == "system":
-        if _SYSTEM_NEEDS_AUTO in text:
-            outcome.needs_auto = True
-        if _SYSTEM_TOO_OLD in text:
-            outcome.too_old = True
-        if _NO_SYSTEM in text:
-            outcome.no_system = True
+    if "macOS updates need an administrator password:" in text:
+        outcome.system_deferrals.add(SYSTEM_SUDO_DEFERRED)
+        outcome.sudo_deferred = True
+    for note in _SYSTEM_DEFERRALS:
+        if text.startswith(note.partition(". ")[0] + "."):
+            outcome.system_deferrals.add(note)
+            outcome.deferred = True
+            if note == SYSTEM_SUDO_DEFERRED:
+                outcome.sudo_deferred = True
 
 
 def _save(outcome: Outcome, text: str) -> None:
@@ -665,17 +651,14 @@ def _run_one(outcome: Outcome, printer: _Printer, logs: Path, stop: threading.Ev
         outcome.code = EXIT_FAILED
         return
     outcome.log = log_path
-    final, failed = EXIT_OK, ""
+    final = EXIT_OK
     try:
         for index, step in enumerate(target.steps):
             if index:
                 _emit(outcome, printer, "aiup fleet: now `{}`".format(" ".join(["aiup"] + step.words)))
-            outcome.step = step.word
             code = _run_step(outcome, printer, logs, step, stop)
-            if step.word == "system" and code == 2 and outcome.no_system:
-                code = EXIT_OK             # macOS has no aiup system: nothing to do there
             if code != EXIT_OK and final == EXIT_OK:
-                final, failed = code, step.word
+                final = code
             # A later step runs after a failed one, but not when the computer
             # could not be reached, has no aiup, or the run was stopped.
             if (code in (127, 255, EXIT_INTERRUPTED) or code < 0 or outcome.not_found
@@ -688,7 +671,7 @@ def _run_one(outcome: Outcome, printer: _Printer, logs: Path, stop: threading.Ev
             except OSError:
                 pass
             outcome.log_file = None
-    outcome.code, outcome.failed_step = final, failed
+    outcome.code = final
     outcome.seconds = time.monotonic() - start
 
 
@@ -702,14 +685,10 @@ def _duration(seconds: float) -> str:
 def _describe(outcome: Outcome) -> str:
     code = outcome.code
     if code == 0:
-        if outcome.no_system and [s.word for s in outcome.target.steps] == ["system"]:
-            return "skipped: no aiup system"
         if outcome.sudo_deferred:
             return "deferred: sudo password"
         if outcome.deferred:
             return "done, some deferred"
-        if outcome.no_system:
-            return "done, no aiup system"
         return "done"
     if outcome.flooded:
         return "stopped: too much output"
@@ -719,10 +698,6 @@ def _describe(outcome: Outcome) -> str:
         return "aiup not found on its PATH"
     if code == EXIT_INTERRUPTED:
         return "stopped"
-    if outcome.failed_step == "system" and outcome.too_old:
-        return "aiup too old for fleet system"
-    if outcome.failed_step == "system" and outcome.needs_auto:
-        return "needs settings system auto"
     return "something failed (exit {})".format(code)
 
 
@@ -790,12 +765,10 @@ def _summary(outcomes: Sequence[Outcome], logs: Path) -> int:
     if any(o.code == 255 and not o.target.local for o in outcomes):
         out.write("A host that could not connect needs key-based SSH that works with "
                   "`ssh HOST aiup version` (no password or host-key prompt).\n")
-    if any(o.code != 0 and o.failed_step == "system" and o.too_old for o in outcomes):
-        out.write("A computer that says \"aiup too old for fleet system\" has an aiup from before "
-                  "fleet system. Update aiup on that computer, or run aiup system there.\n")
-    if any(o.code != 0 and o.failed_step == "system" and o.needs_auto and not o.too_old for o in outcomes):
-        out.write("A computer that says \"needs settings system auto\" has an older aiup. "
-                  "Update aiup there, or run aiup system on that computer.\n")
+    for note in _SYSTEM_DEFERRALS:
+        hosts = [o.target.label for o in outcomes if note in o.system_deferrals]
+        if hosts:
+            out.write(note + " Computers: " + ", ".join(hosts) + ".\n")
     if any(o.reboot for o in outcomes):
         out.write("aiup fleet never restarts a computer. Restart the ones that need it when it suits you.\n")
     out.flush()

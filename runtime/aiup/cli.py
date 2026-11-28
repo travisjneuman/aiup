@@ -47,7 +47,7 @@ _VALUE_FLAGS = ("--heartbeat-seconds", "--category", "--view", "--sort", "--plat
 
 # Commands --json works with (macOS: '', full, core, only, resume, retry,
 # check, group run, group check). catalog and inventory use it as their format.
-_JSON_RUNS = ("update", "check")
+_JSON_RUNS = ("update", "check", "plan")
 _JSON_FORMATS = ("catalog", "inventory")
 
 # Typed name -> canonical command (section 2.1).
@@ -97,7 +97,6 @@ class Args:
     policy: Optional[str] = None       # channel --policy [VALUE]: "" when no value
     fleet_add: bool = False            # fleet discover --add
     fleet_all_owners: bool = False     # fleet discover --all-owners
-    fleet_system: bool = False         # fleet --system: update, then aiup system
     # Filled in by main().
     os_name: str = ""
     config: Optional[Config] = None
@@ -181,7 +180,7 @@ def _check_flag_values(args: Args) -> None:
     if args.json and args.command not in _JSON_RUNS + _JSON_FORMATS + ("system",):
         if not (args.command == "group" and args.subcommand in ("run", "check")):
             if not (args.command == "coverage" and args.new_only):
-                raise UsageError("--json works with update runs, aiup check, aiup system "
+                raise UsageError("--json works with update runs, aiup check, aiup plan, aiup system "
                                  "and aiup coverage --new")
 
 
@@ -333,10 +332,10 @@ def _parse_cleanup(args: Args, words: List[str]) -> None:
 
 
 def _parse_fleet(args: Args, words: List[str]) -> None:
-    """aiup fleet [COMMAND] [--system] | list | add HOST... | remove HOST... | discover [--add] [--all-owners]."""
+    """aiup fleet [COMMAND] | list | add HOST... | remove HOST... | discover [--add] [--all-owners]."""
     from aiup.commands.fleet import FLEET_USAGE, LIST_COMMANDS, RUN_COMMANDS
 
-    found = _take_options(words, ("--add", "--all-owners", "--system"), "fleet")
+    found = _take_options(words, ("--add", "--all-owners"), "fleet")
     sub = words.pop(0) if words else "update"
     _expect(sub in RUN_COMMANDS + LIST_COMMANDS, FLEET_USAGE)
     args.subcommand = sub
@@ -350,9 +349,6 @@ def _parse_fleet(args: Args, words: List[str]) -> None:
     if "--all-owners" in found:
         _expect(sub == "discover", "aiup fleet discover --all-owners")
         args.fleet_all_owners = True
-    if "--system" in found:
-        _expect(sub == "update", "aiup fleet --system (a plain update, then aiup system)")
-        args.fleet_system = True
 
 
 def _parse_list(args: Args, words: List[str]) -> None:
@@ -369,7 +365,7 @@ def _parse_list(args: Args, words: List[str]) -> None:
 SimpleRule = Tuple[Tuple[str, ...], int, Optional[int], str]
 _SIMPLE_RULES: Dict[str, SimpleRule] = {
     "check": ((), 0, None, "aiup check [tools...]"),
-    "plan": (("--all",), 0, 0, "aiup plan [--all]"),
+    "plan": (("--all",), 0, 0, "aiup plan [--all] [--json]"),
     "install": ((), 0, 0, "aiup install"),
     "remove": ((), 0, None, "aiup remove [tools...]"),
     "uninstall": ((), 0, None, "aiup uninstall [tools...]"),
@@ -491,21 +487,23 @@ def help_text(os_name: str) -> str:
     aur = ("  aiup settings aur review|trust    AUR updates: show the build script and prompts (default),\n"
            "                                 or trust updates of AUR packages already installed\n"
            if os_name == "linux" else "")
-    system_cmd = ("winget upgrade --all, and choco upgrade all in an elevated terminal"
-                  if os_name == "windows" else "the full upgrade for this distro's package manager")
+    system_cmd = ("winget, Chocolatey and Windows Update (the last two need elevation)"
+                  if os_name == "windows" else "the system package managers' full upgrades")
     approval = ("Windows shows its own approval prompt when an installer needs one"
                 if os_name == "windows" else "sudo asks for your password on screen when it needs it")
     return """aiup {version} · keeps the AI and developer tools on this computer current
 
 Everyday:
-  aiup                     Update installed catalog tools and other packages (also: full, core)
+  aiup                     Run system upgrades, then update installed tools and package lanes
+                           (also: full, core)
   aiup list                Interactive catalog: browse, install, update, remove, docs (press ? for keys)
   aiup check [tools...]    Compare installed and latest versions, with what's new; changes nothing
-  aiup plan                Preview what a run would do, with release notes for each update
+  aiup plan [--json]       Preview system and tool updates, with release notes in the terminal
   aiup only <tools...>     Update (or install, where supported) just these tools
   aiup install             Pick catalog tools to install
   aiup remove [tools...]   Pick installed tools to uninstall, or name them
-  aiup system [--yes]      Run {system_cmd}, after asking (--yes: without asking)
+  aiup system [--yes]      Run just the system updates through {system_cmd}.
+                           --yes skips the approval question
 
 After a run:
   aiup attention           Problems and next steps in one place
@@ -534,13 +532,13 @@ Preferences:
   aiup group set NAME TOOLS...   Save a named group
   aiup group check|run NAME      Check or update a group's installed members
   aiup group remove NAME         Remove a group
-  aiup settings system report|ask|auto  System package updates in a plain run: list them only,
-                                 ask first (default), or run them without asking
+  aiup settings system report|ask|auto  List system updates, ask first in a terminal, or run
+                                 them without asking (auto is the default)
   aiup settings extras [MANAGER auto|report|off]  Package lanes a plain run covers (npm,
                                  uv, cargo, mise, gem and others): update them (auto), list
                                  updates only (report), or skip them (off). No MANAGER lists all
-{aur}  aiup settings recipes on|off  Use your own recipes for tools the catalog does not cover
-                                 (off by default; see aiup recipe and docs/recipes.md)
+{aur}  aiup settings recipes on|off  Use your approved recipes (on by default).
+                                 See aiup recipe and docs/recipes.md
   aiup settings cleanup auto|review  Stored so exports stay portable; no effect here
   aiup recipe [list]       Your recipes with their state: off, new, changed, approved, error
                            or other OS, and the path of the recipes file
@@ -554,10 +552,9 @@ Preferences:
 
 Other computers and schedules:
   aiup fleet [COMMAND]     Run aiup here and on every computer in your fleet list at once, over SSH.
-                           COMMAND is update (default), check, plan, doctor, attention, resume,
-                           retry, version or system; --dry-run, --force, --verbose pass through
-  aiup fleet --system      A plain update, then aiup system --yes, on each computer. Typing it
-                           is the approval; sudo never prompts, and fleet never reboots
+                           update (default) includes system upgrades. Other commands are check,
+                           plan, doctor, attention, resume, retry and version.
+                           --dry-run, --force and --verbose pass through
   aiup fleet list          Show the fleet list (one SSH host or alias per line)
   aiup fleet add HOST...   Add SSH hosts or aliases; aiup fleet remove HOST... drops them
   aiup fleet discover      With Tailscale: find tailnet computers that answer aiup version
@@ -610,9 +607,8 @@ Scans are local (PATH, package managers, installed apps); nothing about this
 computer is uploaded. Update runs are unattended: updaters receive no terminal
 input. System package steps follow aiup settings system, and {approval};
 aiup never stores a password. aiup remove moves known user data to the {trash}.
-Runs keep required infrastructure (currently fzf) current, then update
-installed tools; missing tools are added only by `aiup install` or
-`aiup only <tool>`.
+Plain runs do system upgrades first, then maintain required infrastructure
+and installed tools. Use `aiup install` or `aiup only <tool>` to add a tool.
 
 aiup on Linux and Windows needs Python 3.9 or newer and fzf. The public
 launcher runs the published release, downloads a new one only when it is

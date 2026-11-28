@@ -74,8 +74,8 @@ def run(args: "Args", ctx: Optional["Context"]) -> int:
 
     packages = _package_count(ctx, catalog)
     lines.append("\n  {} installed packages have explicit picker actions.".format(packages))
-    lines.append("  Default updates cover installed catalog tools. Packages update from the picker; "
-                 "detected-only software remains inspect-only.")
+    lines.append("  Default updates cover system packages, installed catalog tools and enabled package lanes. "
+                 "Detected-only software remains inspect-only.")
     out.write("\n".join(lines) + "\n")
     out.flush()
     return EXIT_OK
@@ -108,7 +108,7 @@ def suggestion(ctx: "Context", item_id: str, item: Optional[object], lanes: Dict
     """(action, text, command) for one new item.
 
     ``action`` is ``none`` (a plain run already updates it), ``system``
-    (``aiup system`` updates that manager), ``lane`` (turn on that manager's
+    (enable automatic system upgrades), ``lane`` (turn on that manager's
     package lane), ``recipe`` (write a recipe) or ``catalog`` (ask for a
     catalog entry).
     """
@@ -124,8 +124,11 @@ def suggestion(ctx: "Context", item_id: str, item: Optional[object], lanes: Dict
             command = "aiup settings extras " + manager + " auto"
             return "lane", "turn on the " + manager + " lane: " + command, command
         provider = ctx.provider(manager) if manager else None
-        if provider is not None and getattr(provider, "lane", "") == "system":
-            return "system", "aiup system updates " + manager + " packages", "aiup system"
+        if provider is not None and (provider.lane == "system" or manager == "flatpak"):
+            if ctx.settings.system == "report":
+                command = "aiup settings system auto"
+                return "system", "turn on system upgrades: " + command, command
+            return "none", "covered by full system upgrades", ""
         return "catalog", "ask for a catalog entry: " + catalog_request, catalog_request
     recipe_id = recipe_id_for(item_id)
     if str(getattr(item, "kind", "") or "") == "command" and recipe_id:

@@ -78,13 +78,19 @@ This removes the PATH blocks, `~/.local/bin/aiup` (only if this installer made i
 
 Your settings, history and downloads stay. The installer prints the `rm -rf` lines for each folder it kept, so you can remove them yourself. It doesn't uninstall any tools aiup installed.
 
+## System updates
+
+A plain `aiup` runs full upgrades for the system managers available on this computer, then updates installed catalog tools and enabled package lanes. The system pass covers apt, dnf, zypper, pacman and its AUR helper when present, Flatpak, and Snap. With apt, aiup refreshes the package lists and uses `apt-get upgrade --with-new-pkgs`. Catalog tools covered by a full upgrade are rechecked afterward. A named pacman update is deferred to a full run.
+
+`aiup check` and `aiup plan` list pending system updates. Use `aiup system [--yes]` to run just the system pass. Firmware has its own lane, `aiup settings extras fwupd auto|report|off`, which defaults to `auto` and also follows the system privilege setting. After an upgrade, aiup reports whether a reboot is needed and lists services to restart when it has that information. It also reports firmware waiting to apply at the next boot. aiup leaves restarts to you.
+
 ## Privileges
 
-aiup runs as you. It uses sudo only for the system package managers (pacman, an AUR helper's pacman calls, apt, dnf, zypper and snap) and never stores, pipes or caches a password: sudo asks for it in the terminal itself. A user-level manager that asks for sudo is refused.
+aiup runs as you. System package managers and fwupd can use sudo, as can an approved recipe that requests it. sudo asks for its own password in the terminal. A user-level package manager that asks for sudo is refused.
 
-When you pick an action yourself (`aiup only`, `install`, `remove`, `system`, or the picker), the sudo step runs in front of you. During a plain `aiup` update run, privileged steps follow `aiup settings system`: `report` never runs them, `ask` (the default) needs one yes in a terminal, and `auto` runs them. With no terminal, sudo runs as `sudo -n`, and a step that would need a password is reported as `deferred` with "needs sudo; run aiup in a terminal".
+The system pass follows `aiup settings system`. The default, `auto`, runs it without an aiup prompt. Use `report` to list pending updates or `ask` for one prompt in a terminal. Without a terminal, sudo runs as `sudo -n`. If it needs a password, the step is deferred and the plain run prints `System updates deferred: sudo needs a password. Run aiup in a terminal.`
 
-For AUR updates, `aiup settings aur review` (the default) shows the build script and asks first. `aiup settings aur trust` updates AUR packages you already have without asking.
+For AUR updates, `aiup settings aur review` (the default) shows the build script and asks first. Without a terminal, plain runs can still upgrade the official repositories while AUR review waits. `aiup settings aur trust` lets the helper update AUR packages you already have without that review.
 
 ## Where state lives
 

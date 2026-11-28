@@ -12,7 +12,6 @@
   <img alt="macOS" src="https://img.shields.io/badge/macOS-catalog-4EF0C4?style=for-the-badge&logo=apple&logoColor=E8E9FF&labelColor=0B0C23" />
   <img alt="inventory stays local" src="https://img.shields.io/badge/inventory-stays%20local-5CE1FF?style=for-the-badge&labelColor=111" />
   <img alt="MIT" src="https://img.shields.io/badge/license-MIT-d67bff?style=for-the-badge&labelColor=111" />
-  <img alt="aiup on macOS does not invoke sudo" src="https://img.shields.io/badge/macOS_sudo-not_invoked-ffb347?style=for-the-badge&labelColor=111" />
 </p>
 
 <p align="center">
@@ -59,9 +58,9 @@ On Linux or Windows (new, so far run on Arch Linux, Windows 11 and Windows Serve
 
 | You type | What happens |
 |---|---|
-| `aiup` | 🔍 Ensure fzf → update installed catalog tools **and Homebrew extras** |
+| `aiup` | Update the system and supported installed software on this computer |
 | `aiup list` | 🎛️ Full-screen catalog |
-| `aiup check` | Read-only availability report with what's new in each update; accepts optional tool names |
+| `aiup check` | List pending system and tool updates. Pass tool names to check just those tools |
 | `aiup notify` | Check, then show a macOS notification when updates are ready ([schedule it yourself](docs/notify.md)) |
 | `aiup fleet` | Run `aiup` on this computer and every computer in your fleet list at the same time, over SSH ([fleet](docs/fleet.md)) |
 | `aiup explain remotion` | Show detection, manager, location, and next action |
@@ -71,7 +70,9 @@ On Linux or Windows (new, so far run on Arch Linux, Windows 11 and Windows Serve
 | `aiup remove grok` | 🗑️ Remove one managed tool; its settings and sessions are named first and moved to Trash |
 | `aiup doctor` | 🩺 Conflicts and setup warnings; `--details` retains full detection detail |
 
-Normal `aiup`, `aiup full`, `aiup core`, and `aiup check` include installed Homebrew formulae, libraries, fonts, and casks outside the curated catalog. Catalog aliases appear once, retaining their exclusions and holds. Detected-only software and manual-update apps still require their owning updater. `aiup only` and named groups remain scoped.
+On macOS, a plain `aiup` includes Apple software updates, Homebrew packages outside the catalog, and App Store updates when `mas` is installed and you're signed in. Major macOS upgrades are listed for you to install in System Settings. On Linux and Windows, aiup runs the available system managers' full upgrades first, then handles installed catalog tools and package lanes. The Linux firmware lane is on by default. Windows Update installation requires an already elevated session.
+
+Use `aiup check` or `aiup plan` to see pending updates before installing. System updates default to `auto`. Set `aiup settings system report` to list them or `aiup settings system ask` for a terminal prompt. On Linux and Windows, `aiup system [--yes]` runs just the system managers. Named runs stay scoped. aiup reports when it finds a reboot is needed and leaves the restart to you. [Approved recipes](docs/recipes.md) can cover tools outside the catalog. Detected-only software and manual-update apps still need their own updater.
 
 Installed-version reads run concurrently (half the Mac's cores, 2 to 6 workers; `AIUP_CHECK_WORKERS` overrides). Homebrew availability uses one shared snapshot; confirmed-current packages avoid repeated inventory scans. Before the first Homebrew upgrade, aiup downloads every outdated formula and cask it is about to upgrade in one `brew fetch`, so Homebrew downloads them in parallel; the upgrades themselves still run one at a time, and open apps are left out of that download (`AIUP_BREW_PREFETCH=0` turns it off). Once Homebrew's upgrades start, plain npm tools and uv tools update in two background lanes beside them, one tool at a time in each, and their results join the report in the usual order. Tools with their own updater still run one at a time. Node and uv update first, so the lanes use the new versions, and a lane is not started while the run still has to upgrade what it runs on (Node for npm; uv or a Python for uv) or a Homebrew formula those need, such as icu4c or openssl. `AIUP_PARALLEL=0` runs everything one at a time. App shutdown and replacement can still dominate a run; `--timings` exposes those phases.
 
@@ -117,7 +118,7 @@ aiup check --json                  # results as JSON for your own scripts
 
 `--json` prints a run's or a check's results as JSON on stdout. Exit status is 0 when everything worked, 1 when something failed, 2 for a mistyped command and 130 after Ctrl-C. A mistyped command gets one line pointing to `aiup help`. See [scripting and moving to another Mac](docs/scripting.md).
 
-Preferences are local in `~/.local/share/aiup/preferences.json`. Exclusions and holds apply to CLI and picker updates, including `--force`; remove a preference explicitly to resume. Holds expire after the indicated local calendar date. A held missing prerequisite stops dependent work. Named groups do not install absent members by default. `--dry-run` also prevents preference writes. No preferences are enabled on your behalf. `retry` may reinstall a failed absent tool; use `--no-install retry` to prevent that.
+Preferences are local in `~/.local/share/aiup/preferences.json` on macOS. Exclusions and holds apply to individual update jobs, including with `--force`. On Linux and Windows, full system upgrades follow the package manager's own rules for holds and exclusions. aiup holds expire after the indicated local calendar date. A held missing prerequisite stops dependent work. Named groups leave absent members alone by default. `--dry-run` prevents preference writes. `retry` may reinstall a failed absent tool. Use `--no-install retry` to prevent that.
 
 Search ranks exact names, aliases, name prefixes, then descriptions. Multiple words must all match the name, package, description or category name, so `voice` lists every dictation and speech tool and `sandbox` finds the sandboxes. Status text does not create hits. Headings hide while you search, so each hit ends with the name of its category. Clear the query to return to category browsing.
 
@@ -156,13 +157,14 @@ Screenpipe backups (my storage policy as of September 29, 2026): official-DMG up
 <td width="50%">
 
 ### 🔍 Removed tools stay removed
-Default `aiup` only updates what you have. It won't bring back optional tools you removed. It does restore required infrastructure such as fzf.
+A plain `aiup` leaves removed optional catalog tools out. It restores required infrastructure such as fzf on macOS. System package upgrades can add new dependencies.
 
 </td>
 <td width="50%">
 
-### 🚫 No direct sudo on macOS
-On macOS, aiup does not invoke `sudo` directly. Its user-prefix installs keep Node CLIs in `~/.local/share/aiup/npm`; Homebrew's official initial installer may separately request administrator authentication. On Linux, aiup uses sudo only for the system package managers, on screen, and sudo asks for the password itself. On Windows it never elevates silently.
+### Administrator access
+
+On macOS, Apple software updates use sudo. On Linux, system package updates and firmware may use sudo. Approved recipes can request sudo on either system. sudo asks for its own password in a terminal. Without a terminal aiup uses `sudo -n`. On Windows, aiup runs at the level you started it with.
 
 </td>
 </tr>

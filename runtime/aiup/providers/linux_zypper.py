@@ -265,7 +265,7 @@ class ZypperProvider(Provider):
         for name, latest in sorted(updates.items()):
             package = rpm_installed(ctx, name)
             rows.append((name, package.version if package is not None else "", latest))
-        note = "From zypper's cached metadata; aiup system refreshes it first."
+        note = "From zypper's cached metadata. aiup refreshes it before a system upgrade."
         if _rolling(ctx):
             note += " zypper dup can change more than this list shows."
         return rows, note

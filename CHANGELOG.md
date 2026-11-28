@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026.11.28-03
+
+- Changed: a plain `aiup` now covers everything on the computer, the system included. On Linux and Windows it runs each system package manager's full upgrade first (apt, dnf, zypper, pacman and the AUR helper, flatpak, snap, winget, Chocolatey), then catalog tools and package lanes. A tool the system upgrade already covered is checked again, not upgraded twice. `aiup only TOOL` and groups don't include the system upgrade. aiup never reboots or restarts services; the run ends with a line saying whether a reboot is needed.
+- Changed: `aiup fleet` covers everything on every computer, because each one runs a plain `aiup`. `aiup fleet system` and `aiup fleet --system` are gone. `aiup system` still runs only the system part.
+- Changed: `aiup settings system` defaults to `auto`. Set `ask` to be asked first in a terminal, or `report` to only list system updates. Without a terminal sudo never asks for a password; if it needs one, the system rows are put off with a note, and fleet says so for that computer.
+- New (Windows): Windows Update installs through the built-in Windows Update Agent when aiup runs elevated. It never restarts Windows and says when a restart is needed.
+- New (macOS): a plain `aiup` installs Apple software updates through `softwareupdate`, without restarting. A new major macOS version is listed but not installed. App Store apps now update by default (`aiup settings mas report` lists them only).
+- Changed (Linux): firmware updates through fwupd now install by default. When one finishes at the next boot, aiup says so. `aiup settings extras fwupd report` lists them only.
+- Changed: recipes are on by default. Each recipe still runs only after you approve it in a terminal.
+- New: `aiup check` and `aiup plan` list pending system updates, and `--json` adds `system_updates`.
+
 ## 2026.11.28-02
 
 - Fixed (Linux): `aiup system` on Debian, Ubuntu and Raspberry Pi OS runs `apt-get upgrade --with-new-pkgs`, so an update that needs a new package (a new kernel, for example) is installed and no longer kept back. It still removes nothing.

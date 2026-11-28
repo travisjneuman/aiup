@@ -847,7 +847,7 @@ def allow_questions(allowed: bool) -> None:
 
 
 def enabled(ctx: "Context") -> bool:
-    return getattr(ctx.settings, "recipes", "off") == "on"
+    return ctx.settings.recipes == "on"
 
 
 def current(ctx: "Context") -> RecipeFile:

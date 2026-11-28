@@ -34,7 +34,10 @@ def run(args: "Args", ctx: Optional["Context"]) -> int:
             _common.stdout().write(NOTHING_TO_RERUN + "\n")
             return EXIT_OK
         # retry may install a missing tool (macOS NO_INSTALL=0); resume never does.
-        return _run(args, ctx, catalog, tool_names(pairs), explicit=not args.no_install)
+        names = tool_names(pairs)
+        managers = [name.partition(":")[2] for name in names if name.startswith("system:")]
+        tools = [name for name in names if not name.startswith("system:")]
+        return _run(args, ctx, catalog, tools, explicit=not args.no_install, system_managers=managers)
     if form in ("only", "npm-update"):
         return _run(args, ctx, catalog, _resolve(catalog, args.words), explicit=not args.no_install)
     _welcome_first(args, ctx, catalog)
@@ -44,9 +47,10 @@ def run(args: "Args", ctx: Optional["Context"]) -> int:
 
 
 def _run(args: "Args", ctx: "Context", catalog: "Catalog", tools: Sequence[str], explicit: bool,
-         installed_only: bool = False) -> int:
+         installed_only: bool = False, system_managers: Sequence[str] = ()) -> int:
     request = RunRequest(tools=tuple(tools), op="update", explicit=explicit,
-                         show_unchanged=args.show_unchanged, installed_only=installed_only)
+                         show_unchanged=args.show_unchanged, installed_only=installed_only,
+                         system_managers=tuple(system_managers))
     return run_update(ctx, catalog, request)
 
 

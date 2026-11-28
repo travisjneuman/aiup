@@ -284,7 +284,9 @@ def _apt_argv(ctx: "Context", words: Sequence[str]) -> List[str]:
 
 def _apt_step(ctx: "Context", words: Sequence[str], label: str) -> Step:
     """A sudo apt-get step. Without a terminal debconf is told not to ask."""
-    env = None if ctx.interactive else NONINTERACTIVE_ENV
+    env = {"NEEDRESTART_SUSPEND": "1"}
+    if not ctx.interactive:
+        env.update(NONINTERACTIVE_ENV)
     return system_step(ctx, _apt_argv(ctx, words), label, env=env)
 
 
@@ -426,7 +428,7 @@ class AptProvider(Provider):
         if result.code != 0:
             return None, "apt list --upgradable did not answer."
         return (parse_upgradable(result.out, native_arch(ctx)),
-                "From the local package lists as of the last apt-get update; aiup system refreshes them first.")
+                "From the local package lists. aiup refreshes them before a system upgrade.")
 
     def reboot_status(self, ctx: "Context") -> Optional[Tuple[Optional[bool], str, Tuple[str, ...]]]:
         """(needed, reason, services) after a system upgrade. Reads only; restarts nothing.

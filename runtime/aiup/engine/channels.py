@@ -55,6 +55,7 @@ CHANNEL_LABELS: Mapping[str, str] = {
     "cargo": "cargo", "go": "go", "vendor": "official installer", "script": "install script",
     "rustup": "rustup", "mise": "mise", "gem": "RubyGems", "vscode-ext": "editor extensions",
     "fwupd": "firmware (fwupd)",
+    "windows-update": "Windows Update",
 }
 
 _METHOD = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")

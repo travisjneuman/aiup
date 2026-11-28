@@ -36,6 +36,7 @@ CHANNEL_MODULES: Dict[str, str] = {
     "winget": "win_winget",
     "scoop": "win_scoop",
     "choco": "win_choco",
+    "windows-update": "win_update",
     "appx": "win_appx",
     "npm": "npm",
     "pnpm": "pnpm",
