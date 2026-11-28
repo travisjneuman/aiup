@@ -36,6 +36,7 @@ COMMAND_MODULES: Dict[str, str] = {
     "unhold": "prefs_cmds",
     "group": "prefs_cmds",       # group set, group remove
     "settings": "prefs_cmds",
+    "recipe": "recipe",          # list, add, approve, path
     "channel": "channel",
     "system": "system",
     "export": "exportimport",

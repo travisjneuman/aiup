@@ -359,6 +359,7 @@ aiup remembers bundle identities observed at their installed locations, scans co
 | Privacy and network boundaries | [docs/privacy.md](docs/privacy.md) |
 | Scope, version, next work | [docs/status.md](docs/status.md) |
 | JSON, exit status, export and import | [docs/scripting.md](docs/scripting.md) |
+| Your own recipes for tools outside the catalog | [docs/recipes.md](docs/recipes.md) |
 | Update notifications, cron, launchd | [docs/notify.md](docs/notify.md) |
 | Contribute, report a bug, security | [CONTRIBUTING.md](CONTRIBUTING.md) · [SUPPORT.md](SUPPORT.md) · [SECURITY.md](SECURITY.md) |
 | Release history | [CHANGELOG.md](CHANGELOG.md) |

@@ -2,7 +2,7 @@
 set -u
 set -o pipefail
 
-AIUP_VERSION="2026.11.10-04"
+AIUP_VERSION="2026.11.28-01"
 
 # macOS starts shells with a soft limit of 256 open files. Bash 3.2 holds the
 # descriptor of every < <(...) in a loop until the enclosing function returns,
@@ -24,6 +24,8 @@ aiup_raise_open_files
 AIUP_TUI_CACHE_SCHEMA="4"
 AIUP_TUI_UPDATE_SCHEMA="1"
 HEARTBEAT_SECONDS="${AIUP_HEARTBEAT_SECONDS:-5}"
+# Total time a vendor updater or install script may run.
+VENDOR_STEP_SECONDS=3600
 AIUP_INTERRUPTED=0
 AIUP_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOCAL_BIN="${AIUP_LOCAL_BIN:-$HOME/.local/bin}"
@@ -217,6 +219,63 @@ UPDATE_REPORT_TOOL_SECONDS=0
 UPDATE_REPORT_COMPLETED=0
 UPDATE_REPORT_WARNINGS=0
 AIUP_CLEANUP_FREED_KB=0
+# 1 while report_capture's redacting sink is open on fd 7 (log() writes there).
+AIUP_REPORT_SINK=0
+AIUP_REDACTED=''
+# A total time limit in seconds for the next run_with_heartbeat command only.
+AIUP_STEP_TIMEOUT=''
+AIUP_STEP_TIMED_OUT=0
+# Set by vendor_updater_with_fallback for its caller.
+AIUP_VENDOR_RESULT=''
+# Mac App Store lane (mas_load). MODE is auto, report or off (off also when
+# mas is missing); INSTALLED holds id<TAB>name<TAB>version lines and OUTDATED
+# id<TAB>name<TAB>installed<TAB>latest lines. LISTED is 1 when both mas
+# commands answered. BROKEN is set after the first failed mas upgrade.
+AIUP_MAS_READY=0
+AIUP_MAS_MODE=off
+AIUP_MAS_LISTED=0
+AIUP_MAS_INSTALLED=''
+AIUP_MAS_OUTDATED=''
+AIUP_MAS_NOTE=''
+AIUP_MAS_BROKEN=0
+AIUP_MAS_ROW=''
+# User recipes (recipes_load), one entry per [ID] block in file order. HERE is
+# 1 when the block's os list names macos; REASON is "line N: ..." for a
+# refused block; SUDO is 1 or 0; command values stay as written and are split
+# again with recipe_split before they run.
+AIUP_RECIPES_READY=0
+AIUP_RECIPES_ON=0
+AIUP_RECIPES_ERROR=''
+AIUP_RECIPES_REPORTED=0
+AIUP_RECIPE_IDS=()
+AIUP_RECIPE_LINE=()
+AIUP_RECIPE_HERE=()
+AIUP_RECIPE_REASON=()
+AIUP_RECIPE_DIGESTS=()
+AIUP_RECIPE_BLOCKS=()
+AIUP_RECIPE_LABEL=()
+AIUP_RECIPE_PRESENT=()
+AIUP_RECIPE_VERSION=()
+AIUP_RECIPE_MATCH=()
+AIUP_RECIPE_LATEST=()
+AIUP_RECIPE_LATEST_MATCH=()
+AIUP_RECIPE_UPDATE=()
+AIUP_RECIPE_SUDO=()
+AIUP_RECIPE_TIMEOUT=()
+# |ID=DIGEST| for each approval in recipes-approved.json, |ID| for each
+# recipe asked about in this run. ASK is set by the commands that may ask.
+AIUP_RECIPES_APPROVED='|'
+AIUP_RECIPES_ASKED='|'
+AIUP_RECIPES_ASK=0
+# Results of the recipe helpers.
+AIUP_RECIPE_WORDS=()
+AIUP_RECIPE_I=-1
+AIUP_RECIPE_N=0
+AIUP_RECIPE_S=''
+AIUP_RECIPE_C=''
+AIUP_RECIPE_WHY=''
+AIUP_RECIPE_STOP=''
+AIUP_RECIPE_STOP_NOTE=''
 # Set by brew_prefetch_upgrades for the run; never read from the environment.
 AIUP_CASK_GATE_JSON=''
 AIUP_CASK_GATE_TOKENS=''
@@ -400,19 +459,85 @@ log() {
   local level="$1"
   shift
   if [ "$UPDATE_REPORT_ACTIVE" -eq 1 ]; then
-    if [ "$AIUP_VERBOSE" -eq 0 ] || [ "$UPDATE_REPORT_CAPTURING" -eq 0 ]; then
-      printf '[%s] [%s] %s\n' "$(_now)" "$level" "$*" >> "$UPDATE_REPORT_LOG"
+    redact_text "$*"
+    if [ "$AIUP_REPORT_SINK" -eq 1 ]; then
+      # The step's output goes through the sink on fd 7 (and on to the
+      # terminal in verbose mode); write there so the lines stay in order.
+      printf '[%s] [%s] %s\n' "$(_now)" "$level" "$AIUP_REDACTED" >&7
+    else
+      if [ "$AIUP_VERBOSE" -eq 0 ] || [ "$UPDATE_REPORT_CAPTURING" -eq 0 ]; then
+        printf '[%s] [%s] %s\n' "$(_now)" "$level" "$AIUP_REDACTED" >> "$UPDATE_REPORT_LOG"
+      fi
+      [ "$AIUP_VERBOSE" -eq 0 ] || printf '[%s] [%s] %s\n' "$(_now)" "$level" "$AIUP_REDACTED"
     fi
-    if [ "$AIUP_VERBOSE" -eq 1 ]; then
-      printf '[%s] [%s] %s\n' "$(_now)" "$level" "$*"
-    elif [ "$level" = ERROR ]; then
-      local message="$*"
+    if [ "$AIUP_VERBOSE" -eq 0 ] && [ "$level" = ERROR ]; then
+      local message="$AIUP_REDACTED"
       message="${message//==========/}"
       printf '  ! %s\n' "$message" >&4
     fi
     return 0
   fi
   printf '[%s] [%s] %s\n' "$(_now)" "$level" "$*"
+}
+
+# Sets AIUP_REDACTED to TEXT with secrets hidden, using the fleet's rules
+# (FLEET_REDACT_SED). Most lines hold nothing that looks like one, so sed only
+# runs when a line might.
+redact_text() {
+  AIUP_REDACTED="$1"
+  case "$1" in
+    *://*@*|*[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]*|*gh[pousr]_*|*github_pat_*|*glpat-*|*xox[abpr]-*|*npm_*|*AKIA*|*sk-*)
+      AIUP_REDACTED="$(printf '%s\n' "$1" | LC_ALL=C sed -E "${FLEET_REDACT_SED[@]}")" ;;
+  esac
+}
+
+# stdin to stdout with secrets hidden, one line at a time.
+redact_stream() {
+  LC_ALL=C sed -E -l "${FLEET_REDACT_SED[@]}"
+}
+
+# Usage: report_capture FILE LIVE CMD...
+# Runs CMD in this shell (so the variables it sets stay set) with stdout and
+# stderr going through redact_stream onto the end of FILE, and to this
+# shell's stdout as well when LIVE is 1. log() writes to the same stream while
+# it is open. Returns CMD's status once the redacted output is in FILE.
+report_capture() {
+  local target="$1" live="$2" dir='' filter='' rc=0 waited=0
+  shift 2
+  if [ "$AIUP_REPORT_SINK" -eq 1 ]; then "$@"; return $?; fi
+  dir="$(mktemp -d "${target}.sink.XXXXXX" 2>/dev/null)" || dir=''
+  if [ -n "$dir" ] && chmod 700 "$dir" && mkfifo -m 600 "$dir/fifo" 2>/dev/null; then
+    if [ "$live" = 1 ]; then
+      { redact_stream < "$dir/fifo" | tee -a "$target"; } 7>&- 6>&- &
+    else
+      redact_stream < "$dir/fifo" >> "$target" 7>&- 6>&- &
+    fi
+    filter=$!
+    exec 7> "$dir/fifo"
+    # Both ends are open now; nothing needs the name any more.
+    rm -rf "$dir"
+  else
+    [ -z "$dir" ] || rm -rf "$dir"
+    # No FIFO here: a process substitution still redacts, but the end of its
+    # output may land a moment after this returns.
+    if [ "$live" = 1 ]; then exec 7> >(redact_stream | tee -a "$target")
+    else exec 7> >(redact_stream >> "$target"); fi
+  fi
+  AIUP_REPORT_SINK=1
+  "$@" >&7 2>&1 || rc=$?
+  AIUP_REPORT_SINK=0
+  exec 7>&-
+  if [ -n "$filter" ]; then
+    # A process the command left running (a daemon it restarted) can hold the
+    # stream open. Give up waiting after a few seconds but leave the filter
+    # running, so that process can still write.
+    while kill -0 "$filter" 2>/dev/null && [ "$waited" -lt 100 ]; do
+      sleep 0.05
+      waited=$((waited + 1))
+    done
+    kill -0 "$filter" 2>/dev/null || wait "$filter" 2>/dev/null || true
+  fi
+  return "$rc"
 }
 
 info() { log INFO "$@"; }
@@ -687,31 +812,135 @@ print_result_summary() {
   print_result_group cancelled ${RESULT_CANCELLED[@]+"${RESULT_CANCELLED[@]}"}
 }
 
-# True when a sudo process runs anywhere under PID, for example the one
-# `brew upgrade --cask` starts to remove an old app's package files.
-# $$ stays the main aiup shell inside subshells, so callers pass that.
-process_tree_has_sudo() {
+# The first sudo process on each branch of the tree rooted at PID. A sudo
+# monitor or another sudo below it gets its signals through the front process.
+process_tree_sudo_fronts() {
   ps -axo pid=,ppid=,comm= 2>/dev/null | awk -v root="$1" '
     { parent[$1] = $2; name[$1] = $3 }
     END {
-      for (p in name) {
-        if (name[p] !~ /(^|\/)sudo$/) continue
-        for (q = parent[p]; q != "" && q > 1; q = parent[q]) if (q == root) exit 0
+      for (p in name) if (name[p] ~ /(^|\/)sudo$/) sudo[p] = 1
+      if (root in sudo) { print root; exit }
+      for (p in sudo) {
+        for (q = parent[p]; q != "" && q > 1; q = parent[q]) {
+          if (q in sudo) break
+          if (q == root) { print p; break }
+        }
       }
-      exit 1
     }'
 }
 
-run_with_heartbeat() {
-  local label="$1"
+# $$ stays the main aiup shell inside subshells, so callers pass that.
+process_tree_has_sudo() {
+  [ -n "$(process_tree_sudo_fronts "$1")" ]
+}
+
+# Timed steps use the runner's PID. sudo may change its credentials.
+step_process_alive() {
+  kill -0 "$1" 2>/dev/null || { [ "$2" -eq 1 ] && [ -n "$(ps -p "$1" -o pid= 2>/dev/null)" ]; }
+}
+
+# Reap a timed-out sudo step only if it exits during the grace period.
+wait_for_sudo_step() {
+  local n=0
+  while step_process_alive "$1" "$2"; do
+    [ "$n" -lt 6 ] || return 0
+    sleep 0.5
+    n=$((n + 1))
+  done
+  wait "$1" 2>/dev/null || true
+}
+
+# PID and every process under it, parents first, on one line.
+process_tree_pids() {
+  ps -axo pid=,ppid= 2>/dev/null | awk -v root="$1" '
+    { kids[$2] = kids[$2] " " $1 }
+    END {
+      queue = root; out = ""
+      while (queue != "") {
+        n = split(queue, items, " "); queue = ""
+        for (i = 1; i <= n; i++) {
+          p = items[i]
+          if (p in seen) continue
+          seen[p] = 1; out = out " " p
+          if (p in kids) queue = queue kids[p]
+        }
+      }
+      print out
+    }'
+}
+
+# Stops PID and everything under it. If the caller found sudo, leave the
+# tree running so sudo can relay the signals to the elevated command.
+process_tree_stop() {
+  local root="$1" sudo_pids="${2:-}" pids more p n=0 alive
+  if [ -n "$sudo_pids" ]; then
+    for p in $sudo_pids; do kill -TERM "$p" 2>/dev/null || true; done
+    sleep 1
+    for p in $sudo_pids; do kill -INT "$p" 2>/dev/null || true; done
+    return 0
+  fi
+  # Pause the tree so it cannot start more, then ask it to quit.
+  pids="$(process_tree_pids "$root")"
+  [ -n "${pids// /}" ] || return 0
+  # shellcheck disable=SC2086
+  kill -STOP $pids 2>/dev/null || true
+  more="$(process_tree_pids "$root")"
+  for p in $more; do case " $pids " in *" $p "*) ;; *) kill -STOP "$p" 2>/dev/null || true; pids="$pids $p" ;; esac; done
+  # shellcheck disable=SC2086
+  kill -TERM $pids 2>/dev/null || true
+  # shellcheck disable=SC2086
+  kill -CONT $pids 2>/dev/null || true
+  while [ "$n" -lt 20 ]; do
+    alive=0
+    for p in $pids; do kill -0 "$p" 2>/dev/null && { alive=1; break; }; done
+    [ "$alive" -eq 1 ] || return 0
+    sleep 0.5
+    n=$((n + 1))
+  done
+  # shellcheck disable=SC2086
+  kill -KILL $pids 2>/dev/null || true
+}
+
+# "60 minutes", "1 minute" or "90 seconds".
+duration_words() {
+  local seconds="$1" minutes
+  if [ "$seconds" -ge 60 ] && [ $((seconds % 60)) -eq 0 ]; then
+    minutes=$((seconds / 60))
+    if [ "$minutes" -eq 1 ]; then printf '1 minute'; else printf '%s minutes' "$minutes"; fi
+  elif [ "$seconds" -eq 1 ]; then
+    printf '1 second'
+  else
+    printf '%s seconds' "$seconds"
+  fi
+}
+
+# Usage: run_step_with_timeout SECONDS LABEL CMD...
+# run_with_heartbeat with a total time limit. When it runs out, the whole
+# process tree is stopped, the step fails with status 124, and the row note
+# says it timed out.
+run_step_with_timeout() {
+  AIUP_STEP_TIMEOUT="$1"
   shift
+  run_with_heartbeat "$@"
+}
+
+run_with_heartbeat() {
+  local label="$1" timeout="${AIUP_STEP_TIMEOUT:-}"
+  shift
+  AIUP_STEP_TIMEOUT=''
+  AIUP_STEP_TIMED_OUT=0
+  case "$timeout" in ''|*[!0-9]*|0) timeout='' ;; esac
 
   if [ "$DRY_RUN" -eq 1 ]; then
     info "DRY-RUN: $label"
     return 0
   fi
 
-  local start_ts pid rc elapsed hb_pid saved_traps
+  local start_ts pid='' rc elapsed hb_pid='' saved_traps hb_rc=0 hb_waited=0 direct_sudo=0
+  case "${1##*/}" in
+    sudo) direct_sudo=1 ;;
+    recipe_exec_update) case "${2:-}" in tty|n) direct_sudo=1 ;; esac ;;
+  esac
   # After Ctrl-C, start nothing new (an updater's fallback command included).
   [ "$AIUP_INTERRUPTED" -eq 0 ] || return 130
   start_ts="$(date +%s)"
@@ -723,16 +952,25 @@ run_with_heartbeat() {
   trap 'run_with_heartbeat_interrupt INT' INT
   trap 'run_with_heartbeat_interrupt TERM' TERM
   trap 'run_with_heartbeat_interrupt HUP' HUP
-  # 6 is --json's stdout; a process the command leaves running must not hold it.
-  "$@" </dev/null 6>&- &
+  # 6 is --json's stdout and 7 the report sink's own descriptor; a process the
+  # command leaves running must not hold them.
+  "$@" </dev/null 6>&- 7>&- &
   pid=$!
 
   (
-    local progress sudo_shown=0
-    while kill -0 "$pid" 2>/dev/null; do
+    local progress sudo_shown=0 sudo_pids
+    while step_process_alive "$pid" "$direct_sudo"; do
       sleep "$HEARTBEAT_SECONDS"
-      if kill -0 "$pid" 2>/dev/null; then
+      if step_process_alive "$pid" "$direct_sudo"; then
         elapsed=$(( $(date +%s) - start_ts ))
+        if [ -n "$timeout" ] && [ "$elapsed" -ge "$timeout" ]; then
+          info "time limit reached: $label ($(duration_words "$timeout")); stopping it"
+          if [ "$direct_sudo" -eq 1 ]; then sudo_pids="$pid"
+          else sudo_pids="$(process_tree_sudo_fronts "$pid")"; fi
+          process_tree_stop "$pid" "$sudo_pids"
+          [ -z "$sudo_pids" ] || exit 124
+          break
+        fi
         if [ "$UPDATE_REPORT_ACTIVE" -eq 1 ] && [ "$AIUP_VERBOSE" -eq 0 ] && [ -t 4 ] && [ -z "${NO_COLOR:-}" ]; then
           if [ "$UPDATE_REPORT_COMPLETED" -lt "${#UPDATE_REPORT_TOOLS[@]}" ]; then
             progress="$(printf '[%s/%s] %.24s' "$((UPDATE_REPORT_COMPLETED + 1))" "${#UPDATE_REPORT_TOOLS[@]}" "$UPDATE_REPORT_CURRENT_TOOL")"
@@ -757,15 +995,41 @@ run_with_heartbeat() {
   ) &
   hb_pid=$!
 
-  wait "$pid"
-  rc=$?
-  kill "$hb_pid" 2>/dev/null || true
-  wait "$hb_pid" 2>/dev/null || true
+  # A sudo command can outlive the watchdog. Check both jobs before waiting
+  # on the command so a timeout can return even if sudo is still running.
+  if [ -n "$timeout" ]; then
+    while step_process_alive "$pid" "$direct_sudo" && kill -0 "$hb_pid" 2>/dev/null; do sleep 0.5; done
+    elapsed=$(( $(date +%s) - start_ts ))
+    if ! kill -0 "$hb_pid" 2>/dev/null || [ "$elapsed" -ge "$timeout" ]; then
+      wait "$hb_pid" 2>/dev/null || hb_rc=$?
+      hb_waited=1
+    fi
+  fi
+  if [ "$hb_rc" -eq 124 ]; then
+    wait_for_sudo_step "$pid" "$direct_sudo"
+    rc=124
+  else
+    wait "$pid"
+    rc=$?
+  fi
+  elapsed=$(( $(date +%s) - start_ts ))
+  if [ "$hb_waited" -eq 0 ]; then
+    if [ -z "$timeout" ] || [ "$rc" -eq 0 ] || [ "$elapsed" -lt "$timeout" ]; then
+      kill "$hb_pid" 2>/dev/null || true
+    fi
+    wait "$hb_pid" 2>/dev/null || true
+  fi
   trap - INT TERM HUP
   [ -z "$saved_traps" ] || eval "$saved_traps"
   if [ "${AIUP_INTERRUPTED:-0}" -eq 1 ]; then
     error "INTERRUPTED: $label ($(( $(date +%s) - start_ts ))s)"
     return 130
+  fi
+  if [ "$hb_rc" -eq 124 ] || { [ -n "$timeout" ] && [ "$rc" -ne 0 ] && [ "$elapsed" -ge "$timeout" ]; }; then
+    AIUP_STEP_TIMED_OUT=1
+    UPDATE_REPORT_NOTE="$label timed out after $(duration_words "$timeout")."
+    error "TIMED OUT: $label timed out after $(duration_words "$timeout")"
+    return 124
   fi
 
   if [ "$rc" -eq 0 ]; then
@@ -780,12 +1044,21 @@ run_with_heartbeat() {
 # signal to this shell (or subshell) so an outer trap still runs, and a shell
 # without one exits the way it would have without aiup's trap.
 run_with_heartbeat_interrupt() {
-  local sig="$1"
+  local sig="$1" sudo_pids=''
   AIUP_INTERRUPTED=1
-  kill -TERM "$pid" 2>/dev/null || true
-  kill "$hb_pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
-  wait "$hb_pid" 2>/dev/null || true
+  if [ -n "$hb_pid" ]; then kill "$hb_pid" 2>/dev/null || true; fi
+  if [ -n "$pid" ]; then
+    if [ "$direct_sudo" -eq 1 ]; then sudo_pids="$pid"
+    elif [ -n "$timeout" ]; then sudo_pids="$(process_tree_sudo_fronts "$pid")"; fi
+    if [ -n "$sudo_pids" ]; then
+      process_tree_stop "$pid" "$sudo_pids"
+      wait_for_sudo_step "$pid" "$direct_sudo"
+    else
+      kill -TERM "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  fi
+  if [ -n "$hb_pid" ]; then wait "$hb_pid" 2>/dev/null || true; fi
   trap - INT TERM HUP
   [ -z "$saved_traps" ] || eval "$saved_traps"
   sh -c 'kill -s "$1" "$PPID"' sh "$sig"
@@ -827,9 +1100,53 @@ run_vendor_installer() {
     error "The $name installer download from $url was empty"
     rc=1
   fi
-  [ "$rc" -ne 0 ] || run_with_heartbeat "$name installer" env ${env_vars[@]+"${env_vars[@]}"} "$interpreter" "$dir/install.sh" ${script_args[@]+"${script_args[@]}"} || rc=$?
+  [ "$rc" -ne 0 ] || run_step_with_timeout "$VENDOR_STEP_SECONDS" "$name installer" env ${env_vars[@]+"${env_vars[@]}"} "$interpreter" "$dir/install.sh" ${script_args[@]+"${script_args[@]}"} || rc=$?
   rm -rf "$dir"
   return "$rc"
+}
+
+# True when NEW is a higher version than OLD and both hold a number.
+version_moved_up() {
+  case "$1" in *[0-9]*) ;; *) return 1 ;; esac
+  case "$2" in *[0-9]*) ;; *) return 1 ;; esac
+  [ "$(version_is_greater "$2" "$1")" = yes ]
+}
+
+# Runs a vendor's own updater, with the vendor time limit, for a tool that
+# has an install script to fall back on. Sets AIUP_VENDOR_RESULT:
+#   ok        the updater worked.
+#   moved     it failed, but the installed version went up: the update counts
+#             as done, with the warning "NAME exited N after updating."
+#   fallback  it failed and there is a terminal: run the install script now.
+#   deferred  it failed and there is no terminal: the row is deferred, since
+#             an install script may need one. The caller returns 0.
+# Returns 1 (no fallback) when the updater timed out or was interrupted.
+# Usage: vendor_updater_with_fallback TOOL NAME LABEL CMD...
+vendor_updater_with_fallback() {
+  local tool="$1" name="$2" label="$3" before='' after='' rc=0
+  shift 3
+  AIUP_VENDOR_RESULT=failed
+  [ "$DRY_RUN" -eq 1 ] || before="$(version_of_tool "$tool" 2>/dev/null)"
+  run_step_with_timeout "$VENDOR_STEP_SECONDS" "$label" "$@" || rc=$?
+  if [ "$rc" -eq 0 ]; then AIUP_VENDOR_RESULT=ok; return 0; fi
+  [ "$AIUP_INTERRUPTED" -eq 0 ] && [ "$AIUP_STEP_TIMED_OUT" -eq 0 ] || return 1
+  hash_refresh
+  after="$(version_of_tool "$tool" 2>/dev/null)"
+  if version_moved_up "$before" "$after"; then
+    warn "$name exited $rc after updating."
+    UPDATE_REPORT_WARNING=1
+    AIUP_VENDOR_RESULT=moved
+    return 0
+  fi
+  if [ "$AIUP_LANE" != 1 ] && { [ "${AIUP_KEEP_UI:-0}" = 1 ] || tty_usable; }; then
+    AIUP_VENDOR_RESULT=fallback
+    return 0
+  fi
+  info "$name updater exited $rc; the install script runs only in a terminal"
+  update_status_set deferred
+  UPDATE_REPORT_NOTE="Run aiup only $tool in a terminal."
+  AIUP_VENDOR_RESULT=deferred
+  return 0
 }
 
 which_all_unique_list() {
@@ -2132,7 +2449,7 @@ catalog_category() {
           fi
           ;;
         __cat:*) printf '%s\n' "${1#__cat:}" ;;
-        di:*) printf 'detected\n' ;;
+        di:*|usr:*|mas:*) printf 'detected\n' ;;
         *) printf 'coding-agents\n' ;;
       esac
       ;;
@@ -2285,7 +2602,12 @@ catalog_lifecycle_note() {
 }
 
 catalog_kind() {
-  case "$1" in bf:*) printf "brew-formula\n"; return ;; bc:*) printf "brew-cask\n"; return ;; esac
+  case "$1" in
+    bf:*) printf "brew-formula\n"; return ;;
+    bc:*) printf "brew-cask\n"; return ;;
+    usr:*) printf "recipe\n"; return ;;
+    mas:*) printf "mas\n"; return ;;
+  esac
   local manifest_kind
   case "$AIUP_CHANNEL_MAP" in
     *"|$1="*) manifest_kind="${AIUP_CHANNEL_MAP#*|$1=}"; printf '%s\n' "${manifest_kind%%=*}"; return 0 ;;
@@ -4574,6 +4896,20 @@ version_of_tool() {
     version="$(awk -F '\t' -v tool="$tool" '$1==tool {print $2; exit}' "$AIUP_CAPTURE_FIXTURE_DIR/versions.tsv")"
     [ -n "$version" ] && { printf '%s\n' "$version"; return 0; }
   fi
+  case "$tool" in
+    usr:*)
+      if recipe_present "$tool"; then
+        version="$(recipe_installed_version "$tool")"
+        printf '%s\n' "${version:-unknown}"
+      else
+        printf 'not installed\n'
+      fi
+      return 0 ;;
+    mas:*)
+      version="$(mas_app_version "$tool")"
+      printf '%s\n' "${version:-not installed}"
+      return 0 ;;
+  esac
   ensure_system_npm_prefix
   if [ "$tool" = 'npm' ]; then
     if command_exists npm; then
@@ -4861,7 +5197,7 @@ live_source_spec() {
     # The v2 installer downloads the native build of this npm release.
     opencode) printf 'npm\t@opencode/cli\n' ;;
     aider) printf 'pypi\taider-chat\n' ;;
-    bf:*|bc:*|goose|screenpipe) return 1 ;;
+    bf:*|bc:*|usr:*|mas:*|goose|screenpipe) return 1 ;;
     *)
       kind="$(catalog_kind "$tool")"
       case "$kind" in
@@ -5744,6 +6080,10 @@ brew_method() {
 }
 
 install_method_of() {
+  case "$1" in
+    usr:*) printf 'recipe\n'; return ;;
+    mas:*) printf 'mas\n'; return ;;
+  esac
   channel_overridden "$1" && { generic_method "$1"; return; }
   case "$1" in
     brew) brew_method ;;
@@ -5827,7 +6167,12 @@ preferred_method_of() {
 }
 
 tool_is_present() {
-  case "$1" in bf:*) brew_formula_installed "${1#bf:}"; return ;; bc:*) brew_cask_installed "${1#bc:}"; return ;; esac
+  case "$1" in
+    bf:*) brew_formula_installed "${1#bf:}"; return ;;
+    bc:*) brew_cask_installed "${1#bc:}"; return ;;
+    usr:*) recipe_present "$1"; return ;;
+    mas:*) mas_app_present "$1"; return ;;
+  esac
   local tool="$1"
   local bin cmd expected
   bin="$(binary_of_tool "$tool")"
@@ -7731,10 +8076,13 @@ update_claude() {
     fi
     run_vendor_installer "Claude Code" "$CLAUDE_INSTALL_URL" bash || return 1
   else
-    if ! run_with_heartbeat "claude update" claude update; then
-      warn "Claude native self-update failed; falling back to the native installer"
-      run_vendor_installer "Claude Code" "$CLAUDE_INSTALL_URL" bash || return 1
-    fi
+    vendor_updater_with_fallback claude "Claude Code" "claude update" claude update || return 1
+    case "$AIUP_VENDOR_RESULT" in
+      deferred) return 0 ;;
+      fallback)
+        warn "Claude native self-update failed; falling back to the native installer"
+        run_vendor_installer "Claude Code" "$CLAUDE_INSTALL_URL" bash || return 1 ;;
+    esac
   fi
 
   [ "$DRY_RUN" -eq 1 ] && return 0
@@ -7862,10 +8210,13 @@ update_opencode() {
   [ -n "$direct" ] && [ -x "$direct" ] && current="$("$direct" --version </dev/null 2>/dev/null | first_line)"
   case "$current" in
     2.*|v2.*)
-      if ! run_with_heartbeat "$direct upgrade" "$direct" upgrade; then
-        warn "OpenCode self-upgrade failed; running the official installer"
-        run_vendor_installer OpenCode "$OPENCODE_INSTALL_URL" bash || return 1
-      fi
+      vendor_updater_with_fallback opencode OpenCode "$direct upgrade" "$direct" upgrade || return 1
+      case "$AIUP_VENDOR_RESULT" in
+        deferred) return 0 ;;
+        fallback)
+          warn "OpenCode self-upgrade failed; running the official installer"
+          run_vendor_installer OpenCode "$OPENCODE_INSTALL_URL" bash || return 1 ;;
+      esac
       ;;
     *)
       # 1.x (or no working copy): the v2 installer replaces the 1.x binary.
@@ -7931,10 +8282,13 @@ update_hermes() {
   case "$method" in
     installer)
       info "Hermes installer path detected; using built-in self-update"
-      if ! run_with_heartbeat "hermes update" hermes update; then
-        warn "Hermes self-update failed; falling back to installer refresh"
-        run_vendor_installer Hermes "$HERMES_INSTALL_URL" bash -- "$HERMES_INSTALL_FLAG" || return 1
-      fi
+      vendor_updater_with_fallback hermes Hermes "hermes update" hermes update || return 1
+      case "$AIUP_VENDOR_RESULT" in
+        deferred) return 0 ;;
+        fallback)
+          warn "Hermes self-update failed; falling back to installer refresh"
+          run_vendor_installer Hermes "$HERMES_INSTALL_URL" bash -- "$HERMES_INSTALL_FLAG" || return 1 ;;
+      esac
       ;;
     *)
       warn "Installing Hermes via the official installer to $HERMES_HOME"
@@ -8015,7 +8369,7 @@ update_grok() {
     return 0
   fi
   info "Refreshing Grok via vendor self-update"
-  run_with_heartbeat "grok update" "$grok_bin" update || return 1
+  run_step_with_timeout "$VENDOR_STEP_SECONDS" "grok update" "$grok_bin" update || return 1
   [ "$DRY_RUN" -eq 1 ] && return 0
   hash_refresh
   if ! command_exists grok && [ ! -x "$HOME/.grok/bin/grok" ]; then
@@ -8460,7 +8814,7 @@ update_by_kind() {
       ;;
     curl-installer)
       if [ "$tool" = 'uv' ] && command_exists uv; then
-        run_with_heartbeat "uv self update" uv self update || return 1
+        run_step_with_timeout "$VENDOR_STEP_SECONDS" "uv self update" uv self update || return 1
         set_state_method uv installer
         return 0
       fi
@@ -8555,6 +8909,1454 @@ remove_by_kind() {
   return 0
 }
 
+# ----- Your own recipes ---------------------------------------------------------
+# recipes.conf in $STATE_DIR (beside preferences.json) describes tools the
+# catalog does not know. The rules are shared with the Python runtime
+# (runtime/aiup/catalog/recipes.py and docs/recipes.md): both read a file, its
+# digests and recipes-approved.json the same way. No recipe command goes
+# through a shell; each is a list of words whose first word is an absolute
+# path. The text helpers run under LC_ALL=C, so offsets are bytes, and
+# recipe_char_count gives characters where the rules count them.
+
+RECIPE_WS=$' \t'
+RECIPE_ID_CHARS='abcdefghijklmnopqrstuvwxyz0123456789'
+RECIPE_UPPER='ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+RECIPE_LOWER='abcdefghijklmnopqrstuvwxyz'
+RECIPE_WRAPPERS=' sh bash zsh dash ksh mksh fish csh tcsh busybox env sudo doas su pkexec runas cmd powershell pwsh osascript xargs nohup setsid nice timeout stdbuf '
+RECIPE_OFF_NOTE='Recipes are off. Turn them on with: aiup settings recipes on'
+RECIPE_NO_LATEST='this recipe has no latest command, so aiup cannot read versions yet'
+RECIPE_BAD_ID='Not a valid recipe ID: use 1 to 40 lowercase letters, digits and dashes, starting with a letter or digit.'
+RECIPE_REPEAT_RE='^\{([0-9]{1,3})(,([0-9]{1,3})?)?\}'
+# U+212A KELVIN SIGN, the one non-ASCII letter Python lowercases to ASCII (k).
+RECIPE_KELVIN=$'\342\204\252'
+# UTF-8 continuation bytes (\200-\277), and the lead byte and second bytes of
+# U+0080-U+009F (\302 then \200-\237). They are spelled out byte by byte so no
+# bracket range depends on the locale.
+RECIPE_C2=$'\302'
+RECIPE_CONT=''
+RECIPE_C1=''
+recipe_bytes_init() {
+  local n oct ch
+  for ((n = 128; n < 192; n++)); do
+    printf -v oct '%03o' "$n"
+    printf -v ch "\\$oct"
+    RECIPE_CONT="$RECIPE_CONT$ch"
+    [ "$n" -ge 160 ] || RECIPE_C1="$RECIPE_C1$ch"
+  done
+}
+recipe_bytes_init
+
+# The number of characters in TEXT, into AIUP_RECIPE_N.
+recipe_char_count() {
+  local t="${1//[$RECIPE_CONT]/}"
+  AIUP_RECIPE_N=${#t}
+}
+
+# True when TEXT holds a control character (C0, DEL or C1).
+recipe_has_control() {
+  case "$1" in *[[:cntrl:]]*|*${RECIPE_C2}[$RECIPE_C1]*) return 0 ;; esac
+  return 1
+}
+
+# The first N characters of TEXT, into AIUP_RECIPE_S.
+recipe_first_chars() {
+  local t="$1" max="$2" i=0 n=0
+  if [ "${#t}" -le "$max" ]; then AIUP_RECIPE_S="$t"; return 0; fi
+  while [ "$i" -lt "${#t}" ]; do
+    case "${t:i:1}" in
+      [$RECIPE_CONT]) ;;
+      *) [ "$n" -lt "$max" ] || break; n=$((n + 1)) ;;
+    esac
+    i=$((i + 1))
+  done
+  AIUP_RECIPE_S="${t:0:i}"
+}
+
+# TEXT as a message quotes it: each control character as ?, at most 60
+# characters. Into AIUP_RECIPE_S.
+recipe_shown() {
+  local t="${1//[[:cntrl:]]/?}"
+  t="${t//${RECIPE_C2}[$RECIPE_C1]/?}"
+  recipe_first_chars "$t" 60
+}
+
+# TEXT without trailing, leading or both spaces and tabs, into AIUP_RECIPE_S.
+recipe_rstrip() { AIUP_RECIPE_S="${1%"${1##*[!$RECIPE_WS]}"}"; }
+recipe_lstrip() { AIUP_RECIPE_S="${1#"${1%%[!$RECIPE_WS]*}"}"; }
+recipe_strip() { recipe_rstrip "$1"; recipe_lstrip "$AIUP_RECIPE_S"; }
+
+# TEXT padded with spaces to WIDTH characters, into AIUP_RECIPE_S.
+recipe_pad() {
+  local t="$1"
+  recipe_char_count "$t"
+  while [ "$AIUP_RECIPE_N" -lt "$2" ]; do t="$t "; AIUP_RECIPE_N=$((AIUP_RECIPE_N + 1)); done
+  AIUP_RECIPE_S="$t"
+}
+
+# 1 to 40 lowercase letters, digits and dashes, starting with a letter or digit.
+recipe_valid_id() {
+  [ "${#1}" -ge 1 ] && [ "${#1}" -le 40 ] || return 1
+  case "$1" in [!$RECIPE_ID_CHARS]*|*[!$RECIPE_ID_CHARS-]*) return 1 ;; esac
+  return 0
+}
+
+# The position of recipe ID in the AIUP_RECIPE_* arrays (the first one with
+# that ID), into AIUP_RECIPE_I.
+recipe_index() {
+  local i
+  AIUP_RECIPE_I=-1
+  [ -n "${AIUP_RECIPE_IDS[0]+x}" ] || return 1
+  for ((i = 0; i < ${#AIUP_RECIPE_IDS[@]}; i++)); do
+    [ "${AIUP_RECIPE_IDS[$i]}" != "$1" ] || { AIUP_RECIPE_I=$i; return 0; }
+  done
+  return 1
+}
+
+# The slot of a recipe key, into AIUP_RECIPE_I; false for an unknown key.
+recipe_key_index() {
+  case "$1" in
+    label) AIUP_RECIPE_I=0 ;;
+    os) AIUP_RECIPE_I=1 ;;
+    present) AIUP_RECIPE_I=2 ;;
+    version) AIUP_RECIPE_I=3 ;;
+    match) AIUP_RECIPE_I=4 ;;
+    latest) AIUP_RECIPE_I=5 ;;
+    latest-match) AIUP_RECIPE_I=6 ;;
+    update) AIUP_RECIPE_I=7 ;;
+    sudo) AIUP_RECIPE_I=8 ;;
+    timeout) AIUP_RECIPE_I=9 ;;
+    *) AIUP_RECIPE_I=-1; return 1 ;;
+  esac
+  return 0
+}
+
+# False when an os value names something other than linux, windows or macos.
+# AIUP_RECIPE_C is 1 when it names macos.
+recipe_os_list() {
+  local rest="$1," part
+  AIUP_RECIPE_C=0
+  while [ -n "$rest" ]; do
+    part="${rest%%,*}"
+    rest="${rest#*,}"
+    recipe_strip "$part"
+    case "$AIUP_RECIPE_S" in
+      linux|windows) ;;
+      macos) AIUP_RECIPE_C=1 ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
+}
+
+# True when PATH's program name is a shell or a wrapper. The name is the last
+# path part, lowercased, without one .exe, .cmd, .bat or .ps1; it goes into
+# AIUP_RECIPE_S.
+recipe_wrapper_name() {
+  local p="$1" name lower='' ch rest i
+  while :; do
+    case "$p" in
+      */) p="${p%/}" ;;
+      */.) p="${p%/.}" ;;
+      *) break ;;
+    esac
+  done
+  name="${p##*/}"
+  name="${name//$RECIPE_KELVIN/k}"
+  AIUP_RECIPE_S=''
+  # The longest wrapper name with a suffix (powershell.ps1) has 14 bytes.
+  [ "${#name}" -le 14 ] || return 1
+  for ((i = 0; i < ${#name}; i++)); do
+    ch="${name:i:1}"
+    case "$ch" in
+      [$RECIPE_UPPER]) rest="${RECIPE_UPPER%%"$ch"*}"; ch="${RECIPE_LOWER:${#rest}:1}" ;;
+    esac
+    lower="$lower$ch"
+  done
+  case "$lower" in *.exe|*.cmd|*.bat|*.ps1) lower="${lower%????}" ;; esac
+  AIUP_RECIPE_S="$lower"
+  case "$lower" in ''|*[!$RECIPE_LOWER]*) return 1 ;; esac
+  case "$RECIPE_WRAPPERS" in *" $lower "*) return 0 ;; esac
+  return 1
+}
+
+# Splits a command value into AIUP_RECIPE_WORDS. Spaces and tabs separate
+# words and a double quote starts or ends a quoted part; nothing else is
+# special. False with the reason in AIUP_RECIPE_WHY.
+recipe_split() {
+  local LC_ALL=C
+  local value="$1" i ch cur='' in_word=0 quoted=0 word
+  AIUP_RECIPE_WORDS=()
+  AIUP_RECIPE_WHY=''
+  for ((i = 0; i < ${#value}; i++)); do
+    ch="${value:i:1}"
+    if [ "$ch" = '"' ]; then
+      quoted=$((1 - quoted))
+      in_word=1
+      continue
+    fi
+    if [ "$quoted" -eq 0 ] && { [ "$ch" = ' ' ] || [ "$ch" = $'\t' ]; }; then
+      if [ "$in_word" -eq 1 ]; then AIUP_RECIPE_WORDS+=("$cur"); cur=''; in_word=0; fi
+      continue
+    fi
+    cur="$cur$ch"
+    in_word=1
+  done
+  [ "$quoted" -eq 0 ] || { AIUP_RECIPE_WHY='has a double quote that is not closed'; return 1; }
+  [ "$in_word" -eq 0 ] || AIUP_RECIPE_WORDS+=("$cur")
+  [ -n "${AIUP_RECIPE_WORDS[0]+x}" ] || { AIUP_RECIPE_WHY='is empty'; return 1; }
+  for word in "${AIUP_RECIPE_WORDS[@]}"; do
+    ! recipe_has_control "$word" || { AIUP_RECIPE_WHY='has a control character'; return 1; }
+  done
+  case "${AIUP_RECIPE_WORDS[0]}" in
+    /*) ;;
+    *) AIUP_RECIPE_WHY='must start with an absolute path to a program'; return 1 ;;
+  esac
+  if recipe_wrapper_name "${AIUP_RECIPE_WORDS[0]}"; then
+    AIUP_RECIPE_WHY="must not start with a shell or a wrapper such as $AIUP_RECIPE_S"
+    return 1
+  fi
+  return 0
+}
+
+# False with AIUP_RECIPE_WHY when PATH is not a file, or resolves to a shell or
+# a wrapper. Checked once the recipe's present path exists.
+recipe_program_ok() {
+  local LC_ALL=C
+  local path="$1" cur="$1" target hops=0
+  AIUP_RECIPE_WHY=''
+  [ -f "$path" ] || { AIUP_RECIPE_WHY="names a program that does not exist: $path"; return 1; }
+  # Only the last part's links can change the resolved program's name.
+  while [ -L "$cur" ] && [ "$hops" -lt 40 ]; do
+    target="$(readlink "$cur" 2>/dev/null)" || break
+    case "$target" in
+      /*) cur="$target" ;;
+      *) cur="${cur%/*}/$target" ;;
+    esac
+    hops=$((hops + 1))
+  done
+  if recipe_wrapper_name "$cur"; then
+    AIUP_RECIPE_WHY="names a link to a shell or a wrapper: $path"
+    return 1
+  fi
+  return 0
+}
+
+# The character at byte offset I of TEXT (a whole UTF-8 sequence) into
+# AIUP_RECIPE_C, and the offset after it into AIUP_RECIPE_I.
+recipe_char_at() {
+  local t="$1" i="$2" c
+  c="${t:i:1}"
+  i=$((i + 1))
+  while [ "$i" -lt "${#t}" ]; do
+    case "${t:i:1}" in
+      [$RECIPE_CONT]) c="$c${t:i:1}"; i=$((i + 1)) ;;
+      *) break ;;
+    esac
+  done
+  AIUP_RECIPE_C="$c"
+  AIUP_RECIPE_I=$i
+}
+
+# The offset of the ] that closes the bracket expression at START, into
+# AIUP_RECIPE_I (-1 when none does, or a \ or [ comes first).
+recipe_bracket_end() {
+  local p="$1" i=$(($2 + 1))
+  [ "${p:i:1}" != '^' ] || i=$((i + 1))
+  [ "${p:i:1}" != ']' ] || i=$((i + 1))
+  while [ "$i" -lt "${#p}" ]; do
+    case "${p:i:1}" in
+      ']') AIUP_RECIPE_I=$i; return 0 ;;
+      '\'|'[') AIUP_RECIPE_I=-1; return 1 ;;
+    esac
+    i=$((i + 1))
+  done
+  AIUP_RECIPE_I=-1
+  return 1
+}
+
+# Checks the bracket expression from START to END for ambiguous ranges and
+# set operators. Puts a backwards range's compile error in AIUP_RECIPE_S.
+recipe_bracket_ranges_ok() {
+  local p="$1" i=$(($2 + 1)) end="$3" this that at first
+  AIUP_RECIPE_S=''
+  [ "${p:i:1}" != '^' ] || i=$((i + 1))
+  first=$i
+  case "${p:i:$((end - i))}" in
+    *'&&'*|*'~~'*|*'||'*|*'--'*) return 1 ;;
+  esac
+  while [ "$i" -lt "$end" ]; do
+    at=$i
+    this="${p:i:1}"
+    i=$((i + 1))
+    if [ "$this" = '-' ]; then
+      if [ "$at" -eq "$first" ] || [ "$i" -eq "$end" ]; then continue; fi
+      return 1
+    fi
+    # A - just before the closing ] is a literal.
+    [ "${p:i:1}" = '-' ] && [ $((i + 1)) -lt "$end" ] || continue
+    that="${p:$((i + 1)):1}"
+    i=$((i + 2))
+    if [[ "$that" < "$this" ]] && [ -z "$AIUP_RECIPE_S" ]; then
+      AIUP_RECIPE_S="bad character range $this-$that at position $at"
+    fi
+  done
+  return 0
+}
+
+# True when a match or latest-match pattern stays inside the subset that means
+# the same in Python re and POSIX ERE; otherwise false with AIUP_RECIPE_WHY.
+recipe_pattern_ok() {
+  local LC_ALL=C
+  local p="$1" i=0 ch prev=start groups=0 depth=0 low high bad='' rc=0 ascii='^[ -~]*$'
+  AIUP_RECIPE_WHY=''
+  recipe_char_count "$p"
+  [ "$AIUP_RECIPE_N" -le 200 ] || { AIUP_RECIPE_WHY='is longer than 200 characters'; return 1; }
+  ! recipe_has_control "$p" || { AIUP_RECIPE_WHY='has a control character'; return 1; }
+  [[ $p =~ $ascii ]] || { AIUP_RECIPE_WHY='must use only ASCII characters'; return 1; }
+  case "$p" in *'|'*) AIUP_RECIPE_WHY='uses alternation, which is not allowed'; return 1 ;; esac
+  while [ "$i" -lt "${#p}" ]; do
+    ch="${p:i:1}"
+    case "$ch" in
+      '\')
+        [ $((i + 1)) -lt "${#p}" ] || { AIUP_RECIPE_WHY='ends with a backslash'; return 1; }
+        case "${p:$((i + 1)):1}" in
+          '.'|'-'|'+'|'('|')'|'['|']'|'\') ;;
+          *)
+            recipe_char_at "$p" $((i + 1))
+            AIUP_RECIPE_WHY="uses an escape that is not allowed: \\$AIUP_RECIPE_C"
+            return 1 ;;
+        esac
+        i=$((i + 2)); prev=atom ;;
+      '[')
+        recipe_bracket_end "$p" "$i" || { AIUP_RECIPE_WHY='has a bracket expression that is not allowed or not closed'; return 1; }
+        local end=$AIUP_RECIPE_I
+        recipe_bracket_ranges_ok "$p" "$i" "$end" || { AIUP_RECIPE_WHY='has a bracket expression that is not allowed or not closed'; return 1; }
+        [ -n "$bad" ] || bad="$AIUP_RECIPE_S"
+        i=$((end + 1)); prev=atom ;;
+      '(')
+        [ "${p:$((i + 1)):1}" != '?' ] || { AIUP_RECIPE_WHY='uses (? syntax, which is not allowed'; return 1; }
+        groups=$((groups + 1)); depth=$((depth + 1)); prev=open; i=$((i + 1)) ;;
+      ')')
+        [ "$depth" -gt 0 ] || { AIUP_RECIPE_WHY='has a ) without a ('; return 1; }
+        [ "$prev" != open ] || { AIUP_RECIPE_WHY='has an empty group'; return 1; }
+        depth=$((depth - 1)); prev=atom; i=$((i + 1)) ;;
+      '*'|'+'|'?')
+        [ "$prev" = atom ] || { AIUP_RECIPE_WHY="has a $ch that does not follow something to repeat"; return 1; }
+        prev=repeat; i=$((i + 1)) ;;
+      '{')
+        local rest="${p:i}"
+        [[ $rest =~ $RECIPE_REPEAT_RE ]] || { AIUP_RECIPE_WHY='has a { that is not a repeat count such as {2} or {1,3}'; return 1; }
+        [ "$prev" = atom ] || { AIUP_RECIPE_WHY='has a repeat count that does not follow something to repeat'; return 1; }
+        low=$((10#${BASH_REMATCH[1]}))
+        high="${BASH_REMATCH[3]:-}"
+        high=$((10#${high:-${BASH_REMATCH[1]}}))
+        if [ "$high" -gt 255 ] || [ "$low" -gt "$high" ]; then AIUP_RECIPE_WHY='has a repeat count outside 0 to 255'; return 1; fi
+        prev=repeat; i=$((i + ${#BASH_REMATCH[0]})) ;;
+      '^'|'$') prev=anchor; i=$((i + 1)) ;;
+      *) prev=atom; i=$((i + 1)) ;;
+    esac
+  done
+  [ "$depth" -eq 0 ] || { AIUP_RECIPE_WHY='has a ( without a )'; return 1; }
+  [ "$groups" -eq 1 ] || { AIUP_RECIPE_WHY='must have exactly one ( ) group'; return 1; }
+  [ -z "$bad" ] || { AIUP_RECIPE_WHY="is not a valid pattern: $bad"; return 1; }
+  [[ '' =~ $p ]] || rc=$?
+  [ "$rc" -ne 2 ] || { AIUP_RECIPE_WHY='is not a valid pattern: macOS cannot use it'; return 1; }
+  return 0
+}
+
+recipes_clear() {
+  AIUP_RECIPES_ERROR=''
+  AIUP_RECIPE_IDS=()
+  AIUP_RECIPE_LINE=()
+  AIUP_RECIPE_HERE=()
+  AIUP_RECIPE_REASON=()
+  AIUP_RECIPE_DIGESTS=()
+  AIUP_RECIPE_BLOCKS=()
+  AIUP_RECIPE_LABEL=()
+  AIUP_RECIPE_PRESENT=()
+  AIUP_RECIPE_VERSION=()
+  AIUP_RECIPE_MATCH=()
+  AIUP_RECIPE_LATEST=()
+  AIUP_RECIPE_LATEST_MATCH=()
+  AIUP_RECIPE_UPDATE=()
+  AIUP_RECIPE_SUDO=()
+  AIUP_RECIPE_TIMEOUT=()
+}
+
+# Usage: recipe_store ID LINE HERE REASON [LABEL PRESENT VERSION MATCH LATEST
+# LATEST-MATCH UPDATE SUDO TIMEOUT]. Adds one recipe to the arrays.
+recipe_store() {
+  AIUP_RECIPE_IDS+=("$1")
+  AIUP_RECIPE_LINE+=("$2")
+  AIUP_RECIPE_HERE+=("$3")
+  AIUP_RECIPE_REASON+=("$4")
+  AIUP_RECIPE_LABEL+=("${5:-}")
+  AIUP_RECIPE_PRESENT+=("${6:-}")
+  AIUP_RECIPE_VERSION+=("${7:-}")
+  AIUP_RECIPE_MATCH+=("${8:-}")
+  AIUP_RECIPE_LATEST+=("${9:-}")
+  AIUP_RECIPE_LATEST_MATCH+=("${10:-}")
+  AIUP_RECIPE_UPDATE+=("${11:-}")
+  AIUP_RECIPE_SUDO+=("${12:-0}")
+  AIUP_RECIPE_TIMEOUT+=("${13:-900}")
+}
+
+# Usage: recipe_build ID HEADER-LINE FIRST LAST
+# Reads one block (entries FIRST to LAST of recipes_parse's e_num and e_text,
+# FIRST being the header) and stores it with recipe_store, refused with the
+# first problem when it has one.
+recipe_build() {
+  local id="$1" number="$2" last="$4" j s key value reason first_error='' k n sudo=0 timeout=900
+  local -a vals=() at=()
+  for ((j = $3 + 1; j <= last; j++)); do
+    recipe_lstrip "${e_text[$j]}"
+    s="$AIUP_RECIPE_S"
+    key="${s%%[$RECIPE_WS]*}"
+    value=''
+    if [ "$key" != "$s" ]; then recipe_lstrip "${s#"$key"}"; value="$AIUP_RECIPE_S"; fi
+    # Every line is still read after a problem, so a later os line can mark
+    # the recipe as another system's.
+    reason=''
+    if ! recipe_key_index "$key"; then recipe_shown "$key"; reason="unknown key $AIUP_RECIPE_S"
+    elif [ -n "${at[$AIUP_RECIPE_I]:-}" ]; then reason="$key is set twice"
+    elif [ -z "$value" ]; then reason="$key needs a value"
+    else vals[$AIUP_RECIPE_I]="$value"; at[$AIUP_RECIPE_I]="${e_num[$j]}"
+    fi
+    [ -z "$reason" ] || [ -n "$first_error" ] || first_error="line ${e_num[$j]}: $reason"
+  done
+  if [ -n "${at[1]:-}" ]; then
+    if ! recipe_os_list "${vals[1]}"; then
+      recipe_store "$id" "$number" 1 "line ${at[1]}: os must list linux, windows or macos, separated by commas"
+      return 0
+    fi
+    [ "$AIUP_RECIPE_C" = 1 ] || { recipe_store "$id" "$number" 0 ''; return 0; }
+  fi
+  [ -z "$first_error" ] || { recipe_store "$id" "$number" 1 "$first_error"; return 0; }
+  for k in 0:label 1:os 2:present 3:version 4:match 7:update; do
+    [ -n "${at[${k%%:*}]:-}" ] || { recipe_store "$id" "$number" 1 "line $number: ${k#*:} is missing"; return 0; }
+  done
+  if [ -n "${at[5]:-}" ] && [ -z "${at[6]:-}" ]; then recipe_store "$id" "$number" 1 "line ${at[5]}: latest needs latest-match"; return 0; fi
+  if [ -n "${at[6]:-}" ] && [ -z "${at[5]:-}" ]; then recipe_store "$id" "$number" 1 "line ${at[6]}: latest-match needs latest"; return 0; fi
+  recipe_char_count "${vals[0]}"
+  if [ "$AIUP_RECIPE_N" -gt 60 ] || recipe_has_control "${vals[0]}"; then
+    recipe_store "$id" "$number" 1 "line ${at[0]}: label must be 1 to 60 printable characters"
+    return 0
+  fi
+  case "${vals[2]}" in /*) reason='' ;; *) reason=bad ;; esac
+  if [ -n "$reason" ] || recipe_has_control "${vals[2]}"; then
+    recipe_store "$id" "$number" 1 "line ${at[2]}: present must be an absolute path"
+    return 0
+  fi
+  for k in 3:version 5:latest 7:update; do
+    n="${k%%:*}"
+    [ -n "${at[$n]:-}" ] || continue
+    recipe_split "${vals[$n]}" || { recipe_store "$id" "$number" 1 "line ${at[$n]}: ${k#*:} $AIUP_RECIPE_WHY"; return 0; }
+  done
+  for k in 4:match 6:latest-match; do
+    n="${k%%:*}"
+    [ -n "${at[$n]:-}" ] || continue
+    recipe_pattern_ok "${vals[$n]}" || { recipe_store "$id" "$number" 1 "line ${at[$n]}: ${k#*:} $AIUP_RECIPE_WHY"; return 0; }
+  done
+  if [ -n "${at[8]:-}" ]; then
+    case "${vals[8]}" in
+      yes) sudo=1 ;;
+      no) ;;
+      *) recipe_store "$id" "$number" 1 "line ${at[8]}: sudo must be yes or no"; return 0 ;;
+    esac
+  fi
+  if [ -n "${at[9]:-}" ]; then
+    case "${vals[9]}" in
+      [0-9]|[0-9][0-9]|[0-9][0-9][0-9]|[0-9][0-9][0-9][0-9]) timeout=$((10#${vals[9]})) ;;
+      *) timeout=0 ;;
+    esac
+    if [ "$timeout" -lt 1 ] || [ "$timeout" -gt 3600 ]; then
+      recipe_store "$id" "$number" 1 "line ${at[9]}: timeout must be a number of seconds from 1 to 3600"
+      return 0
+    fi
+  fi
+  if [ -e "${vals[2]}" ]; then
+    for k in 3:version 5:latest 7:update; do
+      n="${k%%:*}"
+      [ -n "${at[$n]:-}" ] || continue
+      recipe_split "${vals[$n]}"
+      recipe_program_ok "${AIUP_RECIPE_WORDS[0]}" || { recipe_store "$id" "$number" 1 "line ${at[$n]}: ${k#*:} $AIUP_RECIPE_WHY"; return 0; }
+    done
+  fi
+  recipe_store "$id" "$number" 1 '' "${vals[0]}" "${vals[2]}" "${vals[3]}" "${vals[4]}" \
+    "${vals[5]:-}" "${vals[6]:-}" "${vals[7]}" "$sudo" "$timeout"
+}
+
+# Parses TEXT (recipes.conf, already known to be UTF-8) into the AIUP_RECIPE_*
+# arrays. Returns 2 with AIUP_RECIPE_WHY when the whole file is refused.
+recipes_parse() {
+  local text="$1" nl=$'\n' raw line number=0 entries=0 id b j k last blk seen='|' dups='|' digest
+  local -a e_num=() e_text=() b_id=() b_line=() b_first=()
+  recipes_clear
+  AIUP_RECIPE_WHY=''
+  while IFS= read -r raw || [ -n "$raw" ]; do
+    number=$((number + 1))
+    if [ "${#raw}" -gt 1024 ]; then
+      recipe_char_count "$raw"
+      [ "$AIUP_RECIPE_N" -le 1024 ] || { AIUP_RECIPE_WHY="line $number is longer than 1024 characters"; return 2; }
+    fi
+    recipe_rstrip "$raw"
+    line="$AIUP_RECIPE_S"
+    recipe_lstrip "$line"
+    case "$AIUP_RECIPE_S" in ''|'#'*) continue ;; esac
+    case "$AIUP_RECIPE_S" in
+      '['*']')
+        id="${AIUP_RECIPE_S:1:${#AIUP_RECIPE_S}-2}"
+        if ! recipe_valid_id "$id"; then
+          recipe_shown "$id"
+          AIUP_RECIPE_WHY="line $number: [$AIUP_RECIPE_S] is not a valid recipe ID"
+          return 2
+        fi
+        b_id+=("$id")
+        b_line+=("$number")
+        b_first+=("$entries")
+        e_num+=("$number")
+        e_text+=("$line")
+        entries=$((entries + 1))
+        [ "${#b_id[@]}" -le 100 ] || { AIUP_RECIPE_WHY='it holds more than 100 recipes'; return 2; }
+        case "$seen" in *"|$id|"*) dups="$dups$id|" ;; *) seen="$seen$id|" ;; esac
+        continue ;;
+    esac
+    [ -n "${b_id[0]+x}" ] || { AIUP_RECIPE_WHY="line $number comes before the first [ID] header"; return 2; }
+    e_num+=("$number")
+    e_text+=("$line")
+    entries=$((entries + 1))
+  done < <(printf '%s' "$text")
+  [ -n "${b_id[0]+x}" ] || return 0
+  for ((b = 0; b < ${#b_id[@]}; b++)); do
+    j="${b_first[$b]}"
+    if [ $((b + 1)) -lt "${#b_id[@]}" ]; then last=$((b_first[b + 1] - 1)); else last=$((entries - 1)); fi
+    # The digest covers the header and the key lines, trimmed, one per line.
+    blk=''
+    for ((k = j; k <= last; k++)); do blk="$blk${e_text[$k]}$nl"; done
+    id="${b_id[$b]}"
+    case "$dups" in
+      *"|$id|"*) recipe_store "$id" "${b_line[$b]}" 1 "line ${b_line[$b]}: the ID $id is used more than once" ;;
+      *) recipe_build "$id" "${b_line[$b]}" "$j" "$last" ;;
+    esac
+    digest=''
+    if [ "${AIUP_RECIPE_HERE[$b]}" = 1 ] && [ -z "${AIUP_RECIPE_REASON[$b]}" ]; then
+      digest="$(printf '%s' "$blk" | shasum -a 256 2>/dev/null | awk '{print $1}')"
+    fi
+    AIUP_RECIPE_BLOCKS+=("$blk")
+    AIUP_RECIPE_DIGESTS+=("$digest")
+  done
+  return 0
+}
+
+# Opens the user-owned recipe folder once, then reads or replaces basenames
+# relative to it. Only a missing file starts with an empty approvals map.
+recipe_file() {
+  python3 - "$@" <<'PYRECIPEFILE'
+import json, os, re, stat, sys, unicodedata, uuid
+
+action, path, *args = sys.argv[1:]
+folder, name = os.path.split(path)
+folder = folder.rstrip("/") or ("/" if path.startswith("/") else ".")
+LIMIT = 64 * 1024
+ID = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+DIGEST = re.compile(r"[0-9a-f]{64}")
+SCHEMA = "aiup-recipes-approved-v1"
+
+class Refused(Exception):
+    pass
+
+def identity(info):
+    return info.st_dev, info.st_ino
+
+def check_folder(info):
+    if stat.S_ISLNK(info.st_mode):
+        raise Refused("its folder is a symbolic link")
+    if not stat.S_ISDIR(info.st_mode):
+        raise Refused("its folder is not a directory")
+    if info.st_uid != os.getuid():
+        raise Refused("its folder is not owned by you")
+    if info.st_mode & 0o022:
+        raise Refused("other users can change its folder; fix it with chmod go-w")
+
+def check_file(info):
+    if stat.S_ISLNK(info.st_mode):
+        raise Refused("it is a symbolic link")
+    if not stat.S_ISREG(info.st_mode):
+        raise Refused("it is not a regular file")
+    if info.st_size > LIMIT:
+        raise Refused("it is larger than 64 KiB")
+    if info.st_uid != os.getuid():
+        raise Refused("it is not owned by you")
+    if info.st_mode & 0o022:
+        raise Refused("other users can change it; fix it with chmod go-w")
+
+def file_info(directory):
+    try:
+        info = os.lstat(name, dir_fd=directory)
+    except FileNotFoundError:
+        return None
+    check_file(info)
+    return info
+
+def read_file(directory, info):
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                           dir_fd=directory), "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if identity(opened) != identity(info):
+            raise Refused("it changed while it was read")
+        check_file(opened)
+        data = handle.read(LIMIT + 1)
+    if len(data) > LIMIT:
+        raise Refused("it is larger than 64 KiB")
+    return data
+
+def recipe_text(data):
+    if b"\x00" in data:
+        raise Refused("it is not UTF-8 text")
+    try:
+        text = data.decode("utf-8-sig").replace("\r\n", "\n")
+    except UnicodeDecodeError:
+        raise Refused("it is not UTF-8 text")
+    for number, line in enumerate(text.split("\n"), 1):
+        if not line.isascii() and any(unicodedata.category(char) == "Cf" or char in "\u2028\u2029" for char in line):
+            raise Refused("line {} has hidden or direction-changing characters".format(number))
+    return text.encode("utf-8")
+
+def approvals(data):
+    try:
+        parsed = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise Refused("it is not a valid approvals file")
+    if not isinstance(parsed, dict) or parsed.get("schema") != SCHEMA or not isinstance(parsed.get("approved"), dict):
+        raise Refused("it is not a valid approvals file")
+    return {key: value for key, value in parsed["approved"].items()
+            if ID.fullmatch(key) and isinstance(value, str) and DIGEST.fullmatch(value)}
+
+def stamp(info):
+    if info is not None:
+        return identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+def replace_file(directory, data, original):
+    if len(data) > LIMIT:
+        raise Refused("it would be larger than 64 KiB")
+    temp = "." + name + "." + uuid.uuid4().hex + ".next"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        current_folder = os.lstat(folder)
+        check_folder(current_folder)
+        if identity(current_folder) != identity(os.fstat(directory)) or stamp(file_info(directory)) != stamp(original):
+            raise Refused("it changed while it was read")
+        os.replace(temp, name, src_dir_fd=directory, dst_dir_fd=directory)
+    finally:
+        try:
+            os.unlink(temp, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+
+def run():
+    try:
+        expected_folder = os.lstat(folder)
+    except FileNotFoundError:
+        if action in ("read", "approvals"):
+            return 1
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        expected_folder = os.lstat(folder)
+    check_folder(expected_folder)
+    directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        opened_folder = os.fstat(directory)
+        check_folder(opened_folder)
+        if identity(opened_folder) != identity(expected_folder):
+            raise Refused("its folder changed while it was opened")
+        info = file_info(directory)
+        data = read_file(directory, info) if info is not None else None
+        if action == "read":
+            if data is None:
+                return 1
+            # Keep trailing newlines through Bash command substitution.
+            sys.stdout.buffer.write(recipe_text(data) + b"x")
+        elif action == "append":
+            with os.fdopen(3, "rb") as handle:
+                before, block = handle.read(2 * LIMIT + 1).split(b"\x00", 1)
+            expected = None if args[0] == "1" else before
+            if (None if data is None else recipe_text(data)) != expected:
+                raise Refused("it changed while it was read")
+            data = data or b""
+            if not before:
+                block = block.lstrip(b"\n")
+            elif not data.endswith(b"\n"):
+                data += b"\n"
+            replace_file(directory, data + block, info)
+        else:
+            approved = {} if data is None else approvals(data)
+            if action == "approvals":
+                for key, value in sorted(approved.items()):
+                    print(key + "\t" + value)
+            else:
+                key, digest = args
+                if not ID.fullmatch(key) or not DIGEST.fullmatch(digest):
+                    raise Refused("the approval is invalid")
+                approved[key] = digest
+                doc = {"schema": SCHEMA, "approved": dict(sorted(approved.items()))}
+                replace_file(directory, (json.dumps(doc, indent=2) + "\n").encode("utf-8"), info)
+    finally:
+        os.close(directory)
+    return 0
+
+try:
+    sys.exit(run())
+except Refused as exc:
+    print(exc)
+except OSError as exc:
+    print("it could not be accessed: " + (exc.strerror or type(exc).__name__))
+sys.exit(2)
+PYRECIPEFILE
+}
+
+# Reads a recipe file under the file rules: 1 when it does not exist, 2 with
+# AIUP_RECIPE_WHY when it is refused, 0 with its text in AIUP_RECIPE_S.
+recipe_file_read() {
+  local raw rc=0
+  AIUP_RECIPE_S=''
+  AIUP_RECIPE_WHY=''
+  command_exists python3 || { AIUP_RECIPE_WHY='recipes require python3'; return 2; }
+  raw="$(recipe_file read "$1")" || rc=$?
+  case "$rc" in
+    0) AIUP_RECIPE_S="${raw%x}"; return 0 ;;
+    1) return 1 ;;
+    *) AIUP_RECIPE_WHY="${raw:-it could not be read}"; return 2 ;;
+  esac
+}
+
+# Reads recipes.conf and the approvals into this shell. A refused file leaves
+# no recipes and its message in AIUP_RECIPES_ERROR.
+recipes_load() {
+  local LC_ALL=C
+  local path="$STATE_DIR/recipes.conf" rc=0
+  recipes_clear
+  AIUP_RECIPES_APPROVED='|'
+  recipe_file_read "$path" || rc=$?
+  if [ "$rc" -eq 0 ]; then recipes_parse "$AIUP_RECIPE_S" || rc=2; fi
+  if [ "$rc" -eq 2 ]; then
+    recipes_clear
+    AIUP_RECIPES_ERROR="Recipe file not used: $AIUP_RECIPE_WHY ($path)."
+  fi
+  [ -z "${AIUP_RECIPE_IDS[0]+x}" ] || recipe_approvals_ready
+}
+
+# True when aiup settings recipes is on. The file is read only then, once per
+# run (preferences that cannot be read count as off).
+recipes_ready() {
+  if [ "$AIUP_RECIPES_READY" -eq 0 ]; then
+    local setting
+    setting="$(preferences setting recipes 2>/dev/null)" || setting=off
+    AIUP_RECIPES_ON=0
+    [ "$setting" != on ] || AIUP_RECIPES_ON=1
+    if [ "$AIUP_RECIPES_ON" -eq 1 ]; then recipes_load; else recipes_clear; fi
+    AIUP_RECIPES_READY=1
+  fi
+  [ "$AIUP_RECIPES_ON" -eq 1 ]
+}
+
+# For aiup recipe: reads the file whether recipes are on or off.
+recipes_load_for_command() {
+  local setting
+  command_exists python3 || { recipe_fail 'Recipes require python3.'; return 1; }
+  setting="$(preferences setting recipes)" || return 1
+  AIUP_RECIPES_ON=0
+  [ "$setting" != on ] || AIUP_RECIPES_ON=1
+  recipes_load
+  AIUP_RECIPES_READY=1
+}
+
+# Fills AIUP_RECIPES_APPROVED (|ID=DIGEST|...) from recipes-approved.json.
+recipe_approvals_ready() {
+  local key digest approvals
+  AIUP_RECIPES_APPROVED='|'
+  approvals="$(recipe_file approvals "$STATE_DIR/recipes-approved.json" 2>/dev/null)" || return 0
+  while IFS=$'\t' read -r key digest; do
+    [ -n "$key" ] && [ -n "$digest" ] || continue
+    AIUP_RECIPES_APPROVED="$AIUP_RECIPES_APPROVED$key=$digest|"
+  done <<< "$approvals"
+}
+
+# The approved digest for recipe ID, or "", into AIUP_RECIPE_S.
+recipe_known_digest() {
+  case "$AIUP_RECIPES_APPROVED" in
+    *"|$1="*) AIUP_RECIPE_S="${AIUP_RECIPES_APPROVED#*|$1=}"; AIUP_RECIPE_S="${AIUP_RECIPE_S%%|*}" ;;
+    *) AIUP_RECIPE_S='' ;;
+  esac
+}
+
+# True when recipe I's digest is the approved one.
+recipe_is_approved() {
+  recipe_known_digest "${AIUP_RECIPE_IDS[$1]}"
+  [ -n "${AIUP_RECIPE_DIGESTS[$1]}" ] && [ "$AIUP_RECIPE_S" = "${AIUP_RECIPE_DIGESTS[$1]}" ]
+}
+
+# other OS, error: REASON, approved, changed or new, into AIUP_RECIPE_S.
+recipe_status() {
+  if [ "${AIUP_RECIPE_HERE[$1]}" != 1 ]; then AIUP_RECIPE_S='other OS'; return 0; fi
+  if [ -n "${AIUP_RECIPE_REASON[$1]}" ]; then AIUP_RECIPE_S="error: ${AIUP_RECIPE_REASON[$1]}"; return 0; fi
+  recipe_known_digest "${AIUP_RECIPE_IDS[$1]}"
+  if [ -n "$AIUP_RECIPE_S" ] && [ "$AIUP_RECIPE_S" = "${AIUP_RECIPE_DIGESTS[$1]}" ]; then AIUP_RECIPE_S=approved
+  elif [ -n "$AIUP_RECIPE_S" ]; then AIUP_RECIPE_S=changed
+  else AIUP_RECIPE_S=new; fi
+}
+
+# Records recipe I's digest in recipes-approved.json and in this run.
+recipe_approve() {
+  local id="${AIUP_RECIPE_IDS[$1]}" digest="${AIUP_RECIPE_DIGESTS[$1]}" file="$STATE_DIR/recipes-approved.json" why
+  if ! why="$(recipe_file approve "$file" "$id" "$digest" 2>/dev/null)"; then
+    printf 'aiup: The approval for %s could not be saved in %s: %s.\n' "$id" "$file" "${why:-the file could not be written}" >&2
+    return 1
+  fi
+  recipe_known_digest "$id"
+  [ -z "$AIUP_RECIPE_S" ] || AIUP_RECIPES_APPROVED="${AIUP_RECIPES_APPROVED/|$id=$AIUP_RECIPE_S|/|}"
+  AIUP_RECIPES_APPROVED="$AIUP_RECIPES_APPROVED$id=$digest|"
+}
+
+# Shows recipe I's block in the terminal and asks once per run. 0 when the
+# answer is yes and the approval is saved, 1 for no, 2 when it could not be
+# saved.
+recipe_ask() {
+  local i="$1" id="${AIUP_RECIPE_IDS[$1]}" kind=New line answer=''
+  case "$AIUP_RECIPES_ASKED" in *"|$id|"*) recipe_is_approved "$i"; return $? ;; esac
+  AIUP_RECIPES_ASKED="$AIUP_RECIPES_ASKED$id|"
+  recipe_known_digest "$id"
+  [ -z "$AIUP_RECIPE_S" ] || kind=Changed
+  {
+    printf '\n  %s recipe %s in %s:\n' "$kind" "$id" "$STATE_DIR/recipes.conf"
+    while IFS= read -r line; do printf '    %s\n' "$line"; done < <(printf '%s' "${AIUP_RECIPE_BLOCKS[$i]}")
+    printf '  Run this recipe? [y/N] '
+  } 2>/dev/null > /dev/tty || return 1
+  { IFS= read -r answer < /dev/tty; } 2>/dev/null || { answer=''; printf '\n' 2>/dev/null > /dev/tty || true; }
+  answer="${answer#"${answer%%[![:space:]]*}"}"
+  answer="${answer%"${answer##*[![:space:]]}"}"
+  case "$answer" in [yY]|[yY][eE][sS]) ;; *) return 1 ;; esac
+  recipe_approve "$i" || return 2
+  return 0
+}
+
+# Before a plain run, aiup only or aiup check: asks about each new or changed
+# recipe among TOOLS, in a terminal and outside a dry run. Excluded and held
+# recipes are not asked about; the others wait for aiup recipe approve.
+recipes_prepare() {
+  local tool i policy
+  [ "$AIUP_RECIPES_ASK" -eq 1 ] && [ "$DRY_RUN" -eq 0 ] && [ "$AIUP_LANE" != 1 ] && [ "$AIUP_CHECK_SILENT" != 1 ] || return 0
+  for tool in "$@"; do
+    case "$tool" in usr:*) ;; *) continue ;; esac
+    recipe_runnable "$tool" || continue
+    i=$AIUP_RECIPE_I
+    ! recipe_is_approved "$i" || continue
+    policy="$(policy_reason "$tool" 2>/dev/null)" && [ -z "$policy" ] || continue
+    tty_usable || return 0
+    recipe_ask "$i" || true
+  done
+}
+
+# Says once per run, on stderr, that the file or some recipes were refused.
+recipes_report_problems() {
+  local i
+  [ "$AIUP_RECIPES_REPORTED" -eq 0 ] || return 0
+  recipes_ready || return 0
+  AIUP_RECIPES_REPORTED=1
+  if [ -n "$AIUP_RECIPES_ERROR" ]; then printf 'aiup: %s\n' "$AIUP_RECIPES_ERROR" >&2; return 0; fi
+  [ -n "${AIUP_RECIPE_IDS[0]+x}" ] || return 0
+  for ((i = 0; i < ${#AIUP_RECIPE_IDS[@]}; i++)); do
+    [ "${AIUP_RECIPE_HERE[$i]}" = 1 ] && [ -n "${AIUP_RECIPE_REASON[$i]}" ] || continue
+    printf 'aiup: recipe %s refused: %s\n' "${AIUP_RECIPE_IDS[$i]}" "${AIUP_RECIPE_REASON[$i]}" >&2
+  done
+}
+
+# True when usr:ID is a recipe for this Mac, on, free of errors and its
+# present path exists (approved or not). Its position goes into AIUP_RECIPE_I.
+recipe_runnable() {
+  local id="${1#usr:}"
+  recipes_ready || return 1
+  [ -z "$AIUP_RECIPES_ERROR" ] || return 1
+  recipe_valid_id "$id" && recipe_index "$id" || return 1
+  [ "${AIUP_RECIPE_HERE[$AIUP_RECIPE_I]}" = 1 ] && [ -z "${AIUP_RECIPE_REASON[$AIUP_RECIPE_I]}" ] || return 1
+  [ -e "${AIUP_RECIPE_PRESENT[$AIUP_RECIPE_I]}" ]
+}
+
+recipe_present() { recipe_runnable "$1"; }
+
+# usr:ID for each recipe that applies here and whose tool is present, for a
+# plain run (after the catalog and Homebrew packages).
+recipes_installed_ids() {
+  local i
+  recipes_ready || return 0
+  [ -z "$AIUP_RECIPES_ERROR" ] || return 0
+  [ -n "${AIUP_RECIPE_IDS[0]+x}" ] || return 0
+  for ((i = 0; i < ${#AIUP_RECIPE_IDS[@]}; i++)); do
+    [ "${AIUP_RECIPE_HERE[$i]}" = 1 ] && [ -z "${AIUP_RECIPE_REASON[$i]}" ] && [ -e "${AIUP_RECIPE_PRESENT[$i]}" ] || continue
+    printf 'usr:%s\n' "${AIUP_RECIPE_IDS[$i]}"
+  done
+}
+
+# The label of usr:ID, or nothing.
+recipe_label_of() {
+  recipes_ready || return 0
+  recipe_index "${1#usr:}" || return 0
+  printf '%s\n' "${AIUP_RECIPE_LABEL[$AIUP_RECIPE_I]}"
+}
+
+# Usage: recipe_read_version COMMAND PATTERN
+# Runs a version or latest command as a read: stdin closed, in the home
+# folder, at most 30 seconds, the first 64 KiB of its stdout and of its
+# stderr. Prints group 1 of the first output line that matches PATTERN,
+# cleaned, redacted and cut to 100 characters; prints nothing otherwise.
+recipe_read_version() {
+  local pattern="$2" dir pid watch out err
+  recipe_split "$1" || return 0
+  [ -x "${AIUP_RECIPE_WORDS[0]}" ] || return 0
+  dir="$(mktemp -d "$STATE_DIR/.recipe-read.XXXXXX" 2>/dev/null)" || return 0
+  chmod 700 "$dir" || { rm -rf "$dir"; return 0; }
+  (
+    cd "$HOME" 2>/dev/null || cd / || exit 1
+    { { "${AIUP_RECIPE_WORDS[@]}" 2>&1 1>&3 3>&- | head -c 65536 > "$dir/err" 3>&-; } 3>&1 | head -c 65536 > "$dir/out"; } < /dev/null
+  ) > /dev/null 2>&1 6>&- 7>&- &
+  pid=$!
+  ( sleep 30; process_tree_stop "$pid" ) > /dev/null 2>&1 6>&- 7>&- &
+  watch=$!
+  wait "$pid" 2>/dev/null || true
+  kill "$watch" 2>/dev/null || true
+  wait "$watch" 2>/dev/null || true
+  out="$(tr -d '\000' < "$dir/out" 2>/dev/null; printf x)"
+  out="${out%x}"
+  err="$(tr -d '\000' < "$dir/err" 2>/dev/null; printf x)"
+  err="${err%x}"
+  rm -rf "$dir"
+  recipe_pick_version "$out" "$err" "$pattern"
+}
+
+# Usage: recipe_pick_version STDOUT STDERR PATTERN
+# The matching half of recipe_read_version, in the C locale (the command
+# itself runs in the user's locale).
+recipe_pick_version() {
+  local LC_ALL=C
+  local out="$1" pattern="$3" text line found='' nl=$'\n' crlf=$'\r\n'
+  text="$out"
+  if [ -n "$out" ]; then case "$out" in *"$nl") ;; *) text="$text$nl" ;; esac; fi
+  text="$text$2"
+  text="${text:0:65536}"
+  text="${text//$crlf/$nl}"
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ $line =~ $pattern ]]; then found="${BASH_REMATCH[1]:-}"; break; fi
+  done < <(printf '%s' "$text")
+  found="${found//[[:cntrl:]]/}"
+  found="${found//${RECIPE_C2}[$RECIPE_C1]/}"
+  recipe_strip "$found"
+  found="$AIUP_RECIPE_S"
+  [ -n "$found" ] || return 0
+  redact_text "$found"
+  recipe_first_chars "$AIUP_REDACTED" 100
+  printf '%s\n' "$AIUP_RECIPE_S"
+}
+
+# The installed version of usr:ID, read only when the recipe is approved.
+recipe_installed_version() {
+  local i
+  recipe_runnable "$1" || return 0
+  i=$AIUP_RECIPE_I
+  recipe_is_approved "$i" || return 0
+  recipe_read_version "${AIUP_RECIPE_VERSION[$i]}" "${AIUP_RECIPE_MATCH[$i]}"
+}
+
+# Decides whether usr:ID may run now. Sets AIUP_RECIPE_STOP to skipped,
+# failed or deferred with AIUP_RECIPE_STOP_NOTE when it may not, or to ""
+# with the recipe's position in AIUP_RECIPE_I.
+recipe_resolve() {
+  local tool="$1" id="${1#usr:}" i policy path="$STATE_DIR/recipes.conf"
+  AIUP_RECIPE_STOP=''
+  AIUP_RECIPE_STOP_NOTE=''
+  if ! recipes_ready; then AIUP_RECIPE_STOP=skipped; AIUP_RECIPE_STOP_NOTE="$RECIPE_OFF_NOTE"; return 0; fi
+  if [ -n "$AIUP_RECIPES_ERROR" ]; then AIUP_RECIPE_STOP=failed; AIUP_RECIPE_STOP_NOTE="$AIUP_RECIPES_ERROR"; return 0; fi
+  recipe_valid_id "$id" || id=''
+  if [ -z "$id" ] || ! recipe_index "$id"; then
+    AIUP_RECIPE_STOP=failed
+    AIUP_RECIPE_STOP_NOTE="No recipe named ${id:-$tool} in $path."
+    return 0
+  fi
+  i=$AIUP_RECIPE_I
+  if [ "${AIUP_RECIPE_HERE[$i]}" != 1 ]; then AIUP_RECIPE_STOP=skipped; AIUP_RECIPE_STOP_NOTE="Recipe $id is for another system."; return 0; fi
+  if [ -n "${AIUP_RECIPE_REASON[$i]}" ]; then AIUP_RECIPE_STOP=failed; AIUP_RECIPE_STOP_NOTE="Recipe $id refused: ${AIUP_RECIPE_REASON[$i]}"; return 0; fi
+  if [ ! -e "${AIUP_RECIPE_PRESENT[$i]}" ]; then
+    AIUP_RECIPE_STOP=skipped
+    AIUP_RECIPE_STOP_NOTE="Not installed: ${AIUP_RECIPE_PRESENT[$i]} was not found."
+    return 0
+  fi
+  if ! policy="$(policy_reason "$tool")"; then
+    AIUP_RECIPE_STOP=failed
+    AIUP_RECIPE_STOP_NOTE='Preferences could not be read; resolve before updating.'
+    return 0
+  fi
+  if [ -n "$policy" ]; then AIUP_RECIPE_STOP=skipped; AIUP_RECIPE_STOP_NOTE="$policy"; return 0; fi
+  if ! recipe_is_approved "$i"; then
+    AIUP_RECIPE_STOP=deferred
+    AIUP_RECIPE_STOP_NOTE="New or changed recipe: approve it with aiup recipe approve $id in a terminal."
+    return 0
+  fi
+  AIUP_RECIPE_I=$i
+}
+
+# Usage: recipe_exec_update none|tty|n WORD...
+# The update command, from the home folder; through sudo (on the terminal, or
+# sudo -n) when the recipe says sudo yes.
+recipe_exec_update() {
+  local how="$1"
+  shift
+  cd "$HOME" 2>/dev/null || cd / || return 1
+  case "$how" in
+    tty) exec /usr/bin/sudo -- "$@" < /dev/tty ;;
+    n) exec /usr/bin/sudo -n -- "$@" ;;
+    *) "$@" ;;
+  esac
+}
+
+# Recipes use the generic version order. Homebrew's same-version build
+# replacement rule does not apply to recipe versions.
+recipe_version_status() {
+  python3 -c "$AIUP_VERSION_PY"'
+import sys
+order = version_cmp(*sys.argv[1:])
+print("update" if order < 0 else "self-updated" if order > 0 else "current")
+' "$1" "$2"
+}
+
+# The update step for usr:ID in a run.
+recipe_run_update() {
+  local tool="$1" i latest installed status label how=none word rc=0
+  recipe_resolve "$tool"
+  if [ -n "$AIUP_RECIPE_STOP" ]; then
+    UPDATE_REPORT_NOTE="$AIUP_RECIPE_STOP_NOTE"
+    update_status_set "$AIUP_RECIPE_STOP"
+    info "$tool: $AIUP_RECIPE_STOP_NOTE"
+    if [ "$AIUP_RECIPE_STOP" = failed ]; then append_failure "$tool"; return 1; fi
+    result_record "$AIUP_RECIPE_STOP" "$tool"
+    return 0
+  fi
+  i=$AIUP_RECIPE_I
+  mutation_authoritative_preflight "$tool update" || return 1
+  info "========== TOOL START: $tool =========="
+  # With a latest command, skip an installed version that is current or newer.
+  if [ -n "${AIUP_RECIPE_LATEST[$i]}" ]; then
+    latest="$(recipe_read_version "${AIUP_RECIPE_LATEST[$i]}" "${AIUP_RECIPE_LATEST_MATCH[$i]}")"
+    if [ -n "$latest" ]; then
+      installed="$(recipe_read_version "${AIUP_RECIPE_VERSION[$i]}" "${AIUP_RECIPE_MATCH[$i]}")"
+      if [ -n "$installed" ]; then
+        status="$(recipe_version_status "$installed" "$latest")"
+        case "$status" in
+          self-updated)
+            UPDATE_REPORT_NOTE="Installed $installed is newer than $latest."
+            info "$tool: $UPDATE_REPORT_NOTE" ;;
+          current)
+            info "$tool is current ($installed)"
+            ;;
+        esac
+        case "$status" in
+          current|self-updated)
+            update_status_set "$status"
+            result_record "$status" "$tool"
+            info "========== TOOL DONE: $tool =========="
+            return 0 ;;
+        esac
+      fi
+    fi
+  fi
+  recipe_split "${AIUP_RECIPE_UPDATE[$i]}" || { UPDATE_REPORT_NOTE="Recipe ${tool#usr:} refused: $AIUP_RECIPE_WHY"; append_failure "$tool"; return 1; }
+  label=''
+  for word in "${AIUP_RECIPE_WORDS[@]}"; do label="${label:+$label }$word"; done
+  if [ "${AIUP_RECIPE_SUDO[$i]}" = 1 ] && [ "$EUID" -ne 0 ]; then
+    if [ "$AIUP_LANE" != 1 ] && tty_usable; then
+      how=tty
+    else
+      how=n
+      # Without a terminal sudo never asks; say so instead of failing.
+      if [ "$DRY_RUN" -eq 0 ] && ! /usr/bin/sudo -n true < /dev/null > /dev/null 2>&1; then
+        UPDATE_REPORT_NOTE='needs sudo; run aiup in a terminal'
+        update_status_set deferred
+        result_record deferred "$tool"
+        info "$tool: needs sudo; run aiup in a terminal"
+        return 0
+      fi
+    fi
+  fi
+  AIUP_LAST_UPDATE_STATUS=completed
+  run_step_with_timeout "${AIUP_RECIPE_TIMEOUT[$i]}" "$label" recipe_exec_update "$how" "${AIUP_RECIPE_WORDS[@]}" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    [ -n "${AIUP_RECIPE_LATEST[$i]}" ] || UPDATE_REPORT_NOTE='Ran its own updater.'
+    update_status_set completed
+    result_record completed "$tool"
+    info "========== TOOL DONE: $tool =========="
+    return 0
+  fi
+  [ "$AIUP_INTERRUPTED" -eq 0 ] || return 130
+  error "========== TOOL FAILED: $tool =========="
+  append_failure "$tool"
+  return 1
+}
+
+# aiup check for usr:ID: sets CHECK_STATUS, CHECK_AVAILABLE and CHECK_NOTE.
+recipe_check_status() {
+  local tool="$1" current="$2" i latest
+  CHECK_AVAILABLE="$current"
+  CHECK_NOTE=''
+  recipe_resolve "$tool"
+  if [ -n "$AIUP_RECIPE_STOP" ]; then CHECK_STATUS="$AIUP_RECIPE_STOP"; CHECK_NOTE="$AIUP_RECIPE_STOP_NOTE"; return 0; fi
+  i=$AIUP_RECIPE_I
+  if [ -z "${AIUP_RECIPE_LATEST[$i]}" ]; then CHECK_STATUS=unverified; CHECK_NOTE="$RECIPE_NO_LATEST"; return 0; fi
+  latest="$(recipe_read_version "${AIUP_RECIPE_LATEST[$i]}" "${AIUP_RECIPE_LATEST_MATCH[$i]}")"
+  if [ -z "$latest" ]; then CHECK_STATUS=unverified; CHECK_NOTE='the latest command gave no version'; return 0; fi
+  CHECK_AVAILABLE="$latest"
+  case "$current" in
+    ''|unknown) CHECK_STATUS=update ;;
+    *) CHECK_STATUS="$(recipe_version_status "$current" "$latest")" || CHECK_STATUS=unverified ;;
+  esac
+  [ "$CHECK_STATUS" != self-updated ] || CHECK_NOTE="Installed $current is newer than $latest."
+}
+
+# ----- aiup recipe ------------------------------------------------------------------
+
+recipe_off_line() {
+  [ "$AIUP_RECIPES_ON" -eq 1 ] || printf '%s\n' "$RECIPE_OFF_NOTE"
+}
+
+recipe_fail() {
+  printf 'aiup: %s\n' "$1" >&2
+  return 1
+}
+
+cmd_recipe() {
+  local sub="${1:-list}"
+  [ "$#" -eq 0 ] || shift
+  case "$sub:$#" in
+    list:0|path:0|add:1|approve:0|approve:1) ;;
+    *) usage_error 'expected: aiup recipe [list | add ID | approve [ID] | path]'; return 2 ;;
+  esac
+  case "$sub" in
+    path) printf '%s\n' "$STATE_DIR/recipes.conf" ;;
+    list) recipe_cmd_list ;;
+    add) recipe_cmd_add "$1" ;;
+    approve) recipe_cmd_approve "${1:-}" ;;
+  esac
+}
+
+recipe_cmd_list() {
+  local LC_ALL=C
+  local i id label state idw=2 lw=5
+  local -a labels=() states=()
+  recipes_load_for_command || return 1
+  printf 'Recipes file: %s\n' "$STATE_DIR/recipes.conf"
+  recipe_off_line
+  if [ -n "$AIUP_RECIPES_ERROR" ]; then printf '%s\n' "$AIUP_RECIPES_ERROR"; return 1; fi
+  if [ -z "${AIUP_RECIPE_IDS[0]+x}" ]; then printf 'No recipes yet. Add one with: aiup recipe add ID\n'; return 0; fi
+  for ((i = 0; i < ${#AIUP_RECIPE_IDS[@]}; i++)); do
+    id="${AIUP_RECIPE_IDS[$i]}"
+    label="${AIUP_RECIPE_LABEL[$i]//[[:cntrl:]]/}"
+    label="${label//${RECIPE_C2}[$RECIPE_C1]/}"
+    [ -n "$label" ] || label=-
+    recipe_status "$i"
+    state="$AIUP_RECIPE_S"
+    if [ "$AIUP_RECIPES_ON" -ne 1 ]; then case "$state" in new|changed|approved) state=off ;; esac; fi
+    state="${state//[[:cntrl:]]/}"
+    state="${state//${RECIPE_C2}[$RECIPE_C1]/}"
+    labels+=("$label")
+    states+=("$state")
+    [ "${#id}" -le "$idw" ] || idw=${#id}
+    recipe_char_count "$label"
+    [ "$AIUP_RECIPE_N" -le "$lw" ] || lw=$AIUP_RECIPE_N
+  done
+  printf '\n'
+  recipe_pad ID "$idw"; id="$AIUP_RECIPE_S"
+  recipe_pad LABEL "$lw"
+  printf '%s  %s  %s\n' "$id" "$AIUP_RECIPE_S" STATUS
+  for ((i = 0; i < ${#AIUP_RECIPE_IDS[@]}; i++)); do
+    recipe_pad "${AIUP_RECIPE_IDS[$i]}" "$idw"; id="$AIUP_RECIPE_S"
+    recipe_pad "${labels[$i]}" "$lw"
+    printf '%s  %s  %s\n' "$id" "$AIUP_RECIPE_S" "${states[$i]}"
+  done
+}
+
+# The template aiup recipe add appends: only the header, label and os are
+# live, so it never runs until it is edited and approved.
+recipe_template() {
+  printf -v AIUP_RECIPE_S '\n[%s]\nlabel    %s\nos       macos\n# Remove the # in front of each line you need, then run: aiup recipe approve %s\n# present  /usr/local/bin/example\n# version  /usr/local/bin/example --version\n# match    ([0-9][0-9.]*)\n# latest   /usr/local/bin/example --latest-version\n# latest-match ([0-9][0-9.]*)\n# update   /usr/local/bin/example --update\n# sudo     no\n# timeout  900\n' "$1" "$1" "$1"
+}
+
+recipe_cmd_add() {
+  local LC_ALL=C
+  local id="$1" path="$STATE_DIR/recipes.conf" text='' why rc=0
+  if [ "$DRY_RUN" -eq 1 ]; then
+    recipe_valid_id "$id" || { recipe_fail "$RECIPE_BAD_ID"; return 1; }
+    printf 'DRY-RUN: recipe add %s\n' "$id"
+    return 0
+  fi
+  recipe_valid_id "$id" || { recipe_fail "$RECIPE_BAD_ID"; return 1; }
+  recipes_load_for_command || return 1
+  recipe_file_read "$path" || rc=$?
+  case "$rc" in
+    0) text="$AIUP_RECIPE_S" ;;
+    1) text='' ;;
+    *) recipe_fail "Recipe file not used: $AIUP_RECIPE_WHY ($path)."; return 1 ;;
+  esac
+  if ! recipes_parse "$text"; then recipe_fail "Recipe file not used: $AIUP_RECIPE_WHY ($path)."; return 1; fi
+  if recipe_index "$id"; then recipe_fail "A recipe named $id is already in $path."; return 1; fi
+  [ -z "${AIUP_RECIPE_IDS[99]+x}" ] || { recipe_fail "The recipe file already holds 100 recipes: $path"; return 1; }
+  recipe_template "$id"
+  if ! why="$(recipe_file append "$path" "$rc" 3< <(printf '%s\0%s' "$text" "$AIUP_RECIPE_S"))"; then
+    recipe_fail "Could not write $path: ${why:-the file could not be written}."
+    return 1
+  fi
+  printf 'Added a template for %s to %s.\n' "$id" "$path"
+  printf 'Edit it, then run: aiup recipe approve %s\n' "$id"
+  recipe_off_line
+}
+
+recipe_cmd_approve() {
+  local id="$1" path="$STATE_DIR/recipes.conf" i rc
+  local -a todo=() lines=()
+  recipes_load_for_command || return 1
+  [ -z "$AIUP_RECIPES_ERROR" ] || { recipe_fail "$AIUP_RECIPES_ERROR"; return 1; }
+  if [ -n "$id" ]; then
+    recipe_index "$id" || { recipe_fail "No recipe named $id in $path."; return 1; }
+    i=$AIUP_RECIPE_I
+    [ "${AIUP_RECIPE_HERE[$i]}" = 1 ] || { recipe_fail "Recipe $id is for another system."; return 1; }
+    [ -z "${AIUP_RECIPE_REASON[$i]}" ] || { recipe_fail "Recipe $id refused: ${AIUP_RECIPE_REASON[$i]}"; return 1; }
+    if recipe_is_approved "$i"; then
+      printf 'Recipe %s is already approved.\n' "$id"
+      recipe_off_line
+      return 0
+    fi
+    todo=("$i")
+  else
+    if [ -n "${AIUP_RECIPE_IDS[0]+x}" ]; then
+      for ((i = 0; i < ${#AIUP_RECIPE_IDS[@]}; i++)); do
+        [ "${AIUP_RECIPE_HERE[$i]}" = 1 ] && [ -z "${AIUP_RECIPE_REASON[$i]}" ] || continue
+        recipe_is_approved "$i" || todo+=("$i")
+      done
+    fi
+    if [ -z "${todo[0]+x}" ]; then
+      printf 'Nothing to approve: every recipe for this system is approved.\n'
+      recipe_off_line
+      return 0
+    fi
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    for i in "${todo[@]}"; do printf 'DRY-RUN: recipe approve %s\n' "${AIUP_RECIPE_IDS[$i]}"; done
+    return 0
+  fi
+  tty_usable || { recipe_fail 'aiup recipe approve asks in a terminal; run it in one.'; return 1; }
+  for i in "${todo[@]}"; do
+    rc=0
+    recipe_ask "$i" || rc=$?
+    case "$rc" in
+      0) lines+=("Approved ${AIUP_RECIPE_IDS[$i]}.") ;;
+      1) lines+=("Not approved: ${AIUP_RECIPE_IDS[$i]} does not run.") ;;
+      *) return 1 ;;
+    esac
+  done
+  printf '%s\n' "${lines[@]}"
+  recipe_off_line
+}
+
+# ----- Mac App Store (mas) ------------------------------------------------------
+# aiup settings mas auto|report|off. report is the default. auto updates App
+# Store apps with mas upgrade (no sudo), and off leaves them out. Rows
+# use the id mas:APPID and the app's name as the label.
+
+# mas list lines as id<TAB>name<TAB>version; outdated lines as
+# id<TAB>name<TAB>installed<TAB>latest.
+mas_parse_list() {
+  local tab=$'\t'
+  LC_ALL=C sed -nE "s/^[[:space:]]*([0-9]{1,15})[[:space:]]+([^${tab}]*[^[:space:]])[[:space:]]+\\(([^()${tab}]*)\\)[[:space:]]*\$/\\1${tab}\\2${tab}\\3/p" "$1"
+}
+
+mas_parse_outdated() {
+  local tab=$'\t'
+  LC_ALL=C sed -nE "s/^[[:space:]]*([0-9]{1,15})[[:space:]]+([^${tab}]*[^[:space:]])[[:space:]]+\\(([^()${tab}]*) -> ([^()${tab}]*)\\)[[:space:]]*\$/\\1${tab}\\2${tab}\\3${tab}\\4/p" "$1"
+}
+
+# Reads the setting and, when it is auto or report, what mas lists and what
+# it says is outdated, once per run in this shell.
+mas_load() {
+  [ "$AIUP_MAS_READY" -eq 0 ] || return 0
+  local mode raw
+  AIUP_MAS_READY=1
+  AIUP_MAS_LISTED=0
+  AIUP_MAS_INSTALLED=''
+  AIUP_MAS_OUTDATED=''
+  AIUP_MAS_NOTE=''
+  mode="$(preferences setting mas 2>/dev/null)" || mode=off
+  case "$mode" in auto|report) ;; *) mode=off ;; esac
+  command_exists mas || mode=off
+  # Test runs with recorded providers never ask the App Store.
+  if capture_fixture_enabled || [ -n "${AIUP_FAKE_PROVIDER_COMMAND:-}" ]; then mode=off; fi
+  AIUP_MAS_MODE="$mode"
+  [ "$mode" != off ] || return 0
+  raw=''
+  ! ensure_dir "$STATE_DIR" || raw="$(mktemp "$STATE_DIR/.mas.XXXXXX" 2>/dev/null)" || raw=''
+  if [ -n "$raw" ] && bounded_provider_capture "$raw" 60 mas list; then
+    AIUP_MAS_INSTALLED="$(mas_parse_list "$raw")"
+    if bounded_provider_capture "$raw" 60 mas outdated; then
+      AIUP_MAS_OUTDATED="$(mas_parse_outdated "$raw")"
+      AIUP_MAS_LISTED=1
+    fi
+  fi
+  [ -z "$raw" ] || rm -f "$raw"
+  [ "$AIUP_MAS_LISTED" -eq 1 ] || AIUP_MAS_NOTE='App Store updates were not checked: mas did not answer. Sign in to the App Store app, then run aiup again.'
+}
+
+# Usage: mas_lookup LINES APPID
+# The line for APPID into AIUP_MAS_ROW.
+mas_lookup() {
+  local line
+  AIUP_MAS_ROW=''
+  [ -n "$1" ] || return 1
+  while IFS= read -r line; do
+    case "$line" in "$2"$'\t'*) AIUP_MAS_ROW="$line"; return 0 ;; esac
+  done <<< "$1"
+  return 1
+}
+
+mas_app_present() {
+  mas_load
+  [ "$AIUP_MAS_MODE" != off ] && [ "$AIUP_MAS_LISTED" -eq 1 ] && mas_lookup "$AIUP_MAS_INSTALLED" "${1#mas:}"
+}
+
+mas_app_version() {
+  local id name version
+  mas_app_present "$1" || return 0
+  IFS=$'\t' read -r id name version <<< "$AIUP_MAS_ROW"
+  printf '%s\n' "$version"
+}
+
+mas_label_of() {
+  local id name version
+  mas_load
+  mas_lookup "$AIUP_MAS_INSTALLED" "${1#mas:}" || return 0
+  IFS=$'\t' read -r id name version <<< "$AIUP_MAS_ROW"
+  printf '%s\n' "$name"
+}
+
+# mas:APPID for each App Store app, for a plain run.
+mas_installed_ids() {
+  local id rest
+  mas_load
+  [ "$AIUP_MAS_MODE" != off ] && [ "$AIUP_MAS_LISTED" -eq 1 ] && [ -n "$AIUP_MAS_INSTALLED" ] || return 0
+  while IFS=$'\t' read -r id rest; do
+    [ -z "$id" ] || printf 'mas:%s\n' "$id"
+  done <<< "$AIUP_MAS_INSTALLED"
+}
+
+# Usage: mas_stop STATUS NOTE
+mas_stop() {
+  UPDATE_REPORT_NOTE="$2"
+  update_status_set "$1"
+  result_record "$1" "$3"
+  info "$3: $2"
+}
+
+# Usage: mas_upgrade_capture FILE APPID
+# mas upgrade with its output in the run log and the first 1 MiB in FILE.
+mas_upgrade_capture() {
+  mas upgrade "$2" 2>&1 | head -c 1048576 | tee "$1"
+  return "${PIPESTATUS[0]}"
+}
+
+# The update step for mas:APPID in a run.
+mas_run_update() {
+  local tool="$1" id="${1#mas:}" name installed new rc=0 out
+  mas_load
+  if [ "$AIUP_MAS_MODE" = off ]; then
+    if command_exists mas; then mas_stop skipped 'App Store updates are off. Turn them on with: aiup settings mas auto' "$tool"
+    else mas_stop skipped 'App Store updates need the mas command. Install it with: brew install mas' "$tool"; fi
+    return 0
+  fi
+  if [ "$AIUP_MAS_LISTED" -ne 1 ]; then mas_stop deferred "$AIUP_MAS_NOTE" "$tool"; return 0; fi
+  if ! mas_lookup "$AIUP_MAS_INSTALLED" "$id"; then mas_stop skipped 'Not installed from the App Store.' "$tool"; return 0; fi
+  IFS=$'\t' read -r _ name installed <<< "$AIUP_MAS_ROW"
+  if ! mas_lookup "$AIUP_MAS_OUTDATED" "$id"; then
+    update_status_set current
+    result_record current "$tool"
+    info "$tool is current in the App Store"
+    return 0
+  fi
+  IFS=$'\t' read -r _ _ _ new <<< "$AIUP_MAS_ROW"
+  if [ "$AIUP_MAS_MODE" = report ]; then
+    mas_stop skipped "Update available: $new. App Store updates are set to report; turn them on with: aiup settings mas auto" "$tool"
+    return 0
+  fi
+  if [ "$AIUP_MAS_BROKEN" -eq 1 ]; then
+    mas_stop deferred 'Not tried: the App Store update before this one did not work.' "$tool"
+    return 0
+  fi
+  mutation_authoritative_preflight "$tool update" || return 1
+  info "========== TOOL START: $tool =========="
+  out="$(mktemp "$STATE_DIR/.mas-upgrade.XXXXXX" 2>/dev/null)" || { error "Could not create a temporary file in $STATE_DIR"; append_failure "$tool"; return 1; }
+  AIUP_LAST_UPDATE_STATUS=completed
+  run_step_with_timeout "$VENDOR_STEP_SECONDS" "mas upgrade $id" mas_upgrade_capture "$out" "$id" || rc=$?
+  if [ "$AIUP_INTERRUPTED" -eq 1 ]; then rm -f "$out"; return 130; fi
+  if [ "$rc" -eq 0 ]; then
+    # The new version shows in the results.
+    if [ "$DRY_RUN" -eq 0 ] && bounded_provider_capture "$out" 60 mas list; then
+      AIUP_MAS_INSTALLED="$(mas_parse_list "$out")"
+    fi
+    rm -f "$out"
+    update_status_set completed
+    result_record completed "$tool"
+    info "========== TOOL DONE: $tool =========="
+    return 0
+  fi
+  AIUP_MAS_BROKEN=1
+  if [ "$AIUP_STEP_TIMED_OUT" -eq 1 ]; then
+    mas_stop deferred "$UPDATE_REPORT_NOTE" "$tool"
+  elif grep -qi 'sign' "$out" 2>/dev/null; then
+    mas_stop deferred "The App Store did not update $name. Sign in to the App Store app, then run aiup again." "$tool"
+  else
+    mas_stop deferred "The App Store did not update $name (mas exited $rc). The run log has the details." "$tool"
+  fi
+  rm -f "$out"
+  return 0
+}
+
+# aiup check for mas:APPID: sets CHECK_STATUS, CHECK_AVAILABLE and CHECK_NOTE.
+mas_check_status() {
+  local tool="$1" current="$2" new
+  CHECK_AVAILABLE="$current"
+  CHECK_NOTE=''
+  mas_load
+  if [ "$AIUP_MAS_MODE" = off ]; then CHECK_STATUS=skipped; CHECK_NOTE='App Store updates are off. Turn them on with: aiup settings mas auto'; return 0; fi
+  if [ "$AIUP_MAS_LISTED" -ne 1 ]; then CHECK_STATUS=unverified; CHECK_NOTE="$AIUP_MAS_NOTE"; return 0; fi
+  if ! mas_lookup "$AIUP_MAS_INSTALLED" "${tool#mas:}"; then CHECK_STATUS=skipped; CHECK_NOTE='Not installed from the App Store.'; return 0; fi
+  if mas_lookup "$AIUP_MAS_OUTDATED" "${tool#mas:}"; then
+    IFS=$'\t' read -r _ _ _ new <<< "$AIUP_MAS_ROW"
+    CHECK_STATUS=update
+    CHECK_AVAILABLE="$new"
+    [ "$AIUP_MAS_MODE" != report ] || CHECK_NOTE='App Store updates are set to report, so a normal run only reports this update.'
+    return 0
+  fi
+  CHECK_STATUS=current
+}
+
+# Reads recipes and the App Store lists into this shell before workers start.
+# --all is for a plain run; otherwise only what TOOLS name.
+extra_items_prime() {
+  local tool
+  if [ "${1:-}" = --all ]; then recipes_ready || true; mas_load; return 0; fi
+  for tool in "$@"; do
+    case "$tool" in
+      usr:*) recipes_ready || true ;;
+      mas:*) mas_load ;;
+    esac
+  done
+}
 
 # Preferences are data, never shell code. Atomic writes are serialized separately
 # from package-manager operations; malformed preferences fail closed.
@@ -8573,7 +10375,9 @@ manifest_rows=[l.split('\t') for l in Path(manifest).read_text().splitlines() if
 ids={r[0] for r in manifest_rows}
 aliases={('bc:' if r[2]=='brew-cask' else 'bf:')+r[6]:r[0] for r in manifest_rows if len(r)>6 and r[6] and r[2] in ('brew-cask','brew-formula')}
 args=[aliases.get(a,a) for a in args]
-def valid_id(tool): return tool in ids or bool(re.fullmatch(r'b[cf]:[a-z0-9][a-z0-9@+._/-]*',tool))
+def valid_id(tool): return tool in ids or bool(re.fullmatch(r'b[cf]:[a-z0-9][a-z0-9@+._/-]*|usr:[a-z0-9][a-z0-9-]{0,39}|mas:[0-9]{1,15}',tool))
+DEFAULTS={'cleanup':'auto','recipes':'off','mas':'report'}
+CHOICES={'cleanup':('auto','review'),'recipes':('on','off'),'mas':('auto','report','off')}
 def read():
     data=json.loads(path.read_text()) if path.exists() else {'excluded':[], 'holds':{}, 'groups':{}}
     if not isinstance(data,dict) or not isinstance(data.get('excluded'),list) or not isinstance(data.get('holds'),dict) or not isinstance(data.get('groups'),dict): raise ValueError('Invalid preferences')
@@ -8583,7 +10387,8 @@ def read():
         datetime.date.fromisoformat(until)
     for name,tools in data['groups'].items():
         if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,39}',name) or not isinstance(tools,list) or any(t not in ids for t in tools): raise ValueError('Invalid group')
-    if data.get('cleanup','auto') not in ('auto','review'): raise ValueError('Invalid cleanup setting')
+    for key,choices in CHOICES.items():
+        if data.get(key,DEFAULTS[key]) not in choices: raise ValueError('Invalid '+key+' setting')
     return data
 def reason(data,tool):
     if tool in data['excluded']: return 'Excluded by preference; aiup include '+tool+' to restore'
@@ -8593,8 +10398,8 @@ def reason(data,tool):
 try:
     if action in ('show','reason','reasons','reasons-map','group-read','setting'):
         data=read()
-        if action=='show': print(json.dumps(dict(data,cleanup=data.get('cleanup','auto')),indent=2))
-        elif action=='setting': print(data.get(args[0], 'auto' if args[0]=='cleanup' else ''))
+        if action=='show': print(json.dumps(dict(data,**{key:data.get(key,DEFAULTS[key]) for key in DEFAULTS}),indent=2))
+        elif action=='setting': print(data.get(args[0], DEFAULTS.get(args[0],'')))
         elif action=='reason': print(reason(data,args[0]))
         elif action=='reasons':
             for tool in sorted(ids | set(data['excluded']) | set(data['holds'])):
@@ -8617,7 +10422,7 @@ try:
         data=read()
         if action in ('exclude','include','hold','unhold'):
             tool=args[0]
-            if not valid_id(tool): raise ValueError('Use a catalog ID or bf:/bc: Homebrew ID')
+            if not valid_id(tool): raise ValueError('Use a catalog ID, a bf:/bc: Homebrew ID, a usr: recipe ID or a mas: App Store ID')
             if action=='exclude': data['excluded']=sorted(set(data['excluded']+[tool]))
             elif action=='include': data['excluded']=[t for t in data['excluded'] if t!=tool]
             elif action=='unhold': data['holds'].pop(tool,None)
@@ -8626,9 +10431,9 @@ try:
                 if until<datetime.date.today(): raise ValueError('Hold date must be today or later')
                 data['holds'][tool]=until.isoformat()
         elif action=='welcome': data['welcomed']=True
-        elif action=='cleanup':
-            if args[0] not in ('auto','review'): raise ValueError('Choose auto or review')
-            data['cleanup']=args[0]
+        elif action in CHOICES:
+            if args[0] not in CHOICES[action]: raise ValueError('Choose '+' or '.join(CHOICES[action]))
+            data[action]=args[0]
         elif action=='group-set':
             name=args[0]
             if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,39}',name) or not args[1:] or any(t not in ids for t in args[1:]): raise ValueError('Use a simple group name and managed tool IDs')
@@ -8641,9 +10446,11 @@ try:
             incoming=json.loads(args[0])
             if not isinstance(incoming,dict): raise ValueError('Invalid imported preferences')
             for tool in incoming.get('excluded') or []:
-                if isinstance(tool,str) and valid_id(tool) and tool not in data['excluded']: data['excluded'].append(tool)
+                if isinstance(tool,str) and not tool.startswith('usr:') and valid_id(tool) and tool not in data['excluded']:
+                    data['excluded'].append(tool)
             data['excluded']=sorted(data['excluded'])
             for tool,until in (incoming.get('holds') or {}).items():
+                if tool.startswith('usr:'): continue
                 until=datetime.date.fromisoformat(until).isoformat()
                 if valid_id(tool) and until>data['holds'].get(tool,''): data['holds'][tool]=until
             for name,tools in (incoming.get('groups') or {}).items():
@@ -8767,6 +10574,7 @@ cmd_welcome() {
     printf '1 · Look before changing anything\taiup plan shows intended actions; aiup attention brings problems and next steps together.\n'
     printf '2 · Choose your cleanup preference\tAutomatic: aiup settings cleanup auto. Review first: aiup settings cleanup review. Cleanup finishes Homebrew uninstall for confirmed missing apps; it does not purge personal preferences.\n'
     printf '3 · Run maintenance\taiup updates installed tools. Downloads may be needed and app updaters may ask running apps to close. Save your work first.\n'
+    printf 'App Store updates\taiup reports updates by default when mas is installed. To install them through aiup, run aiup settings mas auto.\n'
     printf '4 · Browse and recover\taiup list browses tools. aiup resume retries unfinished work after interruption. aiup history and aiup cleanup history show saved results.\n'
     printf 'Display and preferences\tUse --plain to turn off colors, --show-unchanged for complete results, and aiup settings to review preferences. Status words remain readable without color.\n'
     printf 'What aiup manages\taiup manages catalog tools; detected software is only listed. aiup owners shows ownership and paths, and aiup coverage shows what aiup supports. Finding two copies never makes aiup remove one.\n'
@@ -8793,7 +10601,7 @@ cask_plan_line() {
 # The update card for one tool, from cmd_plan's ready_tools/ready_cards.
 plan_ready_card() {
   local i
-  for ((i=0; i<${#ready_tools[@]}; i++)); do
+  for ((i=0; i<ready_count; i++)); do
     [ "${ready_tools[$i]}" = "$1" ] || continue
     case "${ready_cards[$i]}" in *$'\t'*) printf '%s\n' "${ready_cards[$i]}" ;; *) printf '%s\tRelease notes were not found.\n' "${ready_cards[$i]}" ;; esac
     return 0
@@ -8805,7 +10613,7 @@ plan_ready_card() {
 # card with what's new; the rest are grouped. Nothing is installed.
 cmd_plan() {
   inventory_load apps
-  local tool policy path mode row status current latest text link i checked=0 up_to_date=''
+  local tool policy path mode row status current latest text link i checked=0 up_to_date='' ready_count=0
   local -a ready_tools=() ready_cards=()
   mode="$(preferences setting cleanup)" || return 1
   AIUP_CHECK_SILENT=1
@@ -8815,22 +10623,33 @@ cmd_plan() {
     for row in ${UPDATE_REPORT_ROWS[@]+"${UPDATE_REPORT_ROWS[@]}"}; do
       IFS=$'\t' read -r tool status current latest _ <<< "$row"
       case "$status" in
-        update) ready_tools+=("$tool"); ready_cards+=("$tool · update $current → $latest"); ready="${ready}${tool}"$'\t'"${latest}"$'\n' ;;
+        update)
+          ready_tools+=("$tool")
+          ready_count=$((ready_count + 1))
+          if [[ "$tool" == mas:* ]] && [ "$AIUP_MAS_MODE" = report ]; then
+            ready_cards+=("$tool · update available $current → $latest"$'\t''Run aiup settings mas auto to let aiup install App Store updates.')
+          else
+            ready_cards+=("$tool · update $current → $latest")
+            ready="${ready}${tool}"$'\t'"${latest}"$'\n'
+          fi ;;
         current|self-updated) up_to_date="${up_to_date}|${tool}|" ;;
       esac
     done
     while IFS=$'\x1f' read -r tool text link; do
-      for ((i=0; i<${#ready_tools[@]}; i++)); do
+      for ((i=0; i<ready_count; i++)); do
         [ "${ready_tools[$i]}" = "$tool" ] || continue
         ready_cards[$i]="${ready_cards[$i]}"$'\t'"${text:-Release notes}${link:+ · $link}"
       done
     done < <(printf '%s' "$ready" | release_notes_lookup)
   fi
   AIUP_CHECK_SILENT=0
+  # cmd_check loaded the App Store snapshot in this shell. The selection
+  # below inherits it, even when the check had no installed tools to report.
+  mas_load
   {
     if [ "$checked" -eq 1 ]; then
-      printf 'Preview only · no packages will change\t%s ready, from a read-only check. Exact download sizes depend on each updater; aiup never replaces an open app. Run aiup to install them.\n' \
-        "${#ready_tools[@]} $([ "${#ready_tools[@]}" -eq 1 ] && printf update || printf updates)"
+      printf 'Preview only · no packages will change\t%s available, from a read-only check. Exact download sizes depend on each updater; aiup never replaces an open app. Run aiup to apply automatic updates.\n' \
+        "$ready_count $([ "$ready_count" -eq 1 ] && printf update || printf updates)"
     else
       printf 'Preview only · no packages will change\tThe version check could not run, so this lists what a run would check. Exact download sizes depend on each updater; aiup never replaces an open app.\n'
     fi
@@ -8845,7 +10664,7 @@ cmd_plan() {
       elif row="$(plan_ready_card "$tool")"; then printf '%s\n' "$row"
       elif case "$up_to_date" in *"|$tool|"*) true ;; *) false ;; esac; then
         printf '%s · up to date\tNo newer version found. Nothing to download.\n' "$tool"
-      else printf '%s · check and update if needed\t%s. Downloads may be required; save work in desktop apps before updating.\n' "$tool" "$(install_method_of "$tool" | sed -e 's/^brew-formula$/Homebrew command-line tools/' -e 's/^brew-cask$/Homebrew apps/' -e 's/^homebrew-node$/Node and npm through Homebrew/' -e 's/^aiup-npm$/AIUP-managed JavaScript tools/' -e 's/^installer$/Official installer or updater/' -e 's/^manual$/Original installation method/')"
+      else printf '%s · check and update if needed\t%s. Downloads may be required; save work in desktop apps before updating.\n' "$tool" "$(install_method_of "$tool" | sed -e 's/^brew-formula$/Homebrew command-line tools/' -e 's/^brew-cask$/Homebrew apps/' -e 's/^homebrew-node$/Node and npm through Homebrew/' -e 's/^aiup-npm$/AIUP-managed JavaScript tools/' -e 's/^installer$/Official installer or updater/' -e 's/^manual$/Original installation method/' -e 's/^recipe$/Your own recipe/' -e 's/^mas$/Mac App Store through mas/')"
       fi
     done < <(installed_update_tools)
   } | python3 -c '
@@ -9191,6 +11010,10 @@ update_report_begin() {
   [ "$UPDATE_REPORT_ACTIVE" -eq 0 ] || return 0
   local tool version
   if [ "$UPDATE_REPORT_MODE" = update ]; then policy_reasons_prime || return 1; else policy_reasons_prime || true; fi
+  # Recipes and the App Store lists are read once here, so the version
+  # workers below share them; new or changed recipes are asked about first.
+  extra_items_prime "$@"
+  recipes_prepare "$@"
   [ "$UPDATE_REPORT_MODE" != update ] || ensure_managed_paths
   [ ! -L "$STATE_DIR/logs" ] || { error "Refusing a symbolic-link log directory"; return 1; }
   ensure_dir "$STATE_DIR/logs"
@@ -9207,6 +11030,10 @@ update_report_begin() {
     printf '\n\033[1;38;5;141m  aiup\033[0m \033[38;5;81m· tool operations\033[0m\n\n' >&4
   else
     printf '\naiup · tool operations\n\n' >&4
+  fi
+  if [ "$AIUP_MAS_READY" -eq 1 ] && [ -n "$AIUP_MAS_NOTE" ]; then
+    printf '  %s\n' "$AIUP_MAS_NOTE" >&4
+    info "$AIUP_MAS_NOTE"
   fi
   printf '  Reading installed versions…\n' >&4
   inventory_load apps
@@ -9233,8 +11060,9 @@ update_report_begin() {
     file="${UPDATE_REPORT_LOG}.version.$i"
     version=unknown
     if [ -f "$file" ]; then version="$(cat "$file")"; rm -f "$file"; fi
+    redact_text "$version"
     UPDATE_REPORT_TOOLS+=("${selected[$i]}")
-    UPDATE_REPORT_BEFORE+=("$version")
+    UPDATE_REPORT_BEFORE+=("$AIUP_REDACTED")
   done
   if [ "$UPDATE_REPORT_MODE" = update ]; then
     for ((i=0; i<${#UPDATE_REPORT_TOOLS[@]}; i++)); do
@@ -9266,6 +11094,10 @@ update_report_record() {
   before="$(printf '%s' "$before" | tr '\t\r\n' '   ')"
   after="$(printf '%s' "$after" | tr '\t\r\n' '   ')"
   UPDATE_REPORT_NOTE="$(printf '%s' "$UPDATE_REPORT_NOTE" | tr '\t\r\n' '   ')"
+  # The row is saved beside the run log, so it is redacted the same way.
+  redact_text "$before"; before="$AIUP_REDACTED"
+  redact_text "$after"; after="$AIUP_REDACTED"
+  redact_text "$UPDATE_REPORT_NOTE"; UPDATE_REPORT_NOTE="$AIUP_REDACTED"
   shade="$(catalog_ansi "$(catalog_category "$tool")")"
   shade="${shade#$'\033['}"
   shade="${shade%m}"
@@ -9274,7 +11106,7 @@ update_report_record() {
 }
 
 run_tool_update() {
-  local tool="$1" rc=0 sink live=0 tool_started brew_before
+  local tool="$1" rc=0 live=0 tool_started brew_before
   tool_started="$(date +%s)"
   if [ "$UPDATE_REPORT_ACTIVE" -eq 0 ]; then run_tool_update_impl "$tool"; return $?; fi
   brew_before="$(brew_install_fingerprint)"
@@ -9290,16 +11122,9 @@ run_tool_update() {
   if [ "$AIUP_VERBOSE" -eq 1 ] || { [ "$tool" = brew ] && ! command_exists brew; }; then live=1; fi
   if [ "$live" -eq 1 ]; then
     [ ! -t 4 ] || printf '\r\033[2K' >&4
-    exec 5> >(tee -a "$UPDATE_REPORT_LOG")
-    sink=$!
-    UPDATE_REPORT_CAPTURING=1
-    run_tool_update_impl "$tool" >&5 2>&1 || rc=$?
-    exec 5>&-
-    wait "$sink" 2>/dev/null || true
-    UPDATE_REPORT_CAPTURING=0
-  else
-    run_tool_update_impl "$tool" >> "$UPDATE_REPORT_LOG" 2>&1 || rc=$?
   fi
+  # Everything in the run log goes through the redacting sink.
+  report_capture "$UPDATE_REPORT_LOG" "$live" run_tool_update_impl "$tool" || rc=$?
   if [ -t 4 ] && [ "$AIUP_VERBOSE" -eq 0 ] && [ -z "${NO_COLOR:-}" ]; then printf '\r\033[2K' >&4; fi
   UPDATE_REPORT_LOG_END="$(wc -c < "$UPDATE_REPORT_LOG")"
   UPDATE_REPORT_TOOL_SECONDS=$(( $(date +%s) - tool_started ))
@@ -9325,6 +11150,17 @@ run_tool_update() {
   return "$rc"
 }
 
+# Recipe and App Store rows as TOOL<TAB>LABEL<TAB>CHANNEL lines, for the report.
+update_report_labels() {
+  local tool label tab=$'\t'
+  for tool in ${UPDATE_REPORT_TOOLS[@]+"${UPDATE_REPORT_TOOLS[@]}"}; do
+    case "$tool" in
+      usr:*) label="$(recipe_label_of "$tool")"; printf '%s\t%s\trecipe\n' "$tool" "${label//$tab/ }" ;;
+      mas:*) label="$(mas_label_of "$tool")"; printf '%s\t%s\tmas\n' "$tool" "${label//$tab/ }" ;;
+    esac
+  done
+}
+
 print_update_report() {
   local color=0 width=80
   if [ -t 4 ]; then
@@ -9335,13 +11171,24 @@ print_update_report() {
 import sys, re, textwrap, json, os, time
 from pathlib import Path
 from collections import Counter
-color, width, seconds, logfile, mode, save_only, show_all, as_json, interrupted = sys.argv[1:]
+color, width, seconds, logfile, mode, save_only, show_all, as_json, interrupted, label_lines = sys.argv[1:]
 color = color == "1"
+# Recipe (usr:ID) and App Store (mas:APPID) rows carry a label and a channel.
+labels = {}
+for line in label_lines.split("\n"):
+    parts = line.split("\t")
+    if len(parts) == 3 and parts[0]: labels[parts[0]] = (parts[1], parts[2])
 width = max(30, min(int(width or 80), 140))
 def ink(text, code):
     return "\033[" + code + "m" + text + "\033[0m" if color else text
 def clean(text):
     return re.sub(r"[\x00-\x1f\x7f-\x9f]", "", re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text))
+def shown(tool):
+    label = clean(labels.get(tool, ("", ""))[0])
+    return label + " (" + tool + ")" if label else tool
+def extra(tool):
+    if tool not in labels: return {}
+    return {"channel": labels[tool][1], "label": clean(labels[tool][0])}
 def version(text):
     text = clean(text)
     match = re.search(r"\d+\.\d+[^\s]*", text)
@@ -9372,7 +11219,8 @@ if mode == "update":
     data = {"schema": "aiup-run-v1", "started": time.time()-int(seconds), "duration": int(seconds),
             "status": "running" if save_only else "complete", "log": Path(logfile).name,
             "tools": [{"tool": tool, "result": row[0], "before": row[4], "after": row[5],
-                       "note": row[3], "start": row[6], "end": row[7], "warning": bool(row[8]), "duration": row[9]}
+                       "note": row[3], "start": row[6], "end": row[7], "warning": bool(row[8]), "duration": row[9],
+                       **extra(tool)}
                       for tool,row in rows.items()]}
     target = Path(logfile + ".json")
     temp = Path(logfile + ".json.next")
@@ -9385,7 +11233,7 @@ if as_json == "1":
     # --json: the results on fd 6 (the original stdout); progress went to stderr.
     tools = [{"tool": tool, "result": row[0], "before" if mode == "update" else "installed": row[4],
               "after" if mode == "update" else "latest": row[5], "note": row[3], "warning": bool(row[8]),
-              **({"duration": row[9]} if mode == "update" else {})} for tool, row in rows.items()]
+              **({"duration": row[9]} if mode == "update" else {}), **extra(tool)} for tool, row in rows.items()]
     doc = {"schema": "aiup-run-v1" if mode == "update" else "aiup-check-v1", "mode": mode,
            "duration": int(seconds), "interrupted": interrupted == "1", "counts": counts, "tools": tools}
     if mode == "update": doc["log"] = logfile
@@ -9407,7 +11255,7 @@ for part in textwrap.wrap(" · ".join(str(n)+" "+state for state,n in counts.ite
 if warning_count:
     print(ink("  " + str(warning_count) + (" tool needs" if warning_count == 1 else " tools need") + " a look (marked !)", "38;5;220"))
 print(ink("  " + "─" * (width-4), "38;5;60"))
-tool_width = min(32, max(19, max((len(t)+2 for t in rows), default=19)))
+tool_width = min(32, max(19, max((len(shown(t))+2 for t in rows), default=19)))
 if width >= 76:
     print(ink("  " + "TOOL".ljust(tool_width) + "RESULT".ljust(13) + "VERSION", "38;5;81"))
 for tool, (status, versions, category, note, before, after, start, end, warning, duration) in visible.items():
@@ -9417,11 +11265,11 @@ for tool, (status, versions, category, note, before, after, start, end, warning,
     if mode == "update": versions += " · " + str(duration) + "s"
     if warning: status += " !"
     name_code = category if re.fullmatch(r"[0-9;]+", category) else "38;5;250"
-    display_tool = tool
-    if width >= 76 and len(tool) >= tool_width:
-        for part in textwrap.wrap(tool, width-4): print("  " + ink(part, name_code))
+    display_tool = full_name = shown(tool)
+    if width >= 76 and len(full_name) >= tool_width:
+        for part in textwrap.wrap(full_name, width-4): print("  " + ink(part, name_code))
         display_tool = ""
-    name = ink(display_tool.ljust(tool_width) if width >= 76 else tool, name_code)
+    name = ink(display_tool.ljust(tool_width) if width >= 76 else full_name, name_code)
     if width >= 76:
         parts = textwrap.wrap(versions, max(12,width-tool_width-17)) or ["unknown"]
         print("  " + name + ink(status.ljust(13), code) + parts[0])
@@ -9444,7 +11292,7 @@ if mode == "update":
     print(ink("  Run log: " + logfile, "38;5;245"))
 else:
     print(ink("  Read-only check · no tools changed", "38;5;245"))
-' "$color" "$width" "$(( $(date +%s) - UPDATE_REPORT_STARTED ))" "$UPDATE_REPORT_LOG" "$UPDATE_REPORT_MODE" "${1:-}" "${AIUP_SHOW_UNCHANGED:-0}" "$AIUP_JSON" "$AIUP_INTERRUPTED"
+' "$color" "$width" "$(( $(date +%s) - UPDATE_REPORT_STARTED ))" "$UPDATE_REPORT_LOG" "$UPDATE_REPORT_MODE" "${1:-}" "${AIUP_SHOW_UNCHANGED:-0}" "$AIUP_JSON" "$AIUP_INTERRUPTED" "$(update_report_labels)"
   [ -z "${1:-}" ] || return 0
   [ "$AIUP_JSON" -eq 0 ] || AIUP_JSON_PRINTED=1
   rm -f "${UPDATE_REPORT_LOG}.active"
@@ -9456,15 +11304,19 @@ else:
 run_tool_update_impl() {
   local tool="$1"
   local result_kind policy missing_app
+  # Recipes apply holds and excludes themselves, in the shared order.
+  case "$tool" in usr:*) recipe_run_update "$tool"; return $? ;; esac
   policy="$(policy_reason "$tool")" || { append_failure "$tool"; return 1; }
   if [ -n "$policy" ]; then
     UPDATE_REPORT_NOTE="$policy"
     update_status_set skipped
     result_record skipped "$tool"
     info "$tool: $policy"
+    case "$tool" in mas:*) return 0 ;; esac
     tool_is_present "$tool" || { append_failure "$tool"; return 1; }
     return 0
   fi
+  case "$tool" in mas:*) mas_run_update "$tool"; return $? ;; esac
   if missing_app="$(brew_moved_app_for_tool "$tool")"; then
     UPDATE_REPORT_NOTE="App may have moved: $missing_app. Review with aiup attention; no cleanup or reinstall."
     update_status_set skipped; result_record skipped "$tool"; return 0
@@ -10205,7 +12057,7 @@ cmd_cleanup_homebrew() {
   UPDATE_REPORT_LOG_START="$(wc -c < "$UPDATE_REPORT_LOG")"
   local cleanup_started cleanup_rc=0
   cleanup_started="$(date +%s)"
-  cleanup_missing_homebrew_app "$id" >> "$UPDATE_REPORT_LOG" 2>&1 || cleanup_rc=$?
+  report_capture "$UPDATE_REPORT_LOG" "$AIUP_VERBOSE" cleanup_missing_homebrew_app "$id" || cleanup_rc=$?
   UPDATE_REPORT_LOG_END="$(wc -c < "$UPDATE_REPORT_LOG")"
   UPDATE_REPORT_TOOL_SECONDS=$(( $(date +%s) - cleanup_started ))
   if [ "$cleanup_rc" -eq 0 ]; then update_report_record "$id" cleaned
@@ -11238,8 +13090,10 @@ check_tool_status() {
   CHECK_STATUS=unverified
   CHECK_AVAILABLE="$current"
   CHECK_NOTE='No read-only release source for this tool yet. A normal run still updates it.'
+  case "$tool" in usr:*) recipe_check_status "$tool" "$current"; return 0 ;; esac
   policy="$(policy_reason "$tool")" || { CHECK_NOTE='Preferences could not be read; resolve before updating.'; return 1; }
   if [ -n "$policy" ]; then CHECK_STATUS=skipped; CHECK_NOTE="$policy"; return 0; fi
+  case "$tool" in mas:*) mas_check_status "$tool" "$current"; return 0 ;; esac
   if brew_missing_app_for_tool "$tool" >/dev/null; then
     CHECK_STATUS=skipped; CHECK_NOTE='App removed; only its Homebrew installation record remains.'; return 0
   fi
@@ -11349,15 +13203,19 @@ PYBREWCHECK
 cmd_check() {
   local tool current shade i=0 resolved offset pid job row count
   local -a selected=() workers=()
+  AIUP_RECIPES_ASK=1
   if [ "$#" -gt 0 ]; then
     resolved="$(resolve_tools "$@")" || return 1
     while IFS= read -r tool; do [ -z "$tool" ] || selected+=("$tool"); done <<< "$resolved"
   else
     brew_cache_load
     ensure_system_npm_prefix
+    # Read in this shell, so installed_update_tools below lists them.
+    extra_items_prime --all
+    [ "$AIUP_CHECK_SILENT" = 1 ] || recipes_report_problems
     while IFS= read -r tool; do [ -z "$tool" ] || selected+=("$tool"); done < <(installed_update_tools)
   fi
-  [ "${#selected[@]}" -gt 0 ] || { printf 'No installed catalog tools found.\n'; return 0; }
+  [ -n "${selected[0]+x}" ] || { printf 'No installed catalog tools found.\n'; return 0; }
   brew_metadata_refresh_if_stale
   profile_mark "Homebrew metadata freshness"
   UPDATE_REPORT_MODE=check
@@ -11417,6 +13275,8 @@ release_notes_lookup() {
   local tool version input=''
   while IFS=$'\t' read -r tool version; do
     [ -n "$tool" ] && [ -n "$version" ] || continue
+    # Recipes and App Store apps have no release notes source.
+    case "$tool" in usr:*|mas:*) continue ;; esac
     input="${input}${tool}"$'\t'"${version}"$'\t'"$(catalog_docs_url "$tool")"$'\t'"$(catalog_kind "$tool")"$'\t'"$(catalog_npm_pkg "$tool")"$'\t'"$(catalog_uv_pkg "$tool")"$'\n'
   done
   [ -n "$input" ] || return 0
@@ -11662,10 +13522,14 @@ try:
 except (OSError, ValueError):
     data = {}
 if not isinstance(data, dict): data = {}
+def portable(tool): return isinstance(tool, str) and not tool.startswith("usr:")
+excluded = data.get("excluded")
+holds = data.get("holds")
 doc = {"schema": "aiup-export-v1", "exported": datetime.date.today().isoformat(), "aiup": version,
        "tools": names("AIUP_EXPORT_TOOLS"),
        "homebrew": {"formulae": names("AIUP_EXPORT_FORMULAE"), "casks": names("AIUP_EXPORT_CASKS")},
-       "preferences": {"excluded": data.get("excluded") or [], "holds": data.get("holds") or {},
+       "preferences": {"excluded": [tool for tool in excluded if portable(tool)] if isinstance(excluded, list) else [],
+                       "holds": {tool: until for tool, until in holds.items() if portable(tool)} if isinstance(holds, dict) else {},
                        "groups": data.get("groups") or {}, "cleanup": data.get("cleanup", "")}}
 text = json.dumps(doc, indent=2) + "\n"
 if not target:
@@ -11703,9 +13567,11 @@ brew_name = re.compile(r"[A-Za-z0-9][A-Za-z0-9@+._/-]*")
 def strings(value): return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
 # Tool ids as preferences store them; anything else (a newline, say) is dropped.
 tool_id = re.compile(r"[A-Za-z0-9:@._/+-]+")
-def tool_ids(value): return [v for v in strings(value) if tool_id.fullmatch(v)]
+def portable(tool): return not tool.startswith("usr:") and tool_id.fullmatch(tool)
+def tool_ids(value): return [v for v in strings(value) if portable(v)]
 def mapping(value): return value if isinstance(value, dict) else {}
 for tool in strings(doc.get("tools")):
+    if tool.startswith("usr:"): continue
     print(("tool\t" if tool in ids else "unknown\t") + re.sub(r"[\x00-\x1f\x7f]", "", tool))
 brew = doc.get("homebrew") if isinstance(doc.get("homebrew"), dict) else {}
 for kind in ("formulae", "casks"):
@@ -11714,7 +13580,7 @@ for kind in ("formulae", "casks"):
 prefs = doc.get("preferences") if isinstance(doc.get("preferences"), dict) else {}
 holds = {}
 for tool, until in mapping(prefs.get("holds")).items():
-    if not tool_id.fullmatch(tool): continue
+    if not portable(tool): continue
     try: holds[tool] = datetime.date.fromisoformat(str(until)).isoformat()
     except ValueError: pass
 clean = {"excluded": tool_ids(prefs.get("excluded")), "holds": holds,
@@ -11869,11 +13735,13 @@ usage() {
 aiup $AIUP_VERSION · keeps the AI and developer tools on this Mac current
 
 Everyday:
-  aiup                     Update installed catalog tools and Homebrew packages (also: full, core)
+  aiup                     Update installed catalog tools, Homebrew packages and enabled recipes
+                           (also: full, core). Report App Store updates by default.
   aiup list                Interactive catalog: browse, install, update, remove, docs (press ? for keys)
   aiup check [tools...]    Compare installed and latest versions, with what's new; changes nothing
   aiup plan                Preview what a run would do, with release notes for each update
-  aiup only <tools...>     Update (or install, where supported) just these tools
+  aiup only <tools...>     Update (or install, where supported) just these tools.
+                           Name a recipe as usr:ID and an App Store app as mas:APPID
   aiup install             Pick catalog tools to install
   aiup remove [tools...]   Pick installed tools to uninstall, or name them
 
@@ -11903,6 +13771,14 @@ Preferences:
   aiup group check|run NAME      Check or update a group's installed members
   aiup group remove NAME         Remove a group
   aiup settings cleanup auto|review  Clean removed-app records automatically, or review first
+  aiup settings mas auto|report|off  App Store updates through the mas command: update them
+                                 automatically, report them (the default), or leave them out
+  aiup settings recipes on|off   Run your own recipes for tools the catalog does not know
+                                 (off by default; see aiup recipe)
+  aiup recipe [list]             Your recipes and whether each one is approved
+  aiup recipe add ID             Add a template for a new recipe to the recipe file
+  aiup recipe approve [ID]       Show new or changed recipes and ask before each one runs
+  aiup recipe path               Print where the recipe file is
   aiup channel [TOOL [CHANNEL]]  Tools with more than one install channel, each channel's
                                  latest version, or pick one: brew, npm, uv, vendor, default
   aiup channel --policy [newest|keep|brew]  Where tools without a pick install from: the
@@ -11975,8 +13851,11 @@ Settings (environment variables, set to 0 to turn off):
 Scans are local (PATH, app bundles, Homebrew inventory); nothing about your Mac
 is uploaded. Update runs are unattended: Homebrew confirmations are accepted
 and updaters receive no terminal input. A run asks only before adding a new
-Homebrew tap, before switching an app to Homebrew, and before installing an
-npm release that lost its provenance record. Runs keep required infrastructure
+Homebrew tap, before switching an app to Homebrew, before installing an
+npm release that lost its provenance record, and before a new or changed
+recipe runs (in a terminal; without one, the recipe waits for
+\`aiup recipe approve\`). App Store updates are reported by default. They need
+mas and an App Store sign-in. mas never uses sudo. Runs keep required infrastructure
 (currently fzf) current, then update installed tools; missing tools are added
 only by \`aiup install\` or \`aiup only <tool>\`, dependencies first
 (brew, then npm/uv, then the tool). The initial Homebrew installer stays
@@ -12014,6 +13893,14 @@ resolve_tools() {
         [ "$arg" != bf:node ] || { out+=(npm); continue; }
         catalog_covers_brew "$name" && { error "Use the catalog ID for $name"; return 1; }
         tool_is_present "$arg" || { error "Homebrew package is not installed: $arg"; return 1; }
+        out+=("$arg") ;;
+      # A recipe that is missing, refused or off is reported on its own row.
+      usr:*)
+        case "$arg" in *[[:cntrl:]]*) error "Invalid recipe ID: use 1 to 40 lowercase letters, digits and dashes."; return 1 ;; esac
+        out+=("$arg") ;;
+      mas:*)
+        case "${arg#mas:}" in ''|*[!0-9]*) error "Invalid App Store ID: $arg"; return 1 ;; esac
+        [ "${#arg}" -le 19 ] || { error "Invalid App Store ID: $arg"; return 1; }
         out+=("$arg") ;;
       *)
         if catalog_manifest_field "$arg" 1 >/dev/null 2>&1; then out+=("$arg")
@@ -12053,6 +13940,10 @@ installed_update_tools() {
   for name in $(printf '%s\n' "$AIUP_BREW_CASK_VERSIONS" | awk 'NF {print $1}'); do
     catalog_covers_brew "$name" || printf 'bc:%s\n' "$name"
   done
+  # App Store apps, then your own recipes. Both need extra_items_prime in the
+  # calling shell first, since this usually runs in a subshell.
+  mas_installed_ids
+  recipes_installed_ids
 }
 
 cmd_update_installed() {
@@ -12064,6 +13955,9 @@ cmd_update_installed() {
   local -a selected=()
   brew_cache_load
   ensure_system_npm_prefix
+  AIUP_RECIPES_ASK=1
+  extra_items_prime --all
+  recipes_report_problems
   while IFS= read -r tool; do [ -z "$tool" ] || selected+=("$tool"); done < <(installed_update_tools)
   update_report_begin "${AIUP_REQUIRED_TOOLS[@]}" "${selected[@]}" || return 1
   main_update "${selected[@]}"
@@ -12373,7 +14267,8 @@ brew_attestations_setup() {
 # Prints npm or uv when TOOL can update in a lane.
 lane_kind_for() {
   local tool="$1" policy formula
-  case "$tool" in bf:*|bc:*) return 1 ;; esac
+  # Recipes and App Store apps stay in the main sequence.
+  case "$tool" in bf:*|bc:*|usr:*|mas:*) return 1 ;; esac
   case "$AIUP_REQUIRED_UPDATED" in *"|$tool|"*) return 1 ;; esac
   # A missing tool stays in the main sequence, which skips it unless asked to install.
   if [ "$NO_INSTALL" -eq 1 ] && ! tool_is_present "$tool"; then return 1; fi
@@ -12396,7 +14291,7 @@ lane_kind_for() {
 
 # True when TOOL only uses Homebrew, so it can run while the lanes do.
 lane_safe_beside() {
-  case "$1" in bf:*|bc:*) return 0 ;; esac
+  case "$1" in bf:*|bc:*) return 0 ;; usr:*|mas:*) return 1 ;; esac
   ! tool_custom_updater "$1" || return 1
   case "$(catalog_kind "$1")" in brew-formula|brew-cask) return 0 ;; esac
   return 1
@@ -12503,7 +14398,10 @@ lane_file() {
 lane_run() {
   local dir="$1" tool rc started file
   shift
-  exec 4>/dev/null 6>&- </dev/null
+  # The lane writes only to its own files. The caller's stdout is the main
+  # run's redacting sink, which must not wait for the lane to end.
+  exec 4>/dev/null 6>&- 7>&- </dev/null >/dev/null 2>&1
+  AIUP_REPORT_SINK=0
   trap - INT TERM HUP
   AIUP_LANE=1
   for tool in "$@"; do
@@ -12518,7 +14416,7 @@ lane_run() {
     # nothing lands in the middle of the tool the main sequence is running.
     UPDATE_REPORT_LOG="$file.log"
     : > "$file.log"
-    run_tool_update_impl "$tool" >> "$file.log" 2>&1 || rc=$?
+    report_capture "$file.log" 0 run_tool_update_impl "$tool" || rc=$?
     printf '%s\t%s\t%s\t%s\n' "$rc" "$AIUP_LAST_UPDATE_STATUS" "$(( $(date +%s) - started ))" \
       "$(printf '%s' "$UPDATE_REPORT_NOTE" | tr '\t\r\n' '   ')" > "$file.next" && mv -f "$file.next" "$file.result"
   done
@@ -12565,6 +14463,7 @@ lanes_finish() {
     UPDATE_REPORT_NOTE="$note"
     UPDATE_REPORT_WARNING=0
     UPDATE_REPORT_LOG_START="$(wc -c < "$UPDATE_REPORT_LOG")"
+    # Already redacted by the lane's own sink.
     cat "$file.log" >> "$UPDATE_REPORT_LOG" 2>/dev/null || true
     UPDATE_REPORT_LOG_END="$(wc -c < "$UPDATE_REPORT_LOG")"
     UPDATE_REPORT_TOOL_SECONDS="${seconds:-0}"
@@ -12626,7 +14525,7 @@ main_update() {
   ensure_catalog_deps "${tools[@]}" || return 1
   # With a report, Ctrl-C stops after the current tool and still prints the
   # results; tools not reached stay pending for aiup resume.
-  local saved_traps='' index=0 prefetched=0 sink
+  local saved_traps='' index=0 prefetched=0
   local -a after_lanes=()
   if [ "$UPDATE_REPORT_ACTIVE" -eq 1 ]; then
     saved_traps="$(trap -p INT TERM HUP)"
@@ -12643,18 +14542,12 @@ main_update() {
     if [ "$prefetched" -eq 0 ] && [ -n "${_AIUP_BREW_UPDATED:-}" ] && [ "$UPDATE_REPORT_ACTIVE" -eq 1 ]; then
       prefetched=1
       if [ "$AIUP_VERBOSE" -eq 1 ]; then
-        exec 5> >(tee -a "$UPDATE_REPORT_LOG")
-        sink=$!
-        UPDATE_REPORT_CAPTURING=1
-        brew_prefetch_upgrades "${tools[@]:$((index - 1))}" >&5 2>&1 || true
-        exec 5>&-
-        wait "$sink" 2>/dev/null || true
-        UPDATE_REPORT_CAPTURING=0
+        report_capture "$UPDATE_REPORT_LOG" 1 brew_prefetch_upgrades "${tools[@]:$((index - 1))}" || true
       else
-        brew_prefetch_upgrades "${tools[@]:$((index - 1))}" >> "$UPDATE_REPORT_LOG" 2>&1 || true
+        report_capture "$UPDATE_REPORT_LOG" 0 brew_prefetch_upgrades "${tools[@]:$((index - 1))}" || true
         lanes_runtimes_first "${tools[@]:$((index - 1))}"
         [ "$AIUP_INTERRUPTED" -eq 0 ] || break
-        lanes_start "${tools[@]:$((index - 1))}" >> "$UPDATE_REPORT_LOG" 2>&1 || true
+        report_capture "$UPDATE_REPORT_LOG" 0 lanes_start "${tools[@]:$((index - 1))}" || true
       fi
       [ "$AIUP_INTERRUPTED" -eq 0 ] || break
     fi
@@ -12674,7 +14567,7 @@ main_update() {
   AIUP_CASK_GATE_JSON=''
   AIUP_CASK_GATE_TOKENS=''
   if [ "$UPDATE_REPORT_ACTIVE" -eq 1 ]; then
-    [ "$UPDATE_REPORT_MODE" != update ] || post_update_cleanup >> "$UPDATE_REPORT_LOG" 2>&1 || true
+    [ "$UPDATE_REPORT_MODE" != update ] || report_capture "$UPDATE_REPORT_LOG" "$AIUP_VERBOSE" post_update_cleanup || true
     trap - INT TERM HUP
     [ -z "$saved_traps" ] || eval "$saved_traps"
   fi
@@ -12819,6 +14712,7 @@ parse_args() {
       while IFS= read -r line; do
         [ -n "$line" ] && selected+=("$line")
       done <<< "$resolved"
+      AIUP_RECIPES_ASK=1
       update_report_begin "${AIUP_REQUIRED_TOOLS[@]}" "${selected[@]}" || return 1
       main_update "${selected[@]}"
       ;;
@@ -12910,9 +14804,24 @@ parse_args() {
     settings)
       case "${args[1]:-}" in
         cleanup) [ "${#args[@]}" -eq 3 ] || { usage_error 'expected: aiup settings cleanup auto|review'; return 2; }; preferences cleanup "${args[2]}" ;;
-        '') { printf 'Cleanup mode · %s\tChange with: aiup settings cleanup auto|review\n' "$(preferences setting cleanup)"; printf 'Tool exclusions, holds and groups\tView all values: aiup preferences. Exclude Homebrew apps with their bc:<name> ID.\n'; } | ui_cards settings ;;
-        *) usage_error 'expected: aiup settings [cleanup auto|review]'; return 2 ;;
+        mas) [ "${#args[@]}" -eq 3 ] || { usage_error 'expected: aiup settings mas auto|report|off'; return 2; }; preferences mas "${args[2]}" ;;
+        recipes) [ "${#args[@]}" -eq 3 ] || { usage_error 'expected: aiup settings recipes on|off'; return 2; }; preferences recipes "${args[2]}" ;;
+        '')
+          local settings_cleanup settings_mas settings_recipes
+          settings_cleanup="$(preferences setting cleanup)" || return 1
+          settings_mas="$(preferences setting mas)" || return 1
+          settings_recipes="$(preferences setting recipes)" || return 1
+          {
+            printf 'Cleanup mode · %s\tChange with: aiup settings cleanup auto|review\n' "$settings_cleanup"
+            printf 'App Store updates · %s\tDefault: report. Change with aiup settings mas auto|report|off. Needs the mas command.\n' "$settings_mas"
+            printf 'Recipes · %s\tChange with: aiup settings recipes on|off. Edit them with: aiup recipe\n' "$settings_recipes"
+            printf 'Tool exclusions, holds and groups\tView all values: aiup preferences. Exclude Homebrew apps with their bc:<name> ID.\n'
+          } | ui_cards settings ;;
+        *) usage_error 'expected: aiup settings [cleanup auto|review | mas auto|report|off | recipes on|off]'; return 2 ;;
       esac
+      ;;
+    recipe)
+      cmd_recipe "${args[@]:1}"
       ;;
     preferences)
       preferences show
@@ -13085,6 +14994,9 @@ state_sweep_stale_temporaries() {
     find "$AVAILABLE_VERSION_CACHE_DIR" -maxdepth 1 -type f -name '.*' -mmin +60 -exec rm -f {} + 2>/dev/null || true
   [ ! -d "$STATE_DIR/downloads" ] || [ -L "$STATE_DIR/downloads" ] || \
     find "$STATE_DIR/downloads" -mindepth 1 -maxdepth 1 -type d -name 'installer.*' -mmin +60 -exec rm -rf {} + 2>/dev/null || true
+  # report_capture removes its FIFO folder at once; this catches a crash.
+  [ ! -d "$STATE_DIR/logs" ] || [ -L "$STATE_DIR/logs" ] || \
+    find "$STATE_DIR/logs" -mindepth 1 -maxdepth 1 -type d -name '*.sink.*' -mmin +60 -exec rm -rf {} + 2>/dev/null || true
   [ ! -d "$STATE_DIR/downloads/screenpipe" ] || [ -L "$STATE_DIR/downloads/screenpipe" ] || \
     find "$STATE_DIR/downloads/screenpipe" -mindepth 1 -maxdepth 1 -mmin +60 \( -name 'screenpipe-*.dmg' -o -name 'staged-*' -o -name 'mount-*' \) \
       -exec sh -c 'for d; do [ -d "$d" ] && { rmdir "$d" 2>/dev/null || case "$d" in */staged-*) rm -rf "$d" ;; esac; } || rm -f "$d"; done' sh {} + 2>/dev/null || true

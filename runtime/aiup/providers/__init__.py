@@ -51,6 +51,7 @@ CHANNEL_MODULES: Dict[str, str] = {
     "fwupd": "fwupd",
     "vendor": "vendor",
     "script": "script",
+    "recipe": "recipe",           # user recipes (usr:ID), catalog/recipes.py
 }
 
 _LOCK = threading.RLock()

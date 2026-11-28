@@ -169,7 +169,8 @@ def _work(state: RunState, job: Job, sink: Sink, in_lane: bool) -> Tuple[Outcome
     live = _installed(ctx, provider, target)
     before = (live.version or "unknown") if live is not None else job.before
     if job.op == "update" and live is None:
-        again = "." if job.package else "; aiup only " + job.tool + " installs it again."
+        again = "." if job.package or job.tool.startswith("usr:") else (
+            "; aiup only " + job.tool + " installs it again.")
         return Outcome("skipped", "No longer installed through " + channel_label(target.channel) + again), job.before
     held = lock_note(ctx, provider)
     if held:
@@ -236,8 +237,9 @@ def _after_success(state: RunState, job: Job, provider: "Provider", target: Targ
     after = _installed(ctx, provider, target)
     if after is None:
         return Outcome("failed", job.tool + " is not found after the " + job.op + ".")
-    if not job.package:
-        # Install methods are kept per catalog tool; a package's manager is part of its id.
+    if not job.package and not job.tool.startswith("usr:"):
+        # Install methods are kept per catalog tool; a package's manager and a
+        # recipe's id already say how it was installed.
         write_method(ctx, job.tool, target.channel)
     forget(ctx, job.tool, target.channel)
     note = _after_change(state, job, provider, target, after, sink, in_lane)
@@ -572,7 +574,7 @@ def _launch(state: RunState, tool: str, step: Step, decision: PrivilegeDecision,
                                    timeout=step.timeout, env=env or None, interactive=step.interactive,
                                    cancel=state.cancel, on_tick=on_tick, tick_seconds=1.0, grace=STEP_GRACE,
                                    new_group=detach, stdout_to_stderr=ctx.json_output,
-                                   idle_timeout=idle, contain=contain)
+                                   idle_timeout=idle, contain=contain, cwd=step.cwd or None)
         finally:
             forget_provider(provider)
     if result.interrupted or (in_lane and state.interrupted and not result.ok(step.ok_codes)):

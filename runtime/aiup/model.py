@@ -87,6 +87,7 @@ class Step:
     download: str = ""           # script steps: URL the engine downloads first; argv gets the file path as {file}
     on_fail: str = "stop"        # "stop" | "next": on failure run the next step; on success skip exactly the next step
     confirm: str = ""            # a yes/no question the engine asks first ("Add and trust tap X?"); default no
+    cwd: str = ""                # folder the step runs in ("" = aiup's own); recipes run in the home folder
     idle_timeout: Optional[float] = None   # seconds without output before the tree is stopped (not for interactive steps or runs with a terminal)
 
 

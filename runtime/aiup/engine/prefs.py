@@ -39,12 +39,14 @@ MAX_FILE_BYTES = 1024 * 1024
 
 GROUP_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 PACKAGE_ID = re.compile(r"pkg:[a-z0-9][a-z0-9-]*:[A-Za-z0-9@+._/:-]+")
+RECIPE_ID = re.compile(r"usr:[a-z0-9][a-z0-9-]{0,39}")   # a user recipe (catalog/recipes.py)
 TOOL_ID = re.compile(r"[a-z0-9][a-z0-9-]*")
 
 SYSTEM_SETTINGS = ("report", "ask", "auto")
 EXTRAS_SETTINGS = ("auto", "report", "off")
 AUR_SETTINGS = ("review", "trust")
 CLEANUP_SETTINGS = ("auto", "review")
+RECIPES_SETTINGS = ("on", "off")
 
 COMMON_POLICIES = ("newest", "keep")
 LINUX_POLICIES = ("system", "pacman", "aur", "apt", "dnf", "zypper", "brew", "flatpak", "snap", "nix")
@@ -96,6 +98,7 @@ class Settings:
     aur: str = "review"      # 7.2: review | trust
     cleanup: str = "auto"    # stored for portability; no effect here
     extras: Mapping[str, str] = field(default_factory=dict)   # 6.8: lane -> auto | report | off, non-defaults only
+    recipes: str = "off"     # on | off: user recipes (catalog/recipes.py); off never reads recipes.conf
 
     def extras_mode(self, os_name: str, manager: str) -> str:
         """auto, report or off for one lane; "off" for a manager that is not a lane here."""
@@ -127,10 +130,12 @@ class Preferences:
     extras: Dict[str, str] = field(default_factory=dict)
     extra: Dict[str, object] = field(default_factory=dict)
     extras_unknown: Dict[str, object] = field(default_factory=dict)   # lanes or settings from a newer aiup, kept
+    recipes: str = "off"
 
     def settings(self) -> Settings:
         """The settings part."""
-        return Settings(system=self.system, aur=self.aur, cleanup=self.cleanup, extras=dict(self.extras))
+        return Settings(system=self.system, aur=self.aur, cleanup=self.cleanup, extras=dict(self.extras),
+                        recipes=self.recipes)
 
     def to_json(self) -> Dict[str, object]:
         """The document written to disk (unknown keys kept)."""
@@ -144,6 +149,10 @@ class Preferences:
             data["system"] = self.system
         if self.aur != "review":
             data["aur"] = self.aur
+        if self.recipes == "on":
+            data["recipes"] = "on"
+        else:
+            data.pop("recipes", None)
         lanes: Dict[str, object] = {k: v for k, v in self.extras_unknown.items() if k not in self.extras}
         lanes.update(self.extras)
         if lanes:
@@ -157,14 +166,14 @@ class Preferences:
 
 
 class IdRules:
-    """Which ids preferences accept: catalog ids plus ``pkg:<manager>:<name>``."""
+    """Which ids preferences accept: catalog ids plus ``pkg:<manager>:<name>`` and ``usr:<recipe>``."""
 
     def __init__(self, catalog_ids: AbstractSet[str]) -> None:
         self.catalog_ids = catalog_ids
 
     def valid(self, tool: str) -> bool:
         """An id that exclusions and holds may name."""
-        return tool in self.catalog_ids or bool(PACKAGE_ID.fullmatch(tool))
+        return tool in self.catalog_ids or bool(PACKAGE_ID.fullmatch(tool)) or bool(RECIPE_ID.fullmatch(tool))
 
     def managed(self, tool: str) -> bool:
         """An id a group may hold (catalog tools only, as on macOS)."""
@@ -230,9 +239,10 @@ def _parse(data: object, ids: IdRules) -> Preferences:
     cleanup = _choice(data, "cleanup", CLEANUP_SETTINGS, "auto", "Invalid cleanup setting")
     system = _choice(data, "system", SYSTEM_SETTINGS, "ask", "Invalid system setting")
     aur = _choice(data, "aur", AUR_SETTINGS, "review", "Invalid aur setting")
+    recipes = _choice(data, "recipes", RECIPES_SETTINGS, "off", "Invalid recipes setting")
     raw_extras = data.get("extras", {})
     extras = valid_extras(raw_extras)
-    known = {"excluded", "holds", "groups", "cleanup", "welcomed", "system", "aur"}
+    known = {"excluded", "holds", "groups", "cleanup", "welcomed", "system", "aur", "recipes"}
     rest = {k: v for k, v in data.items() if k not in known and k != "extras"}
     unknown: Dict[str, object] = {}
     if isinstance(raw_extras, dict):
@@ -241,7 +251,7 @@ def _parse(data: object, ids: IdRules) -> Preferences:
         excluded=list(excluded), holds={str(k): str(v) for k, v in holds.items()},
         groups={str(k): list(v) for k, v in groups.items()}, cleanup=cleanup,
         welcomed=data.get("welcomed") is True, system=system, aur=aur,
-        extras=extras, extra=rest, extras_unknown=unknown,
+        extras=extras, extra=rest, extras_unknown=unknown, recipes=recipes,
     )
 
 
@@ -296,7 +306,8 @@ def read_settings(dirs: Dirs) -> Settings:
     return Settings(system=pick("system", SYSTEM_SETTINGS, "ask"),
                     aur=pick("aur", AUR_SETTINGS, "review"),
                     cleanup=pick("cleanup", CLEANUP_SETTINGS, "auto"),
-                    extras=valid_extras(data.get("extras")))
+                    extras=valid_extras(data.get("extras")),
+                    recipes=pick("recipes", RECIPES_SETTINGS, "off"))
 
 
 # ----- writing -----------------------------------------------------------------
@@ -378,7 +389,7 @@ def _require_id(ids: IdRules, tool: str) -> None:
         raise PreferencesError("{} is a whole package lane, not one package. Use aiup settings extras {} off "
                                "to skip that lane.".format(tool, lane.group(1)))
     if not ids.valid(tool):
-        raise PreferencesError("Use a catalog ID or a pkg:<manager>:<name> package ID")
+        raise PreferencesError("Use a catalog ID, a pkg:<manager>:<name> package ID or a usr:<recipe> ID")
 
 
 def set_group(prefs: Preferences, ids: IdRules, name: str, tools: List[str]) -> None:
@@ -420,7 +431,7 @@ def set_extras(prefs: Preferences, manager: str, value: str, os_name: str) -> No
 
 
 def set_setting(prefs: Preferences, key: str, value: str, os_name: str) -> None:
-    """``aiup settings KEY VALUE`` for cleanup, system and aur (extras: :func:`set_extras`)."""
+    """``aiup settings KEY VALUE`` for cleanup, system, aur and recipes (extras: :func:`set_extras`)."""
     if key == "cleanup":
         if value not in CLEANUP_SETTINGS:
             raise PreferencesError("Choose auto or review")
@@ -435,8 +446,16 @@ def set_setting(prefs: Preferences, key: str, value: str, os_name: str) -> None:
         if value not in AUR_SETTINGS:
             raise PreferencesError("Choose review or trust")
         prefs.aur = value
+    elif key == "recipes":
+        if value not in RECIPES_SETTINGS:
+            raise PreferencesError("Choose on or off")
+        prefs.recipes = value
     else:
         raise PreferencesError("Unknown setting: " + key)
+
+
+def _importable(ids: IdRules, tool: str) -> bool:
+    return ids.valid(tool) and not RECIPE_ID.fullmatch(tool)
 
 
 def merge(prefs: Preferences, ids: IdRules, incoming: object) -> None:
@@ -444,18 +463,20 @@ def merge(prefs: Preferences, ids: IdRules, incoming: object) -> None:
 
     Exclusions are added, a later hold date wins, a group of the same name is
     replaced, and cleanup, system, aur and each extras lane are taken from the
-    file when valid (macOS ``preferences merge``). Unknown ids are skipped.
+    file when valid (macOS ``preferences merge``). Unknown ids are skipped,
+    and so are ``usr:`` recipe ids: recipes belong to one computer and are
+    never imported. The ``recipes`` setting is not taken either.
     """
     if not isinstance(incoming, dict):
         raise PreferencesError("Invalid imported preferences")
     for tool in incoming.get("excluded") or []:
-        if isinstance(tool, str) and ids.valid(tool) and tool not in prefs.excluded:
+        if isinstance(tool, str) and _importable(ids, tool) and tool not in prefs.excluded:
             prefs.excluded.append(tool)
     prefs.excluded = sorted(prefs.excluded)
     holds = incoming.get("holds") or {}
     if isinstance(holds, dict):
         for tool, until in holds.items():
-            if not ids.valid(str(tool)):
+            if not _importable(ids, str(tool)):
                 continue  # unknown ids are skipped before their dates are read
             date = _parse_date(until).isoformat()
             if date > prefs.holds.get(str(tool), ""):

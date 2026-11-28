@@ -17,6 +17,7 @@ Front door for `docs/`: find the right aiup document in one read. Up: [README](.
 | JSON, exit status, scripts, export, import, another Mac | [scripting.md](scripting.md) | Using aiup from scripts |
 | notify, notifications, cron, launchd, schedule | [notify.md](notify.md) | `aiup notify` and how to schedule it yourself |
 | fleet, several computers, SSH, Tailscale, tailnet, remote | [fleet.md](fleet.md) | `aiup fleet`: one command updates every computer you list |
+| recipes, Pi-hole, own updater, tools the catalog lacks, `usr:` | [recipes.md](recipes.md) | `aiup recipe`: cover a tool yourself, off until you turn it on |
 | detected commands, ownership, version evidence | [command-insights.md](command-insights.md) | How detected commands are recognized |
 | public counts, showcase, site metrics | [public-catalog-facts.md](public-catalog-facts.md) | Definitions behind published catalog numbers |
 | catalog policy, candidates, managed vs detected | [catalog-research.md](catalog-research.md) | Standing catalog policy and candidate notebook |
@@ -38,6 +39,7 @@ graph LR
   DX --> SC[scripting]
   SC --> NT[notify]
   SC --> FL[fleet]
+  SC --> RC[recipes]
   DX --> HB[homebrew]
   DX --> CT[catalog]
   CT --> PF[public-catalog-facts]

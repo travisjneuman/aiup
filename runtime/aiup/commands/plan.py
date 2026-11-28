@@ -81,6 +81,8 @@ def _card(ctx: "Context", catalog: "Catalog", tool: str, item: Optional[CheckIte
           notes: Dict[str, str]) -> Card:
     if policy:
         return (tool + " · leave unchanged", policy)
+    if item is not None and item.row.result == "deferred":
+        return (tool + " · deferred", item.row.note)
     mark = _rights_mark(ctx, item)
     suffix = " · " + mark if mark else ""
     if item is not None and item.row.result == "update":

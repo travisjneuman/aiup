@@ -35,9 +35,11 @@ PLATFORMS = ("linux", "windows", "all")
 SYSTEM_SETTINGS = ("report", "ask", "auto")
 AUR_SETTINGS = ("review", "trust")
 CLEANUP_SETTINGS = ("auto", "review")
+RECIPES_SETTINGS = ("on", "off")
+RECIPE_USAGE = "aiup recipe [list | add ID | approve [ID] | path]"
 ISSUES_URL = "https://github.com/travisjneuman/aiup/issues"
 # Inventory managers that can follow `packages/` in --category.
-NOT_PACKAGE_MANAGERS = ("vendor", "script")
+NOT_PACKAGE_MANAGERS = ("vendor", "script", "recipe")
 
 _BOOL_FLAGS = ("--dry-run", "--json", "--verbose", "--show-unchanged", "--force", "--no-install",
                "--plain", "--refresh", "--timings")
@@ -260,7 +262,7 @@ def _parse_settings(args: Args, words: List[str]) -> None:
     linux = args.os_name == "linux"
     usage = ("aiup settings [cleanup auto|review | system report|ask|auto"
              + (" | aur review|trust" if linux else "")
-             + " | extras [MANAGER auto|report|off]]")
+             + " | recipes on|off | extras [MANAGER auto|report|off]]")
     _take_options(words, (), "settings")
     if not words:
         return
@@ -270,13 +272,23 @@ def _parse_settings(args: Args, words: List[str]) -> None:
         # The manager names and modes are checked in engine.prefs.set_extras.
         _expect(len(words) in (0, 2), "aiup settings extras [MANAGER auto|report|off]")
         return
-    choices = {"cleanup": CLEANUP_SETTINGS, "system": SYSTEM_SETTINGS, "aur": AUR_SETTINGS}.get(sub)
+    choices = {"cleanup": CLEANUP_SETTINGS, "system": SYSTEM_SETTINGS, "aur": AUR_SETTINGS,
+               "recipes": RECIPES_SETTINGS}.get(sub)
     if choices is None:
         raise UsageError("expected: " + usage)
     if sub == "aur" and not linux:
         raise AiupError("AUR is Linux only")
     _expect(len(words) == 1 and words[0] in choices,
             "aiup settings {} {}".format(sub, "|".join(choices)))
+
+
+def _parse_recipe(args: Args, words: List[str]) -> None:
+    """aiup recipe [list | add ID | approve [ID] | path]; the ID is checked by the command."""
+    _take_options(words, (), "recipe")
+    sub = words.pop(0) if words else "list"
+    args.subcommand = sub
+    counts = {"list": (0, 0), "path": (0, 0), "add": (1, 1), "approve": (0, 1)}.get(sub)
+    _expect(counts is not None and counts[0] <= len(words) <= counts[1], RECIPE_USAGE)
 
 
 def _parse_channel(args: Args, words: List[str]) -> None:
@@ -429,6 +441,9 @@ def parse(argv: Sequence[str], os_name: Optional[str] = None) -> Args:
     elif typed == "settings":
         args.command = "settings"
         _parse_settings(args, words)
+    elif typed == "recipe":
+        args.command = "recipe"
+        _parse_recipe(args, words)
     elif typed == "channel":
         args.command = "channel"
         _parse_channel(args, words)
@@ -524,7 +539,14 @@ Preferences:
   aiup settings extras [MANAGER auto|report|off]  Package lanes a plain run covers (npm,
                                  uv, cargo, mise, gem and others): update them (auto), list
                                  updates only (report), or skip them (off). No MANAGER lists all
-{aur}  aiup settings cleanup auto|review  Stored so exports stay portable; no effect here
+{aur}  aiup settings recipes on|off  Use your own recipes for tools the catalog does not cover
+                                 (off by default; see aiup recipe and docs/recipes.md)
+  aiup settings cleanup auto|review  Stored so exports stay portable; no effect here
+  aiup recipe [list]       Your recipes with their state: off, new, changed, approved, error
+                           or other OS, and the path of the recipes file
+  aiup recipe add ID       Add a template for a recipe; edit it, then approve it
+  aiup recipe approve [ID] Show each new or changed recipe and ask before it may run
+  aiup recipe path         Print the path of the recipes file
   aiup channel [TOOL [CHANNEL]]  Tools with more than one install channel, each channel's
                                  latest version, or pick one: {picks}
   aiup channel --policy {policy}  Where tools without a pick install from: the
@@ -647,6 +669,11 @@ def _dispatch(args: Args) -> int:
     ctx: Optional["Context"] = None
     if args.command != "catalog" and not args.command.startswith("__"):
         ctx = _context(args, catalog)
+    if args.command in ("update", "check") and not args.dry_run:
+        # A plain run, aiup only and aiup check may ask about a new or changed user recipe.
+        from aiup.catalog import recipes
+
+        recipes.allow_questions(True)
     return int(run(args, ctx))
 
 

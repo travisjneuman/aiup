@@ -1,5 +1,22 @@
 # Changelog
 
+## 2026.11.28-01
+
+- New: `aiup fleet system` runs `aiup system` on every computer, and `aiup fleet --system` runs a plain update and then `aiup system` on each one. Typing the command is the approval, so fleet sends `aiup system --yes`. sudo still runs as `sudo -n` and never prompts, and fleet never restarts anything. A row says "reboot needed" when a computer reports one. A computer with an older aiup shows "aiup too old for fleet system".
+- New: `aiup system --yes` runs the system upgrade without its question. `aiup system` now ends with one line saying whether a reboot is needed, and which services want a restart, on Arch, Debian and Ubuntu, Fedora and openSUSE. aiup never reboots or restarts anything itself.
+- New (Linux and Windows): a plain run covers packages you installed with npm, pnpm, bun, uv, pipx, cargo, go, gem, rustup, mise and editor extensions (VS Code, Cursor, Windsurf, VSCodium), plus Linuxbrew or Scoop as before. `aiup settings extras MANAGER auto|report|off` sets each lane: update, only list updates, or skip. Firmware through fwupd is listed on Linux and never installed. One manager's updates run together where it supports that.
+- New (Linux and Windows): each command has one owner. When two managers install the same command, aiup updates the copy that runs first and `aiup attention` says which copy is covered twice or runs first.
+- New: `aiup coverage --new` lists what turned up or went away since the last plain run, and a plain run prints one line when something new appeared.
+- New: recipes cover a tool the catalog doesn't know, such as Pi-hole or a vendor CLI with its own updater. They live in one file you own, are off until `aiup settings recipes on`, run no shell, refuse hidden or direction-changing characters, need a yes in a terminal the first time and after every change, and are never exported or sent to other computers. `aiup recipe list|add ID|approve|path` manages them. `docs/recipes.md` has the format.
+- New (macOS): App Store apps show up through `mas` when it is installed. The lane only lists updates until you run `aiup settings mas auto`; `off` skips it.
+- Fixed: an update that reached the new version and then exited with an error (a restart step after the update, for example) is now counted as updated with a warning, and aiup no longer runs the tool's install script on top of it.
+- Fixed: without a terminal (fleet, cron, SSH), aiup no longer falls back to a tool's install script, which can start a setup wizard that waits forever. The tool is put off with "Run aiup only TOOL in a terminal." With a terminal, the script runs in it.
+- Fixed: install scripts and vendor updaters stop after 60 minutes, or 20 minutes without output when no terminal is attached, and everything they started stops with them.
+- Fixed (Linux and Windows): pnpm installs in `$PNPM_HOME/bin` were reported missing when that folder wasn't on PATH. aiup now looks there and says how to add it.
+- Fixed (Linux and Windows): removing old copies of a tool goes on after one fails, and never removes mise or asdf copies.
+- Security: installer downloads must end on the catalog's host, its own site, or a short list of known download hosts. On Windows an elevated run keeps installers in a folder only administrators can write. Secrets in output (tokens, keys, passwords in URLs) are hidden in logs and fleet output.
+- Security (fleet): SSH runs with no remote terminal, no connection sharing and no agent, X11 or port forwarding. Remote output is cleaned of control characters, lines are capped at 8 KiB, logs at 16 MiB, and a computer that prints more than 64 MiB is stopped. Logs are private to you. `aiup fleet discover` lists only computers owned by the same Tailscale user unless you add `--all-owners`.
+
 ## 2026.11.10-04
 
 - Fixed (Linux and Windows): a tool that pip installed into a Python install or virtual environment (for example `C:\Python313\Scripts\yt-dlp.exe`) was treated as the tool's own release copy, so aiup ran `yt-dlp -U`, which refuses and says to use pip. aiup now leaves pip's copies alone, as it already did for copies that a distro, Homebrew, Scoop, Chocolatey or winget owns. A copy that another channel reports is still updated there.

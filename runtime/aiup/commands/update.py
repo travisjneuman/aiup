@@ -53,14 +53,15 @@ def _run(args: "Args", ctx: "Context", catalog: "Catalog", tools: Sequence[str],
 def _resolve(catalog: "Catalog", words: Sequence[str]) -> List[str]:
     """Catalog ids for typed names and aliases, in order, without repeats.
 
-    Package ids (``pkg:<manager>:<name>``, from the picker) pass through; the
+    Package ids (``pkg:<manager>:<name>``, from the picker) and recipe ids
+    (``usr:<id>``) pass through; the
     plan updates those on this system's package extras managers.
     """
     out: List[str] = []
     for word in words:
         if word.startswith("det:"):
             raise AiupError("aiup only updates catalog tools and packages, not detected items: " + word)
-        tool = word if word.startswith("pkg:") else catalog.resolve(word)
+        tool = word if word.startswith(("pkg:", "usr:")) else catalog.resolve(word)
         if tool is None:
             raise AiupError("Unknown tool: " + word)
         if tool not in out:

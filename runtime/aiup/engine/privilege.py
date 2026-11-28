@@ -5,13 +5,16 @@ Rules this module enforces:
 - aiup never stores, pipes or caches a password. sudo always reads it from
   the terminal itself; aiup only keeps the progress line still while it asks.
 - sudo is used only for the system package managers (pacman, the AUR helper's
-  pacman calls, apt, dnf, zypper, snap) and never on Windows. A user-level
-  manager asking for sudo is refused. A ``helper-sudo`` step (paru, yay) runs
+  pacman calls, apt, dnf, zypper, snap) and for an approved user recipe that
+  sets ``sudo yes``, and never on Windows. A user-level manager asking for
+  sudo is refused. A ``helper-sudo`` step (paru, yay) runs
   as the user and calls sudo itself; aiup never wraps it, but it follows the
   same rules as a sudo step.
 - Outside an explicit action (``only``, ``install``, ``remove``, ``system``,
   the picker), a privileged step follows ``settings system``: ``report`` never
   runs it, ``ask`` needs one yes in a terminal, ``auto`` runs it.
+- A recipe's sudo step skips ``settings system``: approving the recipe's
+  digest is the yes. It never asks the system question.
 - Without a terminal sudo runs as ``sudo -n``: it works only when sudo needs
   no password, and a password request becomes ``deferred``.
 - Windows never elevates silently: a UAC prompt only from a desktop
@@ -33,6 +36,8 @@ if TYPE_CHECKING:
     from aiup.providers.base import Provider
 
 SUDO_PROVIDERS = frozenset({"pacman", "aur", "apt", "dnf", "zypper", "snap"})
+# User recipes: sudo only for an approved recipe that asks for it (catalog/recipes.py).
+RECIPE_PROVIDER = "recipe"
 PRIVILEGED = frozenset({"sudo", "helper-sudo", "polkit", "uac-possible", "elevated-required"})
 
 SUDO_NEEDS_TERMINAL = "needs sudo; run aiup in a terminal"
@@ -82,6 +87,8 @@ def decide(step: Step, provider: "Provider", op: str, explicit: bool, ctx: "Cont
         return _allow()
     if step.privilege not in PRIVILEGED:
         return _defer("refused: unknown privilege " + step.privilege)
+    if provider.name == RECIPE_PROVIDER:
+        return _recipe(step, ctx)
     gate = _settings_gate(provider, op, explicit, ctx, tool)
     if gate:
         return _defer(gate)
@@ -108,6 +115,23 @@ def _sudo(provider: "Provider", ctx: "Context") -> PrivilegeDecision:
         return _defer("refused: " + provider.name + " is not a system package manager, so aiup will not use sudo for it")
     if host.is_root():
         return _allow()  # already root (only with AIUP_ALLOW_ROOT=1)
+    if ctx.interactive:
+        return _allow(("sudo",))
+    return _allow(("sudo", "-n"))
+
+
+def _recipe(step: Step, ctx: "Context") -> PrivilegeDecision:
+    """An approved recipe's update: sudo only, never on Windows, ``sudo -n`` without a terminal."""
+    from aiup.catalog.recipes import WINDOWS_SUDO
+
+    if step.privilege != "sudo":
+        return _defer("refused: a recipe can only use sudo")
+    if ctx.os_name == "windows":
+        return _defer(WINDOWS_SUDO)
+    if step.interactive and not ctx.interactive:
+        return _defer(NEEDS_TERMINAL)
+    if host.is_root():
+        return _allow()
     if ctx.interactive:
         return _allow(("sudo",))
     return _allow(("sudo", "-n"))
@@ -155,6 +179,8 @@ def _settings_gate(provider: "Provider", op: str, explicit: bool, ctx: "Context"
 def needs_question(step: Step, provider: "Provider", op: str, explicit: bool, ctx: "Context") -> bool:
     """True when this step waits for the one ``settings system ask`` question."""
     if step.privilege not in PRIVILEGED or ctx.settings.system == "auto" or not ctx.interactive:
+        return False
+    if provider.name == RECIPE_PROVIDER:
         return False
     if explicit:
         return _asks_when_explicit(provider, op)
@@ -214,6 +240,22 @@ def confirm_step(ctx: "Context", question: str) -> str:
     known = ctx.confirmed.get(question)
     if known is not None:
         return "yes" if known else "no"
+    try:
+        answer = ask_yes_no(ctx, question)
+    except KeyboardInterrupt:
+        ctx.confirmed[question] = False
+        raise
+    if answer != "no-terminal":
+        ctx.confirmed[question] = answer == "yes"
+    return answer
+
+
+def ask_yes_no(ctx: "Context", question: str) -> str:
+    """Ask ``question [y/N]`` on stderr every time it is called. "yes", "no" or "no-terminal".
+
+    No terminal means "no-terminal"; end of input or anything but y/yes is no.
+    Ctrl-C at the question is raised again, so the run stops.
+    """
     if not ctx.interactive:
         return "no-terminal"
     try:
@@ -221,15 +263,12 @@ def confirm_step(ctx: "Context", question: str) -> str:
         sys.stderr.flush()
         answer = sys.stdin.readline()
     except KeyboardInterrupt:
-        ctx.confirmed[question] = False
         ctx.say("")
         raise
     except (OSError, ValueError):
         answer = ""
         ctx.say("")
-    yes = answer.strip().lower() in ("y", "yes")
-    ctx.confirmed[question] = yes
-    return "yes" if yes else "no"
+    return "yes" if answer.strip().lower() in ("y", "yes") else "no"
 
 
 def shown_command(step: Step, provider: "Provider", ctx: "Context") -> str:

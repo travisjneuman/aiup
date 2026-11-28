@@ -120,6 +120,10 @@ def _show_settings(ctx: "Context", ids: IdRules) -> None:
                       "off: aiup leaves them alone. A command two lanes could update is updated once: by "
                       "the catalog tool when its copy is the one that runs first, otherwise by the package "
                       "manager."))
+    cards.append(("User recipes · " + prefs.recipes,
+                  "Change with: aiup settings recipes on|off. on: a plain run, aiup check and aiup only usr:ID "
+                  "use the recipes in your recipes file, each only after you approve it. off: aiup never reads "
+                  "that file outside aiup recipe commands. See: aiup recipe"))
     cards.append(("Tool exclusions, holds and groups",
                   "View all values: aiup preferences. Exclude a package with its pkg:<manager>:<name> ID. "
                   "To skip a whole package manager: aiup settings extras MANAGER off."))

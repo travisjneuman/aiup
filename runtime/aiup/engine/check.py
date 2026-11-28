@@ -2,7 +2,7 @@
 
 Read-only: installed versions, then the newest version each tool's active
 channel offers (design doc section 6). Results are ``update``, ``current``,
-``self-updated``, ``unverified``, ``skipped`` and ``absent``. Without named
+``self-updated``, ``unverified``, ``deferred``, ``skipped`` and ``absent``. Without named
 tools only installed tools are listed, plus the package extras a plain run
 updates (``pkg:`` ids), so the check matches the run. The table (or ``--json``) goes to
 stdout, then the "Newer on another channel" hints (stderr) and what's new for
@@ -89,7 +89,7 @@ def _names(ctx: "Context", catalog: "Catalog", tools: Sequence[str]) -> List[str
         return installed_ids(ctx, catalog)
     found: List[str] = []
     for name in tools:
-        tool = catalog.resolve(name)
+        tool = name if name.startswith("usr:") else catalog.resolve(name)
         if tool is None:
             raise AiupError("Unknown tool: " + name)
         found.append(tool)
@@ -147,6 +147,8 @@ def _settled(job: Job, row: Row) -> None:
     elif job.status == "failed":
         # A provider that is missing here: the check cannot read it.
         row.result, row.note = "unverified", job.note
+    elif job.status == "deferred":
+        row.result, row.note = "deferred", job.note
     else:
         row.result, row.note = "skipped", job.note
 

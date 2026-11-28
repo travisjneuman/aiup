@@ -37,7 +37,7 @@ Other commands refuse `--json` with exit status 2.
 }
 ```
 
-`result` is one of `update`, `current`, `self-updated` (the app updated itself), `unverified` (no read-only source could confirm it; a normal run still updates it), `skipped` (held, excluded or managed elsewhere) and `absent`.
+`result` is one of `update`, `current`, `self-updated` (the app updated itself), `unverified` (no read-only source could confirm it; a normal run still updates it), `deferred` (a recipe still needs approval), `skipped` (held, excluded or managed elsewhere) and `absent`.
 
 ### Update runs (schema `aiup-run-v1`)
 
@@ -65,6 +65,14 @@ aiup on Linux and Windows (new, so far run on Arch Linux, Windows 11 and Windows
 - `channel` on each tool: the install channel aiup used or checked there, such as `apt`, `winget` or `npm`. It's an empty string when there isn't one.
 
 The run record saved beside each update log (`<log>.json`) carries both fields too. A step that needs sudo or Windows approval and couldn't get it is `deferred`, with a note that says what to do.
+
+#### User recipes
+
+A recipe you wrote yourself ([recipes](recipes.md)) shows up with the item ID `usr:<ID>`, such as `usr:pihole`, and the channel `recipe`, in run and check JSON alike. A new or changed recipe that still needs approval is `deferred` in a run, `aiup check` and `aiup plan`, with the note `New or changed recipe: approve it with aiup recipe approve ID in a terminal.` A recipe without a `latest` command is `unverified` in `aiup check`.
+
+```json
+{"tool": "usr:pihole", "channel": "recipe", "result": "updated", "before": "6.1", "after": "6.2", "note": "", "warning": false, "duration": 40}
+```
 
 #### New since the last run
 
@@ -151,6 +159,10 @@ When `aiup system --json` stops before it runs anything (no system package manag
 ## Notifications
 
 `aiup notify` prints one summary line and shows a macOS notification when updates are ready. See [notify.md](notify.md) for cron and launchd examples.
+
+## App Store apps (macOS)
+
+Install `mas` with `brew install mas` and sign in to the App Store app. The lane defaults to `report`, which lists available updates. Use `aiup settings mas auto` to update apps or `aiup settings mas off` to skip them. App IDs look like `mas:APPID`. Linux and Windows ignore these IDs when importing preferences from a Mac.
 
 ## Export and import
 

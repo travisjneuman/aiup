@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
 from aiup.commands import _common
 from aiup.engine.prefs import (
-    IdRules, Preferences, edit_preferences, load_preferences, merge, policy_reason, valid_extras,
+    PACKAGE_ID, IdRules, Preferences, edit_preferences, load_preferences, merge, policy_reason, valid_extras,
 )
 from aiup.errors import EXIT_FAILED, EXIT_INTERRUPTED, EXIT_OK, AiupError, UsageError
 from aiup.version import AIUP_VERSION
@@ -43,7 +43,8 @@ _TOOL_ID = re.compile(r"[A-Za-z0-9:@._/+-]+")
 _MANAGER = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _EMPTY_PREFS: Dict[str, object] = {"excluded": [], "holds": {}, "groups": {}, "cleanup": "", "extras": {}}
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
-_EMPTY_PREFS: Dict[str, object] = {"excluded": [], "holds": {}, "groups": {}, "cleanup": ""}
+# User recipes stay local and the App Store lane is available only on macOS.
+_IGNORED_IMPORT_PREFIXES = ("usr:", "mas:")
 
 
 def run(args: "Args", ctx: Optional["Context"]) -> int:
@@ -117,8 +118,12 @@ def _export_prefs(prefs: Preferences) -> Dict[str, object]:
 
     Only lanes and settings this aiup knows are written; macOS ignores the key.
     """
-    out: Dict[str, object] = {"excluded": list(prefs.excluded), "holds": dict(prefs.holds),
-                              "groups": {name: list(members) for name, members in prefs.groups.items()},
+    # Recipes stay on this computer, so their usr: ids never leave it either.
+    local = lambda item: str(item).startswith("usr:")  # noqa: E731
+    out: Dict[str, object] = {"excluded": [item for item in prefs.excluded if not local(item)],
+                              "holds": {item: until for item, until in prefs.holds.items() if not local(item)},
+                              "groups": {name: [item for item in members if not local(item)]
+                                         for name, members in prefs.groups.items()},
                               "cleanup": prefs.cleanup}
     lanes = valid_extras(prefs.extras)
     if lanes:
@@ -184,7 +189,7 @@ def _mapping(value: object) -> Dict[str, object]:
 
 
 def _tool_ids(value: object) -> List[str]:
-    return [v for v in _strings(value) if _TOOL_ID.fullmatch(v)]
+    return [v for v in _strings(value) if not v.startswith(_IGNORED_IMPORT_PREFIXES) and _TOOL_ID.fullmatch(v)]
 
 
 def _clean_prefs(doc: Dict[str, object]) -> Dict[str, object]:
@@ -192,14 +197,17 @@ def _clean_prefs(doc: Dict[str, object]) -> Dict[str, object]:
     prefs = _mapping(doc.get("preferences"))
     holds: Dict[str, str] = {}
     for tool, until in _mapping(prefs.get("holds")).items():
-        if not _TOOL_ID.fullmatch(tool):
+        if tool.startswith(_IGNORED_IMPORT_PREFIXES) or not _TOOL_ID.fullmatch(tool):
             continue
         try:
             holds[tool] = datetime.date.fromisoformat(str(until)).isoformat()
         except ValueError:
             continue
-    groups = {name: _tool_ids(members) for name, members in _mapping(prefs.get("groups")).items()
-              if _TOOL_ID.fullmatch(name)}
+    groups: Dict[str, List[str]] = {}
+    for name, members in _mapping(prefs.get("groups")).items():
+        tools = _tool_ids(members)
+        if tools and _TOOL_ID.fullmatch(name):
+            groups[name] = tools
     cleanup = prefs.get("cleanup")
     # Package lane settings: only lanes and settings this aiup knows; a newer aiup's are skipped.
     return {"excluded": _tool_ids(prefs.get("excluded")), "holds": holds, "groups": groups,
@@ -212,7 +220,9 @@ def _wanted_packages(doc: Dict[str, object]) -> Dict[str, List[str]]:
     out: Dict[str, List[str]] = {}
 
     def add(manager: str, name: str) -> None:
-        if _MANAGER.fullmatch(manager) and _PACKAGE.fullmatch(name) and ".." not in name:
+        if (not name.startswith(("-", ".", "/", *_IGNORED_IMPORT_PREFIXES)) and ".." not in name
+                and ":/" not in name and _MANAGER.fullmatch(manager)
+                and PACKAGE_ID.fullmatch("pkg:" + manager + ":" + name)):
             names = out.setdefault(manager, [])
             if name not in names:
                 names.append(name)
@@ -246,6 +256,8 @@ def _import(args: "Args", ctx: "Context", catalog: "Catalog") -> int:
     unknown: List[str] = []
     elsewhere: List[str] = []
     for raw in _strings(doc.get("tools")):
+        if raw.startswith(_IGNORED_IMPORT_PREFIXES):
+            continue
         tool = catalog.resolve(raw) or ""
         entry = catalog.get(tool) if tool else None
         if entry is None:

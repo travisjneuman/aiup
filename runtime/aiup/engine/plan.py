@@ -21,7 +21,10 @@ bulk job, ``pkg:<manager>:*``, with one result row.
 
 Item sources: :data:`EXTRA_SOURCES` lists where a plain run's ids come from
 after the catalog, and :data:`ID_RESOLVERS` how a job for such an id is
-resolved. A new kind of item (user recipes) adds one of each.
+resolved. A new kind of item adds one of each. User recipes (``usr:<ID>``,
+catalog/recipes.py) use both, plus :data:`ID_PREPARERS`, which runs on the
+main thread before the parallel reads, so a new or changed recipe can be
+asked about in the terminal before anything of it runs.
 """
 
 from __future__ import annotations
@@ -40,12 +43,14 @@ from aiup.engine.prefs import ChannelChoices, Preferences, extras_lanes, policy_
 
 if TYPE_CHECKING:
     from aiup.catalog.loader import Catalog
+    from aiup.catalog.recipes import Recipe
     from aiup.engine.context import Context
     from aiup.providers.base import Provider
 
 INFRA_CATEGORY = "infra"
 PACKAGES_CATEGORY = "packages"
 PACKAGE_PREFIX = "pkg:"
+RECIPE_PREFIX = "usr:"
 OS_LABELS = {"linux": "Linux", "windows": "Windows", "darwin": "macOS"}
 # Packages another updater owns (macOS: node belongs to the npm updater, not a Homebrew extra).
 EXTRAS_SKIP: Mapping[str, Tuple[str, ...]] = {"brew": ("node",)}
@@ -104,9 +109,11 @@ class Job:
 
 
 def order_tools(catalog: "Catalog", tools: Sequence[str]) -> List[str]:
-    """Infrastructure first (macOS ``main_update``), package ids last, otherwise the given order."""
+    """Infrastructure first (macOS ``main_update``), then package ids, recipe ids last, otherwise the given order."""
     unique = list(dict.fromkeys(tools))
     def rank(tool: str) -> int:
+        if tool.startswith(RECIPE_PREFIX):
+            return 3
         if tool.startswith(PACKAGE_PREFIX):
             return 2
         entry = catalog.get(tool)
@@ -138,6 +145,8 @@ def resolve_jobs(ctx: "Context", catalog: "Catalog", tools: Sequence[str], op: s
     ``aiup check`` stops here; :func:`plan_jobs` goes on to plan the actions.
     """
     wanted = expand_bulk_ids(ctx, catalog, tools)
+    for prepare in ID_PREPARERS:
+        prepare(ctx, wanted, prefs)
     jobs = [Job(tool=t, op=op, explicit=explicit, entry=catalog.get(t)) for t in order_tools(catalog, wanted)]
     _parallel(ctx, jobs, lambda job: _resolve(ctx, job, prefs, choices, installed_only))
     if installed_only:
@@ -181,9 +190,25 @@ def extras_ids(ctx: "Context", catalog: "Catalog") -> List[str]:
     return list(dict.fromkeys(out))
 
 
+def recipe_ids(ctx: "Context", catalog: "Catalog") -> List[str]:
+    """``usr:<ID>`` for each recipe for this system whose ``present`` path exists.
+
+    Only with ``aiup settings recipes on``; otherwise the file is not read. A
+    refused file or recipe is reported once on stderr and left out.
+    """
+    from aiup.catalog import recipes
+
+    if not recipes.enabled(ctx):
+        return []
+    recipes.report_problems(ctx)
+    loaded = recipes.current(ctx)
+    return [recipe.item_id for recipe in loaded.recipes
+            if recipe.here and not recipe.error and os.path.exists(recipe.present)]
+
+
 # Where a plain run's ids come from after the catalog, in order. Each source
-# returns ids in run order; a recipe source (usr: ids) goes here later.
-EXTRA_SOURCES: List[Callable[["Context", "Catalog"], List[str]]] = [extras_ids]
+# returns ids in run order.
+EXTRA_SOURCES: List[Callable[["Context", "Catalog"], List[str]]] = [extras_ids, recipe_ids]
 
 
 def bulk_id(manager: str) -> str:
@@ -431,8 +456,91 @@ def _resolve_package(ctx: "Context", job: Job, prefs: Preferences, installed_onl
     job.before = installed.version or "unknown"
 
 
+def _recipe_for(ctx: "Context", tool: str) -> Optional["Recipe"]:
+    """The recipe for ``usr:<ID>`` when it is on, loaded, for this system, valid and present."""
+    from aiup.catalog import recipes
+
+    if not recipes.enabled(ctx):
+        return None
+    recipe = recipes.current(ctx).get(recipes.recipe_id_of(tool))
+    if recipe is None or not recipe.here or recipe.error or not os.path.exists(recipe.present):
+        return None
+    return recipe
+
+
+def _ask_recipes(ctx: "Context", tools: Sequence[str], prefs: Preferences) -> None:
+    """Ask about each new or changed recipe in the run, once, before any of it runs.
+
+    Excluded and held recipes are not asked about. Without a terminal, in a
+    dry run, or in a command that does not ask, nothing is asked and the
+    recipe is deferred by :func:`_resolve_recipe`.
+    """
+    from aiup.catalog import recipes
+
+    for tool in tools:
+        if not tool.startswith(RECIPE_PREFIX) or policy_reason(prefs, tool):
+            continue
+        recipe = _recipe_for(ctx, tool)
+        if recipe is not None:
+            recipes.ask_in_run(ctx, recipe)
+
+
+def _resolve_recipe(ctx: "Context", job: Job, prefs: Preferences, installed_only: bool) -> None:
+    """A ``usr:<ID>`` job: an approved recipe for this system whose tool is present."""
+    from aiup.catalog import recipes
+
+    gone = ABSENT if installed_only else "skipped"
+    refused = ABSENT if installed_only else "failed"
+    recipe_id = recipes.recipe_id_of(job.tool)
+    if not recipes.enabled(ctx):
+        job.stop(gone, recipes.OFF_NOTE)
+        return
+    loaded = recipes.current(ctx)
+    if loaded.error:
+        job.stop(refused, loaded.error)
+        return
+    recipe = loaded.get(recipe_id) if recipe_id else None
+    if recipe is None:
+        job.stop(refused, "No recipe named {} in {}.".format(recipe_id or job.tool, loaded.path))
+        return
+    if not recipe.here:
+        job.stop(gone, "Recipe {} is for another system.".format(recipe.id))
+        return
+    if recipe.error:
+        job.stop(refused, "Recipe {} refused: {}".format(recipe.id, recipe.error))
+        return
+    target = Target(channel=recipes.CHANNEL, package=recipe.id)
+    job.op = "update"
+    if not os.path.exists(recipe.present):
+        job.stop(gone, "Not installed: {} was not found.".format(recipe.present))
+        return
+    job.target = target
+    job.before = "unknown"
+    reason = policy_reason(prefs, job.tool)
+    if reason:
+        job.stop("skipped", reason)
+        return
+    if not recipes.is_approved(ctx, recipe):
+        job.stop("deferred", recipes.DEFERRED_NOTE.format(recipe.id))
+        return
+    provider = ctx.provider(recipes.CHANNEL)
+    if provider is None:
+        job.stop(refused, "Recipes do not run on this system yet.")
+        return
+    installed = provider.installed(ctx, target)
+    if installed is None:
+        job.stop(gone, "Not installed: {} was not found.".format(recipe.present))
+        return
+    job.provider, job.installed = provider, installed
+    job.before = installed.version or "unknown"
+
+
 # How a job for an id outside the catalog is resolved, by id prefix.
-ID_RESOLVERS: Dict[str, Callable[["Context", Job, Preferences, bool], None]] = {PACKAGE_PREFIX: _resolve_package}
+ID_RESOLVERS: Dict[str, Callable[["Context", Job, Preferences, bool], None]] = {
+    PACKAGE_PREFIX: _resolve_package, RECIPE_PREFIX: _resolve_recipe}
+
+# Run on the main thread with every id of a plan before the parallel reads, in order.
+ID_PREPARERS: List[Callable[["Context", Sequence[str], Preferences], None]] = [_ask_recipes]
 
 
 def _choose_op(job: Job, res: Resolution) -> None:

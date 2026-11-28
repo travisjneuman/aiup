@@ -86,7 +86,9 @@ def read_latest(ctx: "Context", provider: "Provider", target: Target, tool: str,
                 return Latest(hit.version, target.channel)
             if hit.status == "current":
                 return Latest(current, target.channel)
-            return Latest("", target.channel, "no answer from " + target.channel + " a moment ago")
+            # A recipe with no latest command never has an answer; say why each time.
+            if target.channel != "recipe":
+                return Latest("", target.channel, "no answer from " + target.channel + " a moment ago")
     rows = _bulk(ctx, provider)
     bulk = rows.get(target.package)
     if bulk is None and ctx.os_name == "windows" and rows:
@@ -95,7 +97,8 @@ def read_latest(ctx: "Context", provider: "Provider", target: Target, tool: str,
         latest = bulk
     else:
         latest = _ask(ctx, provider, target, during_run)
-    _store(ctx, key, current, latest)
+    if target.channel != "recipe" or latest.version:
+        _store(ctx, key, current, latest)
     return latest
 
 
@@ -133,7 +136,9 @@ def _store(ctx: "Context", key: str, current: str, latest: Latest) -> None:
         ctx.cache.available.put(key, current, "failure", "")
     elif current and version_is_greater(latest.version, current, scheme_for(latest.source)):
         ctx.cache.available.put(key, current, "newer", latest.version)
-    elif current:
+    elif current and not version_is_greater(current, latest.version, scheme_for(latest.source)):
+        # An installed version newer than the source's (self-updated) is not cached as
+        # current, so a repeat check still says self-updated.
         ctx.cache.available.put(key, current, "current", "")
 
 

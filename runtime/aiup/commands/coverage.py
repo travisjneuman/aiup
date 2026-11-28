@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import re
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from aiup.commands import _common
@@ -126,10 +127,25 @@ def suggestion(ctx: "Context", item_id: str, item: Optional[object], lanes: Dict
         if provider is not None and getattr(provider, "lane", "") == "system":
             return "system", "aiup system updates " + manager + " packages", "aiup system"
         return "catalog", "ask for a catalog entry: " + catalog_request, catalog_request
-    if str(getattr(item, "kind", "") or "") == "command":
-        command = "aiup recipe add " + item_id
+    recipe_id = recipe_id_for(item_id)
+    if str(getattr(item, "kind", "") or "") == "command" and recipe_id:
+        command = "aiup recipe add " + recipe_id
         return "recipe", "add a recipe: " + command, command
     return "catalog", "ask for a catalog entry: " + catalog_request, catalog_request
+
+
+def recipe_id_for(item_id: str) -> str:
+    """A recipe ID from a detected item's key (``det:path:Foo_Bar.exe`` gives ``foo-bar``), or ""."""
+    from aiup.catalog.recipes import valid_id
+
+    key = item_id.rsplit(":", 1)[-1]
+    name = re.split(r"[\\/]", key)[-1].lower()
+    for suffix in (".exe", ".cmd", ".bat", ".ps1"):
+        if name.endswith(suffix):
+            name = name[:-len(suffix)]
+            break
+    name = re.sub(r"[^a-z0-9]+", "-", name).strip("-")[:40].rstrip("-")
+    return name if valid_id(name) else ""
 
 
 def _since(saved: float) -> str:

@@ -1,8 +1,8 @@
 # Scope, completion, and next work
 
-Status date: **2026-11-10**
+Status date: **2026-11-28**
 
-Current version: **2026.11.10-04**
+Current version: **2026.11.28-01**
 
 ## Current product scope
 
@@ -54,11 +54,11 @@ The public support baseline is macOS 14+ with Bash 3+, Python 3, and curl. Indiv
 
 ## Several computers
 
-`aiup fleet` (2026.11.10-01) runs aiup on this computer and on every computer in a local list at the same time, over SSH, from macOS, Linux or Windows. Optional Tailscale discovery finds tailnet computers that answer `aiup version`. See [fleet.md](fleet.md).
+`aiup fleet` (2026.11.10-01) runs aiup on this computer and on every computer in a local list at the same time, over SSH, from macOS, Linux or Windows. Optional Tailscale discovery finds tailnet computers that answer `aiup version`. See [fleet.md](fleet.md). Since 2026.11.28-01, `aiup fleet system` and `aiup fleet --system` also run the system package upgrade on each computer, with sudo that never prompts and no reboots.
 
 ## Linux and Windows
 
-New. So far it has run on Arch Linux, Windows 11 and Windows Server 2022; other distros and versions are untried. aiup on Linux and Windows is a Python 3.9+ program in `runtime/aiup/` with no third-party packages. It reads the same catalog as macOS, plus `catalog/platforms.tsv` for each tool's Linux and Windows install targets. A small launcher runs the published release named by the same `macos/release` pointer, checks every file against `runtime/FILES`, and runs the last validated release when offline. Install guides: [Linux](../linux/README.md) and [Windows](../windows/README.md). Design: [cross-platform design](cross-platform-design.md).
+New. So far it has run on Arch Linux, Windows 11 and Windows Server 2022; other distros and versions are untried. aiup on Linux and Windows is a Python 3.9+ program in `runtime/aiup/` with no third-party packages. It reads the same catalog as macOS, plus `catalog/platforms.tsv` for each tool's Linux and Windows install targets. A small launcher runs the published release named by the same `macos/release` pointer, checks every file against `runtime/FILES`, and runs the last validated release when offline. Install guides: [Linux](../linux/README.md) and [Windows](../windows/README.md). Design: [cross-platform design](cross-platform-design.md). Since 2026.11.28-01, a plain run also covers packages from npm, pnpm, bun, uv, pipx, cargo, go, gem, rustup, mise and editor extensions, each lane set with `aiup settings extras`, and optional [recipes](recipes.md) cover tools outside the catalog on every system.
 
 ## Current limitations
 
