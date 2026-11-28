@@ -1,9 +1,9 @@
 # aiup runtime files: sha256 size path
-# aiup-runtime-version: 2026.11.28-01
+# aiup-runtime-version: 2026.11.28-02
 d0df3f62d3bf0d68a1e62977d7e4b763a0d53f11b0719d36219f7861a7b73d24  2358  catalog/categories.tsv
-9574e47d760317dbafb40c9e528e3f855475d0eae87287248580b3f714ddf8c5  70252  catalog/platforms.tsv
+8f0a4cb681d6673cbdc3d90be2e3d63082d83a579db30f76c67b5910f66dd0a5  70252  catalog/platforms.tsv
 48342b4f6f45e0709a32f32678dbb46e5985bc8c97102ca8aa15d4921f619aca  6903  catalog/tool-meta.tsv
-a0dfb3e76be5fdbad1889754ed34816409054f5fc0433651b584a2d2f6371ac7  39239  macos/catalog/manifest.tsv
+cb80332919574c986c169dfeb602f75465050b053b5a6f16812aab19f8cdd333  39239  macos/catalog/manifest.tsv
 0e2d04d0aa02e24d445ed00d811a0533d80d4257a9d92b3459267208cfd759f9  318  runtime/aiup/__init__.py
 f1b4e792c418c5947660d60fc97a8af08710e94f4867e73a177fbd8ad5d4d295  198  runtime/aiup/__main__.py
 f7fea23d60e5da794513f397c972e333fe9ef5decdc5a729aa0635420ef4be26  1627  runtime/aiup/catalog/__init__.py
@@ -92,7 +92,7 @@ bd072f8afc29f5eadb424c068aa5338fef0ef07c3abeb432d249f994a90de430  6593  runtime/
 c3e6893816f57b9817924e228d4fca53f21a3c026d2baa00e091a32884006b87  4410  runtime/aiup/providers/fwupd.py
 afe749d2457630f0e632c23d9c99fe565c310852dcf9831f9a84c4220335d797  10717  runtime/aiup/providers/gem.py
 b65e4a15bbf452acf38aebee8ebfc14e702517d7a0d3d92f2bd4714ad5e7ad5e  13193  runtime/aiup/providers/go.py
-1aa98be064841e1616ac796aff2a824f84daa665e57e4b487438958635b1c8d9  20393  runtime/aiup/providers/linux_apt.py
+5aa25f3bc375c5f953c1bb03a67937fa4fcd55981f7914975c076bb01a871e40  20626  runtime/aiup/providers/linux_apt.py
 3d3b2ea99d2954fc4956808e10e8da0796ad19f1a997e3fb47e59648c115a6f1  11056  runtime/aiup/providers/linux_aur.py
 a1f0fc50e11df847d8b64db5a04fd97860aa48de73b23c429012da5e3c14f659  20370  runtime/aiup/providers/linux_dnf.py
 29f06cec38e3a6ba7829dd83469c32c81f6818f34f0061ac028dfc609ab9242b  14774  runtime/aiup/providers/linux_flatpak.py
@@ -121,6 +121,6 @@ bbeaf65c62c6fc05032ba845870006be944324e42ed2a309339d8f85f4da10b5  30107  runtime
 27ac11208b72c96c6deb2963cf756add8786779af7bd46e43750f8747235d266  8535  runtime/aiup/tui/preview.py
 b66b94022ff9e7bdd6d45c24667ace90d5d37c0bf6e97e7700bc76ae24014441  28882  runtime/aiup/tui/rows.py
 d19d59fc616c5321d0725a00328bf4f96e66069ba16beeef75d50decaca715ee  22235  runtime/aiup/tui/session.py
-6d02c7f49c0ff977c59ec6231d1fc17fa3bc38050ed56d60f9bfd9c4c8ca3c3b  147  runtime/aiup/version.py
+eb4000f21752b63932d1e9ac25105d9f705cbcffc0711b56f65f5a1134eec34f  147  runtime/aiup/version.py
 ee56b89275b06fc048448003e29823c7fd06dd1aaf78fdb5316b2369d56122b1  12550  runtime/aiup/versions.py
 65c60409ae21c08e7e8962a2e2bbdf2bb8d066fc00ae53bb244853a8399bd49b  873  runtime/aiup_main.py

@@ -7,8 +7,9 @@
   the local package lists only. ``metadata_refresh`` (``apt-get update``)
   keeps those lists fresh; the engine runs it at most once per run.
 - Updates use ``apt-get install --only-upgrade PKG``. ``aiup system`` runs
-  ``apt-get update`` then ``apt-get upgrade``, never ``dist-upgrade`` or
-  ``full-upgrade``, so nothing is removed.
+  ``apt-get update`` then ``apt-get upgrade --with-new-pkgs``, never
+  ``dist-upgrade`` or ``full-upgrade``: new dependencies (a new kernel
+  package, for example) are installed, and nothing is removed.
 - Removal is ``apt-get remove`` (never purge) and always asks on the
   terminal, because apt can remove other packages with it.
 - aiup never adds a repository or PPA. A package with no candidate is
@@ -321,8 +322,8 @@ class AptProvider(Provider):
         return Latest(result, self.name)
 
     def outdated(self, ctx: "Context") -> Mapping[str, Latest]:
-        """Pending upgrades from a simulated ``apt-get upgrade`` (no lock, no change)."""
-        result = run_c(ctx, ("apt-get", "-s", "-o", "Debug::NoLocking=1", "upgrade"),
+        """Pending upgrades from a simulated ``apt-get upgrade --with-new-pkgs`` (no lock, no change)."""
+        result = run_c(ctx, ("apt-get", "-s", "-o", "Debug::NoLocking=1", "upgrade", "--with-new-pkgs"),
                        timeout=30.0, max_bytes=INVENTORY_MAX_BYTES)
         if result.code != 0:
             return {}
@@ -389,15 +390,15 @@ class AptProvider(Provider):
         return result
 
     def system_upgrade(self, ctx: "Context") -> Optional[Action]:
-        """``apt-get update`` then ``apt-get upgrade``."""
+        """``apt-get update`` then ``apt-get upgrade --with-new-pkgs`` (installs new dependencies, removes nothing)."""
         if not self.available(ctx):
             return None
         steps = (
             system_step(ctx, ("apt-get", "update"), "apt-get update"),
-            _apt_step(ctx, ("upgrade",), "apt-get upgrade"),
+            _apt_step(ctx, ("upgrade", "--with-new-pkgs"), "apt-get upgrade --with-new-pkgs"),
         )
         return Action(tool="system", op="update", channel=self.name, steps=steps,
-                      note="This runs sudo apt-get update and sudo apt-get upgrade.")
+                      note="This runs sudo apt-get update and sudo apt-get upgrade --with-new-pkgs.")
 
     def metadata_refresh(self, ctx: "Context") -> Optional[Action]:
         """``apt-get update``. The engine keeps a 15 minute stamp and runs it at most once."""

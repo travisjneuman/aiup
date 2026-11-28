@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026.11.28-02
+
+- Fixed (Linux): `aiup system` on Debian, Ubuntu and Raspberry Pi OS runs `apt-get upgrade --with-new-pkgs`, so an update that needs a new package (a new kernel, for example) is installed and no longer kept back. It still removes nothing.
+
 ## 2026.11.28-01
 
 - New: `aiup fleet system` runs `aiup system` on every computer, and `aiup fleet --system` runs a plain update and then `aiup system` on each one. Typing the command is the approval, so fleet sends `aiup system --yes`. sudo still runs as `sudo -n` and never prompts, and fleet never restarts anything. A row says "reboot needed" when a computer reports one. A computer with an older aiup shows "aiup too old for fleet system".

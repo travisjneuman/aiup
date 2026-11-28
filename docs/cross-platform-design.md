@@ -858,7 +858,7 @@ Because pacman cannot update one package safely (`targeted_update=False`), a pac
 | Manager | Command |
 | --- | --- |
 | pacman (with AUR helper) | `paru -Syu` or `yay -Syu` as the user (interactive per 7.2), else `sudo pacman -Syu` |
-| apt | `sudo apt-get update`, then `sudo apt-get upgrade` (never `dist-upgrade` or `full-upgrade`) |
+| apt | `sudo apt-get update`, then `sudo apt-get upgrade --with-new-pkgs` (new dependencies such as a new kernel package are installed; never `dist-upgrade` or `full-upgrade`, so nothing is removed) |
 | dnf | `sudo dnf upgrade --refresh` |
 | zypper | `sudo zypper dup` (Tumbleweed) or `sudo zypper update` |
 | snap | `sudo snap refresh` |

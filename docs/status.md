@@ -2,7 +2,7 @@
 
 Status date: **2026-11-28**
 
-Current version: **2026.11.28-01**
+Current version: **2026.11.28-02**
 
 ## Current product scope
 
