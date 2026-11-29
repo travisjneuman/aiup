@@ -368,10 +368,13 @@ def omarchy_upgrade(ctx: "Context") -> Action:
     It runs as the user and calls sudo itself (``helper-sudo``). ``-y`` asks
     nothing; its reboot offer needs a terminal, so a run without one never reboots.
     It runs in a login shell: its scripts need ``OMARCHY_PATH``, which only the
-    login profile sets, and SSH commands skip it.
+    login profile sets, and SSH commands skip it. Without a terminal,
+    ``OMARCHY_UPDATE_LOGGED`` skips its ``script`` wrapper, whose pty made the
+    orphan-package step wait forever on a prompt; that step then only lists them.
     """
+    env = {} if ctx.interactive else {"OMARCHY_UPDATE_LOGGED": "1"}
     step = user_step(("bash", "-lc", "omarchy update -y"), "omarchy update -y", interactive=bool(ctx.interactive),
-                     privilege="helper-sudo")
+                     env=env, privilege="helper-sudo")
     return Action(tool="system", op="update", channel="pacman", steps=(step,),
                   note="This runs a full system upgrade with Omarchy: omarchy update -y")
 

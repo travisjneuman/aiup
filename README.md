@@ -260,7 +260,7 @@ Press <kbd>enter</kbd> on an **on disk** app to let Homebrew manage it.
 ## 📚 What's in the catalog
 
 <!-- CATALOG:START -->
-_**2026.11.28-04** · **294** tools in the main catalog, 233 with a Linux install target and 209 with a Windows one. Generated from `macos/aiup` and the runtime catalog export._
+_**2026.11.28-05** · **294** tools in the main catalog, 233 with a Linux install target and 209 with a Windows one. Generated from `macos/aiup` and the runtime catalog export._
 
 | | Category | What | Size | Linux | Windows |
 |---|---|---|---|---|---|

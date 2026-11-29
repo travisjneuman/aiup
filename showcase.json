@@ -25,16 +25,16 @@
       "label": "Catalog tools",
       "source": "local export: macos/aiup catalog --json; length of top-level tools (curated manifest entries). Refresh: scripts/sync-public-docs --skip-media",
       "round": "exact",
-      "asOf": "2026-11-28",
+      "asOf": "2026-11-29",
       "key": "tools",
       "provenance": {
         "producer": "scripts/sync-public-docs",
         "catalogCommand": "macos/aiup catalog --json",
         "population": "top-level tools: curated manifest entries",
-        "runtimeVersion": "2026.11.28-04",
-        "runtimeSha256": "df3ef8eaca098d3ab1a6ecbabd6d44ea75186d2a9b7e8d0daaea47c685ba0fe1",
-        "manifestSha256": "65d25ed7980082be45bb21c6ae14ba1cb1f8210a2d36211b607871eb637fcf69",
-        "exportSha256": "b7741d2048bb5bd4154c823b469f095444dbc33a0c0b6d85b08f017faa3f398b"
+        "runtimeVersion": "2026.11.28-05",
+        "runtimeSha256": "6ababbbcb4f2050b1c482c98c6b51496e9f7752d3cacea4cfa5a6cccd3b8b392",
+        "manifestSha256": "aaa2d8a7611494c14b641481f8e5fe1783d1faba819508f5a981fce1993ed56a",
+        "exportSha256": "3cbf820a39453901b0fd47d6f476d7c6e41a5a9ae0c3c3dc1e8eb7927d873861"
       }
     },
     {
@@ -54,5 +54,5 @@
       "key": "background"
     }
   ],
-  "updated": "2026-11-28"
+  "updated": "2026-11-29"
 }

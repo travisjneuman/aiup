@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026.11.28-05
+
+- Fixed (Linux): on Omarchy, `omarchy update -y` without a terminal no longer hangs on the orphaned-package question. aiup sets `OMARCHY_UPDATE_LOGGED=1` so Omarchy skips its own terminal recorder; orphaned packages are listed and nothing is removed. aiup's run log keeps the output. In a terminal nothing changes.
+
 ## 2026.11.28-04
 
 - New (Linux and Windows): Tailscale is a catalog tool. On Arch it updates through pacman, and on Debian, Ubuntu and Fedora through the `tailscale` package from Tailscale's own repository. On Windows aiup runs `tailscale update --yes` and finds `C:\Program Files\Tailscale\tailscale.exe` even when it isn't on PATH, as over SSH. That copy is installed for every account, so the update needs an elevated session; without one aiup puts it off with "Run from an elevated terminal" and never asks for approval. aiup never restarts tailscaled; Tailscale's updater does that itself. The latest version comes from pkgs.tailscale.com. On macOS Tailscale keeps updating through the `tailscale-app` Homebrew cask, now listed as a catalog tool.
