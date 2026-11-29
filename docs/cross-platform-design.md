@@ -857,7 +857,7 @@ When a system or firmware row is deferred by the setting or a sudo password requ
 
 | Manager | Command |
 | --- | --- |
-| pacman and AUR | `paru -Syu` or `yay -Syu` as the user when a helper is available. Otherwise `sudo pacman -Syu`. A plain run without a terminal can upgrade the official repositories separately if AUR review needs a terminal. |
+| pacman and AUR | `paru -Syu` or `yay -Syu` as the user when a helper is available. Otherwise `sudo pacman -Syu`. A run without a terminal (plain `aiup` or `aiup system`) can upgrade the official repositories separately if AUR review needs a terminal. On Omarchy, `omarchy update -y` as the user covers both. |
 | apt | `sudo apt-get update`, then `sudo apt-get upgrade --with-new-pkgs`. Allows new dependencies such as a new kernel package. |
 | dnf | `sudo dnf upgrade --refresh` |
 | zypper | `sudo zypper dup` (Tumbleweed) or `sudo zypper update` |

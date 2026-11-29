@@ -82,6 +82,8 @@ Your settings, history and downloads stay. The installer prints the `rm -rf` lin
 
 A plain `aiup` runs full upgrades for the system managers available on this computer, then updates installed catalog tools and enabled package lanes. The system pass covers apt, dnf, zypper, pacman and its AUR helper when present, Flatpak, and Snap. With apt, aiup refreshes the package lists and uses `apt-get upgrade --with-new-pkgs`. Catalog tools covered by a full upgrade are rechecked afterward. A named pacman update is deferred to a full run.
 
+On Omarchy, a pacman hook refuses a direct `pacman -Syu`, so the system pass runs `omarchy update -y` instead of pacman or the AUR helper. It updates the official repositories and AUR packages in one pass, and aiup does not run a second full upgrade. Omarchy's reboot offer needs a terminal, so a run without one never reboots.
+
 `aiup check` and `aiup plan` list pending system updates. Use `aiup system [--yes]` to run just the system pass. Firmware has its own lane, `aiup settings extras fwupd auto|report|off`, which defaults to `auto` and also follows the system privilege setting. After an upgrade, aiup reports whether a reboot is needed and lists services to restart when it has that information. It also reports firmware waiting to apply at the next boot. aiup leaves restarts to you.
 
 ## Privileges
@@ -90,7 +92,7 @@ aiup runs as you. System package managers and fwupd can use sudo, as can an appr
 
 The system pass follows `aiup settings system`. The default, `auto`, runs it without an aiup prompt. Use `report` to list pending updates or `ask` for one prompt in a terminal. Without a terminal, sudo runs as `sudo -n`. If it needs a password, the step is deferred and the plain run prints `System updates deferred: sudo needs a password. Run aiup in a terminal.`
 
-For AUR updates, `aiup settings aur review` (the default) shows the build script and asks first. Without a terminal, plain runs can still upgrade the official repositories while AUR review waits. `aiup settings aur trust` lets the helper update AUR packages you already have without that review.
+For AUR updates, `aiup settings aur review` (the default) shows the build script and asks first. Without a terminal, plain `aiup` and `aiup system` still upgrade the official repositories while AUR review waits. `aiup settings aur trust` lets the helper update AUR packages you already have without that review.
 
 ## Where state lives
 

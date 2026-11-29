@@ -1,5 +1,5 @@
 # aiup managed catalog manifest
-# aiup-runtime-version: 2026.11.28-03
+# aiup-runtime-version: 2026.11.28-04
 # id<TAB>category<TAB>kind<TAB>lifecycle<TAB>label<TAB>official documentation URL<TAB>package target (optional)<TAB>official update metadata endpoint template (optional)
 brew	infra	special	active	Homebrew: required for formulae, casks, and Node/npm on this system (not removable)	https://github.com/Homebrew/brew
 npm	infra	special	active	Node/npm via Homebrew (infrastructure; update-only, not removable)	https://github.com/nodejs/node
@@ -294,3 +294,4 @@ garak	llm-utils	uv-tool	active	garak: NVIDIA scanner for LLM vulnerabilities (la
 marker	llm-utils	uv-tool	active	Marker: convert PDFs to Markdown (large install)	https://github.com/datalab-to/marker	marker-pdf
 positron	editors	brew-cask	active	Positron: Posit data science IDE with a built-in AI assistant	https://positron.posit.co/	positron
 vscodium	editors	brew-cask	active	VSCodium: VS Code built without Microsoft telemetry (codium)	https://github.com/VSCodium/vscodium	vscodium
+tailscale	dev-utils	brew-cask	active	Tailscale: private WireGuard network between your computers	https://tailscale.com/kb/1017/install	tailscale-app

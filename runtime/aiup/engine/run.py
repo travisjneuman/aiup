@@ -110,7 +110,7 @@ def run(ctx: "Context", catalog: "Catalog", request: RunRequest) -> int:
     ctx.say("  Reading installed versions…")
     plain = request.installed_only and not request.tools
     try:
-        actions = system_actions(ctx, plain=True) if plain or request.system_managers else []
+        actions = system_actions(ctx) if plain or request.system_managers else []
         if not plain:
             wanted = set(request.system_managers)
             if "pacman" in wanted and not any(p.name == "pacman" for p, _ in actions):
@@ -119,6 +119,11 @@ def run(ctx: "Context", catalog: "Catalog", request: RunRequest) -> int:
         coverage = {p.name: _system_id(p, False) for p, _ in actions}
         if "aur" in coverage and "pacman" not in coverage:
             coverage["pacman"] = coverage["aur"]
+        if "pacman" in coverage and "aur" not in coverage:
+            from aiup.providers.linux_pacman import omarchy
+
+            if omarchy(ctx):
+                coverage["aur"] = coverage["pacman"]   # omarchy update -y updates AUR packages too
         tools: Sequence[str] = request.tools
         if plain:
             tools = installed_ids(ctx, catalog)
@@ -436,7 +441,7 @@ def _raise_interrupt(signum: int, frame: object) -> None:
 # ----- aiup system --------------------------------------------------------------------
 
 
-def system_actions(ctx: "Context", plain: bool = False) -> List[Tuple["Provider", Action]]:
+def system_actions(ctx: "Context") -> List[Tuple["Provider", Action]]:
     """(provider, action) for each available system manager with a full upgrade.
 
     An action without steps (held, not configured ...) stays in the list so
@@ -452,8 +457,7 @@ def system_actions(ctx: "Context", plain: bool = False) -> List[Tuple["Provider"
             found.append((provider, action))
     # A helper normally upgrades both sets of packages. When its review needs a terminal,
     # official repositories can still be upgraded without bypassing the AUR review.
-    if plain and not ctx.interactive and any(p.name == "aur" and any(s.interactive for s in a.steps)
-                                            for p, a in found):
+    if not ctx.interactive and any(p.name == "aur" and any(s.interactive for s in a.steps) for p, a in found):
         from aiup.providers.linux_pacman import repository_upgrade
 
         pacman = ctx.provider("pacman")
@@ -465,7 +469,7 @@ def system_actions(ctx: "Context", plain: bool = False) -> List[Tuple["Provider"
 def pending_system_updates(ctx: "Context", actions: Optional[Sequence[Tuple[Provider, Action]]] = None
                            ) -> List[Dict[str, object]]:
     """List pending updates for each manager with a full upgrade, using read-only sources."""
-    selected = system_actions(ctx, plain=True) if actions is None else actions
+    selected = system_actions(ctx) if actions is None else actions
     managers = [p for p, _ in selected]
     if any(p.name == "aur" for p in managers) and not any(p.name == "pacman" for p in managers):
         # The helper's full upgrade also applies the official repository updates.

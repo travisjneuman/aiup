@@ -8,8 +8,8 @@ install_script=URL)``.
 
 Latest versions come from the same release sources macOS ``live_source_spec``
 uses (Claude's release channel, Grok's channel, Amp and Droid version files,
-the Cursor installer, npm and PyPI). A tool with no known source reports its
-latest as unverified.
+the Cursor installer, npm and PyPI), plus Tailscale's package index. A tool
+with no known source reports its latest as unverified.
 
 This module also finds the old versions some installers keep beside the
 active one (Claude Code and Cursor Agent ``versions`` folders, Antigravity
@@ -22,6 +22,11 @@ non-login shell (SSH) may not have on PATH. ``_COMMAND_HOMES`` lists those
 folders per command, so version reads and post-install checks still find
 the copy. ``after_change`` then notes when the new copy is not on PATH or
 when another copy (a mise or asdf shim, an npm shim) runs first.
+
+On Windows a copy under Program Files is a machine install (Tailscale's):
+its updater runs only in an elevated session, and aiup never removes or
+moves it. ``_PROGRAM_FILES_HOMES`` names the folders searched when PATH
+lacks them.
 """
 
 from __future__ import annotations
@@ -77,6 +82,7 @@ _SOURCES: Dict[str, _Source] = {
     "cursor-agent": _Source("regex", "https://cursor.com/install", r"downloads\.cursor\.com/lab/([^/]+)/", main=True),
     "opencode": _Source("npm", "@opencode/cli"),
     "aider": _Source("pypi", "aider-chat"),
+    "tailscale": _Source("regex", "https://pkgs.tailscale.com/stable/?mode=json", r'"MSIsVersion"\s*:\s*"([^"]+)"'),
 }
 
 # Commands that update themselves once installed (macOS update_antigravity).
@@ -355,11 +361,51 @@ def _pnpm_shim_text(path: str) -> bool:
     return bool(_PNPM_SHIM_TARGET.search(text))
 
 
+# ----- machine installs under Program Files (Windows) ---------------------------
+
+# Command -> its folder under Program Files. Searched after PATH and the
+# vendor folders; a copy there is never removed (``remove_command_action``
+# removes only from ``vendor_dirs``) and never added to PATH.
+_PROGRAM_FILES_HOMES: Mapping[str, str] = {
+    "tailscale": "Tailscale",
+}
+
+
+def _program_files_roots(ctx: "Context") -> Tuple[str, ...]:
+    env = env_of(ctx)
+    roots: List[str] = []
+    for name in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"):
+        value = env.get(name, "")
+        if value and os.path.isabs(value) and value not in roots:
+            roots.append(value)
+    return tuple(roots) or (r"C:\Program Files",)
+
+
+def program_files_dirs(ctx: "Context", commands: Sequence[str]) -> Tuple[str, ...]:
+    """The Program Files folders listed for ``commands`` on Windows, else ()."""
+    if not is_windows(ctx):
+        return ()
+    dirs: List[str] = []
+    for command in commands:
+        folder = _PROGRAM_FILES_HOMES.get(command, "")
+        if folder:
+            for root in _program_files_roots(ctx):
+                candidate = os.path.join(root, folder)
+                if candidate not in dirs:
+                    dirs.append(candidate)
+    return tuple(dirs)
+
+
+def machine_copy(ctx: "Context", path: str) -> bool:
+    """True for a Windows copy under Program Files: installed for every user, updated elevated."""
+    return is_windows(ctx) and bool(path) and any(path_inside(path, root) for root in _program_files_roots(ctx))
+
+
 def find_vendor_command(ctx: "Context", command: str) -> Optional[str]:
     """``command`` on PATH or in the vendor folders, skipping other managers' copies."""
     if not command:
         return None
-    dirs = vendor_dirs(ctx) + command_dirs(ctx, (command,))
+    dirs = vendor_dirs(ctx) + command_dirs(ctx, (command,)) + program_files_dirs(ctx, (command,))
     return find_command(ctx, command, dirs, lambda path: vendor_copy(ctx, path))
 
 
@@ -436,11 +482,14 @@ def installed_vendor(ctx: "Context", target: Target, channel: str) -> Optional[I
     """The installed copy of a vendor or script tool, versions normalized like its source.
 
     Searched: PATH, the vendor folders, then the commands' own home folders
-    (``_COMMAND_HOMES``), which SSH sessions often lack on PATH.
+    (``_COMMAND_HOMES``, ``_PROGRAM_FILES_HOMES``), which SSH sessions often
+    lack on PATH. A copy under Program Files has machine scope.
     """
     commands = known_commands(ctx, target)
-    found = installed_by_commands(ctx, commands, channel, vendor_dirs(ctx) + command_dirs(ctx, commands),
-                                  lambda path: vendor_copy(ctx, path))
+    dirs = vendor_dirs(ctx) + command_dirs(ctx, commands) + program_files_dirs(ctx, commands)
+    found = installed_by_commands(ctx, commands, channel, dirs, lambda path: vendor_copy(ctx, path))
+    if found is not None and machine_copy(ctx, found.path or ""):
+        found = Installed(found.version, found.path, "machine", found.channel)
     source = _SOURCES.get(command_of(target))
     if found is None or source is None or not source.main:
         return found
@@ -734,7 +783,11 @@ class VendorProvider(Provider):
         return self._script_only(ctx, target, "install")
 
     def update(self, ctx: "Context", target: Target) -> Action:
-        """``CMD`` (for example ``claude update``), then the install script if it fails."""
+        """``CMD`` (for example ``claude update``), then the install script if it fails.
+
+        A machine copy's updater (``tailscale update``) needs an elevated session;
+        without one the engine defers it and says so.
+        """
         steps: List[Step] = []
         command = command_of(target)
         argv = tuple(target.update_command.split())
@@ -743,6 +796,7 @@ class VendorProvider(Provider):
             return empty_action(target, "update", _SELF_UPDATING[command], result="self-updated")
         if exe and argv and batch_args_safe(exe, argv[1:]):
             steps.append(Step(argv=(exe,) + argv[1:], label=target.update_command, on_fail="next",
+                              privilege="elevated-required" if machine_copy(ctx, exe) else "none",
                               timeout=STEP_TIMEOUT, idle_timeout=STEP_IDLE_TIMEOUT))
         script = script_step(ctx, target.install_script, "run the installer from " + target.install_script) \
             if target.install_script else None

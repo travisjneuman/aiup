@@ -260,7 +260,7 @@ Press <kbd>enter</kbd> on an **on disk** app to let Homebrew manage it.
 ## 📚 What's in the catalog
 
 <!-- CATALOG:START -->
-_**2026.11.10-04** · **293** tools in the main catalog, 232 with a Linux install target and 208 with a Windows one. Generated from `macos/aiup` and the runtime catalog export._
+_**2026.11.28-04** · **294** tools in the main catalog, 233 with a Linux install target and 209 with a Windows one. Generated from `macos/aiup` and the runtime catalog export._
 
 | | Category | What | Size | Linux | Windows |
 |---|---|---|---|---|---|
@@ -285,7 +285,7 @@ _**2026.11.10-04** · **293** tools in the main catalog, 232 with a Linux instal
 | 🎬 | **Creative apps** (`media`) | Editors and recorders for video, images, audio and 3D, where AI is not the main feature | 12 tools | 12 | 12 |
 | 🎞️ | **Media tools** (`media-tools`) | Command-line tools for converting and downloading media | 6 tools | 6 | 6 |
 | 🔧 | **AI utilities** (`llm-utils`) | Command-line LLM tools, and converters that turn files into text for models | 15 tools | 15 | 15 |
-| 🛠️ | **Developer tools** (`dev-utils`) | Development, search, data, and deployment utilities | 15 tools | 15 | 14 |
+| 🛠️ | **Developer tools** (`dev-utils`) | Development, search, data, and deployment utilities | 16 tools | 16 | 15 |
 | 🍺 | **Other packages** (`homebrew`) | Homebrew extras outside the managed catalog, plus a short recommended list | your Mac + recommended |  |  |
 <!-- CATALOG:END -->
 

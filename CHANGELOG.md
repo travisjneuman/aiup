@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026.11.28-04
+
+- New (Linux and Windows): Tailscale is a catalog tool. On Arch it updates through pacman, and on Debian, Ubuntu and Fedora through the `tailscale` package from Tailscale's own repository. On Windows aiup runs `tailscale update --yes` and finds `C:\Program Files\Tailscale\tailscale.exe` even when it isn't on PATH, as over SSH. That copy is installed for every account, so the update needs an elevated session; without one aiup puts it off with "Run from an elevated terminal" and never asks for approval. aiup never restarts tailscaled; Tailscale's updater does that itself. The latest version comes from pkgs.tailscale.com. On macOS Tailscale keeps updating through the `tailscale-app` Homebrew cask, now listed as a catalog tool.
+- Fixed (Linux): `aiup system` without a terminal on Arch with yay or paru now upgrades the official repositories and puts off only the AUR review, as a plain `aiup` already did. Before, it put off the whole system upgrade with "needs a terminal".
+- New (Linux): on Omarchy, whose pacman hook refuses a direct `pacman -Syu`, the system pass runs `omarchy update -y` in a login shell, in both a plain `aiup` and `aiup system`. It updates the official repositories and AUR packages in one pass, so aiup runs no second upgrade through pacman, yay or paru. Without a terminal it never reboots.
+
 ## 2026.11.28-03
 
 - Changed: a plain `aiup` now covers everything on the computer, the system included. On Linux and Windows it runs each system package manager's full upgrade first (apt, dnf, zypper, pacman and the AUR helper, flatpak, snap, winget, Chocolatey), then catalog tools and package lanes. A tool the system upgrade already covered is checked again, not upgraded twice. `aiup only TOOL` and groups don't include the system upgrade. aiup never reboots or restarts services; the run ends with a line saying whether a reboot is needed.

@@ -1,6 +1,6 @@
 {
   "name": "aiup",
-  "version": "2026.11.10-04",
+  "version": "2026.11.28-04",
   "categories": [
     {
       "id": "infra",
@@ -9202,6 +9202,44 @@
               }
             ]
           }
+        },
+        {
+          "id": "tailscale",
+          "category": "dev-utils",
+          "kind": "brew-cask",
+          "lifecycle": "active",
+          "docs": "https://tailscale.com/kb/1017/install",
+          "label": "Tailscale: private WireGuard network between your computers",
+          "platforms": {
+            "macos": {
+              "kind": "brew-cask",
+              "target": "tailscale-app"
+            },
+            "linux": [
+              {
+                "channel": "pacman",
+                "package": "tailscale"
+              },
+              {
+                "channel": "apt",
+                "package": "tailscale"
+              },
+              {
+                "channel": "dnf",
+                "package": "tailscale"
+              }
+            ],
+            "windows": [
+              {
+                "channel": "vendor",
+                "package": "tailscale update --yes"
+              },
+              {
+                "channel": "winget",
+                "package": "Tailscale.Tailscale"
+              }
+            ]
+          }
         }
       ]
     },
@@ -18282,6 +18320,44 @@
           }
         ]
       }
+    },
+    {
+      "id": "tailscale",
+      "category": "dev-utils",
+      "kind": "brew-cask",
+      "lifecycle": "active",
+      "docs": "https://tailscale.com/kb/1017/install",
+      "label": "Tailscale: private WireGuard network between your computers",
+      "platforms": {
+        "macos": {
+          "kind": "brew-cask",
+          "target": "tailscale-app"
+        },
+        "linux": [
+          {
+            "channel": "pacman",
+            "package": "tailscale"
+          },
+          {
+            "channel": "apt",
+            "package": "tailscale"
+          },
+          {
+            "channel": "dnf",
+            "package": "tailscale"
+          }
+        ],
+        "windows": [
+          {
+            "channel": "vendor",
+            "package": "tailscale update --yes"
+          },
+          {
+            "channel": "winget",
+            "package": "Tailscale.Tailscale"
+          }
+        ]
+      }
     }
   ],
   "recommended": [
@@ -18557,7 +18633,7 @@
     }
   ],
   "platformCounts": {
-    "linux": 232,
-    "windows": 208
+    "linux": 233,
+    "windows": 209
   }
 }

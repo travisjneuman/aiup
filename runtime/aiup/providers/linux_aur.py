@@ -24,7 +24,7 @@ from aiup.model import Action, Installed, Latest, Ownership, PackageRecord, Step
 from aiup.providers.base import Provider
 from aiup.providers._linux import Memo, fetch_json, setting, system_step, user_step
 from aiup.providers.linux_pacman import (
-    aur_helper, foreign_names, local_packages, lock_note, owners_of, pacman_present,
+    aur_helper, foreign_names, local_packages, lock_note, omarchy, owners_of, pacman_present,
 )
 
 if TYPE_CHECKING:
@@ -233,8 +233,11 @@ class AurProvider(Provider):
         return result
 
     def system_upgrade(self, ctx: "Context") -> Optional[Action]:
-        """``paru -Syu`` or ``yay -Syu`` as the user: repositories and AUR in one pass."""
-        if not self.available(ctx):
+        """``paru -Syu`` or ``yay -Syu`` as the user: repositories and AUR in one pass.
+
+        None on Omarchy: the pacman provider's ``omarchy update -y`` updates AUR packages too.
+        """
+        if not self.available(ctx) or omarchy(ctx):
             return None
         helper = self._helper(ctx)
         step = _helper_step(ctx, helper, ("-Syu",), helper + " -Syu", may_trust=True)

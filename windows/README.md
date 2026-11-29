@@ -78,7 +78,7 @@ aiup runs as you and never elevates itself silently.
 
 - Steps that may show a UAC prompt (winget packages that install for every account, and `winget upgrade --all`) run only from a terminal on the desktop you're using, so you see Windows ask, or when aiup already runs elevated. Over ssh, or with no terminal, they're reported as `deferred` with "needs Windows approval; run aiup in a desktop terminal".
 - winget can't run in some sessions, such as ssh on Windows Server. aiup then lists winget as unavailable and carries on with the other managers. If a winget read stops answering, aiup waits for its time limit once, then skips winget for the rest of that run.
-- Steps that need an elevated terminal, such as Chocolatey, run only when aiup is already running elevated. Otherwise they're `deferred` with "Run from an elevated terminal:" and the command.
+- Steps that need an elevated terminal, such as Chocolatey and `tailscale update` for Tailscale's machine install, run only when aiup is already running elevated. Otherwise they're `deferred` with "Run from an elevated terminal:" and the command.
 - During a plain `aiup` run, the system pass follows `aiup settings system`. The default, `auto`, runs it without an aiup prompt. Use `report` to list pending updates or `ask` for one prompt in a terminal. Named tool runs stay scoped to the tools you choose.
 
 aiup never stores a password, and it never uses sudo on Windows. When it runs elevated, it says so: user-level tools still install for that account, and a normal terminal is enough for everyday runs.

@@ -33,7 +33,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Dict, FrozenSet, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from aiup.model import Action, Installed, Latest, Ownership, PackageRecord, Step, Target
-from aiup.providers._linux import INVENTORY_MAX_BYTES, LOCKED_NOTE, Memo, is_linux, mtime_of, run_c, system_step, which
+from aiup.providers._linux import (
+    INVENTORY_MAX_BYTES, LOCKED_NOTE, Memo, distro_ids, is_linux, mtime_of, run_c, system_step, user_step, which,
+)
 from aiup.providers.base import Provider
 
 if TYPE_CHECKING:
@@ -355,6 +357,25 @@ def pacnew_files(limit: int = 200) -> Tuple[str, ...]:
     return tuple(sorted(found))
 
 
+def omarchy(ctx: "Context") -> bool:
+    """True on Omarchy (os-release ID), whose pacman hook refuses a direct ``pacman -Syu``."""
+    return is_linux(ctx) and "omarchy" in distro_ids(ctx)[:1]
+
+
+def omarchy_upgrade(ctx: "Context") -> Action:
+    """``omarchy update -y``: Omarchy's own full upgrade, AUR packages included.
+
+    It runs as the user and calls sudo itself (``helper-sudo``). ``-y`` asks
+    nothing; its reboot offer needs a terminal, so a run without one never reboots.
+    It runs in a login shell: its scripts need ``OMARCHY_PATH``, which only the
+    login profile sets, and SSH commands skip it.
+    """
+    step = user_step(("bash", "-lc", "omarchy update -y"), "omarchy update -y", interactive=bool(ctx.interactive),
+                     privilege="helper-sudo")
+    return Action(tool="system", op="update", channel="pacman", steps=(step,),
+                  note="This runs a full system upgrade with Omarchy: omarchy update -y")
+
+
 def repository_upgrade(ctx: "Context") -> Action:
     """The full upgrade of official repositories without an AUR helper."""
     argv = ("pacman", "-Syu") if ctx.interactive else ("pacman", "-Syu", "--noconfirm")
@@ -477,8 +498,15 @@ class PacmanProvider(Provider):
         return result
 
     def system_upgrade(self, ctx: "Context") -> Optional[Action]:
-        """``sudo pacman -Syu``. With an AUR helper, the aur provider's upgrade covers both."""
-        if not self.available(ctx) or aur_helper(ctx) is not None:
+        """``sudo pacman -Syu``. With an AUR helper, the aur provider's upgrade covers both.
+
+        On Omarchy, ``omarchy update -y`` covers both instead.
+        """
+        if not self.available(ctx):
+            return None
+        if omarchy(ctx):
+            return omarchy_upgrade(ctx)
+        if aur_helper(ctx) is not None:
             return None
         return repository_upgrade(ctx)
 

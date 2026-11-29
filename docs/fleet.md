@@ -99,7 +99,7 @@ Ctrl-C stops this computer's run and closes every SSH connection. Fleet runs rem
 
 ## System updates
 
-System updates default to `auto` on each computer. The other settings are `report` to list pending updates and `ask` to approve them in a terminal. Remote sudo runs as `sudo -n`. Windows Update and Chocolatey require an already elevated session. To run just the system pass, use `aiup system [--yes]` on the Linux or Windows computer itself.
+System updates default to `auto` on each computer. The other settings are `report` to list pending updates and `ask` to approve them in a terminal. Remote sudo runs as `sudo -n`. Windows Update, Chocolatey and Tailscale's own updater require an already elevated session; without one aiup puts them off with a note. To run just the system pass, use `aiup system [--yes]` on the Linux or Windows computer itself.
 
 When you start fleet on Linux or Windows, the footer lists computers for each system deferral it recognizes. It prints one of these lines for each matching reason, followed by `Computers: ` and the host list.
 
