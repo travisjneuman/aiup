@@ -27,7 +27,8 @@ from aiup.engine.cache import Stamp
 if TYPE_CHECKING:
     from aiup.engine.context import Context
 
-PNPM_STAMP = "pnpm-store-prune.stamp"
+PNPM_STAMP = "pnpm-store-prune"
+_LEGACY_PNPM_STAMP = "pnpm-store-prune.stamp"
 PNPM_EVERY_SECONDS = 86400.0
 CLEANUP_TIMEOUT = 600.0
 MIN_WORTH_BYTES = 1024 * 1024
@@ -171,10 +172,39 @@ def _add_old_versions(ctx: "Context", plan: CleanupPlan) -> None:
         plan.commands.append((step.label, tuple(step.argv), None))
 
 
+def _migrate_legacy_pnpm_stamp(stamps: Stamp) -> None:
+    """Move a legacy ``pnpm-store-prune.stamp.stamp`` into place, or remove it if the right stamp exists."""
+    legacy = stamps.path(_LEGACY_PNPM_STAMP)
+    current = stamps.path(PNPM_STAMP)
+    try:
+        if legacy.is_symlink():
+            stamps.clear(_LEGACY_PNPM_STAMP)
+            return
+        if not legacy.is_file():
+            return
+        if current.is_symlink() or current.is_file():
+            stamps.clear(_LEGACY_PNPM_STAMP)
+            return
+        os.replace(legacy, current)
+    except OSError:
+        stamps.clear(_LEGACY_PNPM_STAMP)
+
+
+def _touch_pnpm_stamp(stamps: Stamp) -> None:
+    """Touch ``pnpm-store-prune.stamp`` and drop any legacy double-stamped file."""
+    stamps.touch(PNPM_STAMP)
+    stamps.clear(_LEGACY_PNPM_STAMP)
+
+
 def _pnpm_due(ctx: "Context") -> bool:
     """macOS ``pnpm_store_due``: once a day, never while pnpm runs, only with a store."""
     stamps = Stamp(ctx.dirs.state)
-    if not host.which(ctx.platform, "pnpm") or stamps.fresh(PNPM_STAMP, PNPM_EVERY_SECONDS):
+    if not ctx.dry_run:
+        _migrate_legacy_pnpm_stamp(stamps)
+    fresh = stamps.fresh(PNPM_STAMP, PNPM_EVERY_SECONDS) or (
+        ctx.dry_run and stamps.fresh(_LEGACY_PNPM_STAMP, PNPM_EVERY_SECONDS)
+    )
+    if not host.which(ctx.platform, "pnpm") or fresh:
         return False
     if _running(ctx, ("pnpm", "pnpm.cjs", "pnpm.js")):
         return False
@@ -182,7 +212,8 @@ def _pnpm_due(ctx: "Context") -> bool:
     # current folder cannot point the answer at another store.
     if cache_dir(_read(ctx, ("pnpm", "store", "path"), str(Path.home()))) is None:
         # No store yet: note the day so the next runs do not ask pnpm again.
-        stamps.touch(PNPM_STAMP)
+        if not ctx.dry_run:
+            _touch_pnpm_stamp(stamps)
         return False
     return True
 
@@ -220,7 +251,7 @@ def run_cleanup(ctx: "Context", interrupted: Callable[[], bool]) -> int:
         if label == "npm cache clean" and plan.npm_logs is not None:
             _drop_npm_logs(plan.npm_logs)
         if label == "pnpm store prune":
-            Stamp(ctx.dirs.state).touch(PNPM_STAMP)
+            _touch_pnpm_stamp(Stamp(ctx.dirs.state))
     after = folder_bytes(plan.measured)
     freed = max(0, before - after)
     ctx.log.write("========== CLEANUP DONE: freed {} KB ==========".format(freed // _KIB))

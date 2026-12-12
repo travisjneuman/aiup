@@ -33,7 +33,7 @@ VIEWS = ("overview", "all", "installed", "managed", "detected", "available")
 SORTS = ("id", "label")
 PLATFORMS = ("linux", "windows", "all")
 SYSTEM_SETTINGS = ("report", "ask", "auto")
-AUR_SETTINGS = ("review", "trust")
+AUR_SETTINGS = ("trust", "review", "auto")
 CLEANUP_SETTINGS = ("auto", "review")
 RECIPES_SETTINGS = ("on", "off")
 RECIPE_USAGE = "aiup recipe [list | add ID | approve [ID] | path]"
@@ -42,7 +42,7 @@ ISSUES_URL = "https://github.com/travisjneuman/aiup/issues"
 NOT_PACKAGE_MANAGERS = ("vendor", "script", "recipe")
 
 _BOOL_FLAGS = ("--dry-run", "--json", "--verbose", "--show-unchanged", "--force", "--no-install",
-               "--plain", "--refresh", "--timings")
+               "--no-sudo", "--plain", "--refresh", "--timings")
 _VALUE_FLAGS = ("--heartbeat-seconds", "--category", "--view", "--sort", "--platform")
 
 # Commands --json works with (macOS: '', full, core, only, resume, retry,
@@ -75,6 +75,7 @@ class Args:
     force: bool = False
     no_install: bool = True            # plain runs never install; only/retry/import may
     no_install_explicit: bool = False
+    no_sudo: bool = False              # --no-sudo or AIUP_NO_SUDO=1: skip upfront sudo -v/keepalive
     plain: bool = False
     refresh: bool = False
     timings: bool = False
@@ -260,7 +261,7 @@ def _parse_group(args: Args, words: List[str]) -> None:
 def _parse_settings(args: Args, words: List[str]) -> None:
     linux = args.os_name == "linux"
     usage = ("aiup settings [cleanup auto|review | system report|ask|auto"
-             + (" | aur review|trust" if linux else "")
+             + (" | aur trust|review|auto" if linux else "")
              + " | recipes on|off | extras [MANAGER auto|report|off]]")
     _take_options(words, (), "settings")
     if not words:
@@ -418,7 +419,7 @@ _SIMPLE = tuple(_SIMPLE_RULES)
 
 def parse(argv: Sequence[str], os_name: Optional[str] = None) -> Args:
     """Parse argv (without the program name) into :class:`Args`. Raises UsageError."""
-    args = Args(os_name=os_name or current_os())
+    args = Args(os_name=os_name or current_os(), no_sudo=os.environ.get("AIUP_NO_SUDO") == "1")
     words = split_flags(argv, args)
     typed = words.pop(0) if words else ""
     args.invoked = typed
@@ -484,8 +485,9 @@ def help_text(os_name: str) -> str:
     picks, policy = _channel_help(os_name)
     trash = "Recycle Bin" if os_name == "windows" else "Trash"
     schedule = "Task Scheduler entry" if os_name == "windows" else "systemd timer or cron job"
-    aur = ("  aiup settings aur review|trust    AUR updates: show the build script and prompts (default),\n"
-           "                                 or trust updates of AUR packages already installed\n"
+    aur = ("  aiup settings aur trust|review|auto  AUR updates: trust updates of AUR packages already\n"
+           "                                 installed (default; auto is an alias), or review build\n"
+           "                                 scripts and prompts first\n"
            if os_name == "linux" else "")
     system_cmd = ("winget, Chocolatey and Windows Update (the last two need elevation)"
                   if os_name == "windows" else "the system package managers' full upgrades")
@@ -586,6 +588,7 @@ Options:
   --show-unchanged         Include unchanged tools in the final report
   --force                  Run npm, uv and package-manager updates even when versions are current
   --no-install             Do not install missing tools; fails if required fzf is absent
+  --no-sudo                Skip upfront sudo authentication and keepalive
   --plain                  Disable colors; keep readable status words
   --refresh                Rebuild the local inventory; with check, ask every release source again
   --heartbeat-seconds N    Override the heartbeat interval for this run
@@ -602,6 +605,7 @@ Settings (environment variables, set to 0 to turn off):
   AIUP_RELEASE_NOTES       Look up what's new for aiup check and aiup plan
   AIUP_NPM_PROVENANCE_CHECK  Ask before an npm release that lost its provenance record
   AIUP_NO_PAGER=1          Print aiup logs without a pager
+  AIUP_NO_SUDO=1           Skip upfront sudo authentication and keepalive
 
 Scans are local (PATH, package managers, installed apps); nothing about this
 computer is uploaded. Update runs are unattended: updaters receive no terminal
@@ -709,6 +713,8 @@ def _load_catalog(args: Args) -> "Catalog":
 
 def run_args(args: Args) -> int:
     """Run a parsed command line and return its exit status."""
+    if os.environ.get("AIUP_NO_SUDO") == "1":
+        args.no_sudo = True
     if args.command == "help":
         sys.stdout.write(help_text(args.os_name))
         return EXIT_OK

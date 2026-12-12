@@ -27,6 +27,7 @@ macos/aiup has the same command in Bash (``fleet_main``); keep them in step.
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import os
@@ -45,7 +46,8 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING, Dict, List, Optional, Sequence, Set, Tuple
 
 from aiup import paths
-from aiup.engine.privilege import SYSTEM_ASK_DEFERRED, SYSTEM_REPORT_DEFERRED, SYSTEM_SUDO_DEFERRED
+from aiup.engine.privilege import (SYSTEM_ASK_DEFERRED, SYSTEM_REPORT_DEFERRED,
+                                   SYSTEM_SUDO_DEFERRED, SudoKeepalive)
 from aiup.errors import EXIT_FAILED, EXIT_INTERRUPTED, EXIT_OK, AiupError, UsageError
 from aiup.redact import redact
 
@@ -59,9 +61,19 @@ LIST_COMMANDS = ("list", "add", "remove", "discover")
 FLEET_USAGE = ("aiup fleet [" + "|".join(RUN_COMMANDS) + "] | fleet list | "
                "fleet add HOST... | fleet remove HOST... | fleet discover [--add] [--all-owners]")
 
-# The flags a fleet run passes on, as (Args attribute, flag).
+# The flags a fleet run passes on to each host, as (Args attribute, flag).
+# --no-sudo is intentionally handled locally (not sent over SSH): remote hosts
+# run non-interactively with -T, and older remote releases may reject it.
 PASS_FLAGS = (("dry_run", "--dry-run"), ("force", "--force"), ("show_unchanged", "--show-unchanged"),
               ("verbose", "--verbose"), ("refresh", "--refresh"))
+
+# Mutating fleet commands that may need upfront local sudo on POSIX terminals.
+_SUDO_COMMANDS = frozenset({"update", "resume", "retry"})
+
+# Mid-run SSH reconnect backoff (seconds, ~2 min total) and active-run poll settings (~3 min).
+_RECONNECT_BACKOFF = (5, 8, 10, 15, 15, 15, 20, 20)
+_ACTIVE_WAIT_SECONDS = 180.0
+_ACTIVE_POLL_SECONDS = 10.0
 
 # An SSH destination: letters, digits and . _ @ -, never starting with "-" (so
 # it can never be read as an ssh option).
@@ -103,7 +115,66 @@ LOG_FULL = "[aiup fleet: this log reached 16 MiB; the rest is not saved]\n"
 _DEFERRED = ("run aiup in a terminal", "run aiup in a desktop terminal")
 _SUDO_DEFERRED = "needs sudo; run aiup in a terminal"
 _SYSTEM_DEFERRALS = (SYSTEM_ASK_DEFERRED, SYSTEM_REPORT_DEFERRED, SYSTEM_SUDO_DEFERRED)
+_TAILSCALE_FLEET_DEFERRED = "Deferred on the fleet coordinator"
 _REBOOT = "Reboot needed"
+
+# OpenSSH client transport / pre-connect lines that do not indicate a remote aiup connected.
+_SSH_PRECONNECT_PREFIXES = (
+    "ssh:",
+    "ssh_",
+    "permission denied",
+    "host key verification failed",
+    "warning: permanently added",
+    "warning: remote host identification",
+    "warning: identity file",
+    "kex_exchange_identification:",
+    "connection closed",
+    "connection reset",
+    "connection timed out",
+    "connection refused",
+    "client_loop:",
+    "packet_write_wait:",
+    "write failed:",
+    "broken pipe",
+    "banner exchange:",
+    "corrupted mac",
+    "no matching ",
+    "unable to negotiate",
+    "bad configuration option",
+    "bad owner or permissions",
+    "offending ",
+    "it is possible that someone is doing something nasty",
+    "someone could be eavesdropping",
+    "it is also possible that a host key",
+    "the fingerprint for",
+    "please contact your system administrator",
+    "add correct host key",
+    "host key for ",
+    "pseudo-terminal will not be allocated",
+    "@@@@@@@@@@@@@@@@",
+    "sign_and_send_pubkey:",
+    "agent admitted failure",
+    "too many authentication failures",
+    "received disconnect from",
+    "disconnected from ",
+    "shared connection to ",
+    "mux_client_",
+    "could not resolve hostname",
+    "sha256:",
+)
+_SSH_TRANSPORT_RES = (
+    re.compile(r"^[^\s:]+:\s+permission denied\b", re.IGNORECASE),
+    re.compile(r"^@\s+warning:\s+remote host identification\b", re.IGNORECASE),
+    re.compile(r"^warning:\s+the\s+.*\s+host key\b", re.IGNORECASE),
+    re.compile(r"^no\s+.*\s+host key is known\b", re.IGNORECASE),
+)
+_HISTORY_RUN_RE = re.compile(r"^update-(\d{8})-(\d{6})\.[A-Za-z0-9]+$")
+_STALE_HISTORY_SECONDS = 26 * 3600
+_RUN_OUTPUT_RE = re.compile(
+    r"^(?:aiup(?:\s+\S+)?\s*(?:·|\ufffd)|reading installed\b|\[\d+/\d+\])",
+    re.IGNORECASE,
+)
+_COUNT_RE = re.compile(r"^(\d+)\s+([A-Za-z][A-Za-z0-9_-]*)$")
 
 
 # ----- the fleet list --------------------------------------------------------------
@@ -329,6 +400,7 @@ class Target:
     label: str
     steps: List[Step]
     local: bool = False
+    env: Optional[Dict[str, str]] = None
 
 
 @dataclass
@@ -345,6 +417,12 @@ class Outcome:
     system_deferrals: Set[str] = field(default_factory=set)
     reboot: bool = False
     flooded: bool = False
+    connected: bool = False
+    run_output: bool = False
+    reconnected: bool = False
+    disconnected_mid_run: bool = False
+    tailscale_deferred: bool = False
+    own_session: bool = False
     log_file: Optional[IO[bytes]] = field(default=None, repr=False)
     log_bytes: int = 0
     log_full: bool = False
@@ -423,6 +501,8 @@ def _note(outcome: Outcome, text: str) -> None:
         outcome.deferred = True
     if _SUDO_DEFERRED in text:
         outcome.sudo_deferred = True
+    if outcome.target.local and _TAILSCALE_FLEET_DEFERRED in text:
+        outcome.tailscale_deferred = True
     if text.lstrip().startswith(_REBOOT):
         outcome.reboot = True
     if "macOS updates need an administrator password:" in text:
@@ -434,6 +514,40 @@ def _note(outcome: Outcome, text: str) -> None:
             outcome.deferred = True
             if note == SYSTEM_SUDO_DEFERRED:
                 outcome.sudo_deferred = True
+
+
+def _is_ssh_transport_line(text: str) -> bool:
+    """True for blank lines and OpenSSH pre-connect or transport messages."""
+    stripped = text.strip()
+    if not stripped:
+        return True
+    low = stripped.lower()
+    if low.startswith(("aiup", "reading installed", "checking ", "updating ", "==>")):
+        return False
+    if text.startswith("  "):
+        return False
+    if low.startswith(_SSH_PRECONNECT_PREFIXES):
+        return True
+    return any(pattern.match(stripped) for pattern in _SSH_TRANSPORT_RES)
+
+
+def _is_aiup_run_line(text: str) -> bool:
+    """True when a line shows remote aiup itself has started running."""
+    stripped = text.strip()
+    return bool(stripped and _RUN_OUTPUT_RE.match(stripped))
+
+
+def _is_stale_run_id(run_id: str, step_started: float) -> bool:
+    """True when ``update-YYYYMMDD-HHMMSS.<rand>`` is more than 26 hours before ``step_started``."""
+    match = _HISTORY_RUN_RE.match(run_id)
+    if not match:
+        return False
+    try:
+        run_dt = datetime.datetime.strptime(match.group(1) + match.group(2), "%Y%m%d%H%M%S")
+    except ValueError:
+        return False
+    started_dt = datetime.datetime.fromtimestamp(step_started)
+    return (started_dt - run_dt).total_seconds() > _STALE_HISTORY_SECONDS
 
 
 def _save(outcome: Outcome, text: str) -> None:
@@ -478,17 +592,23 @@ def _show(outcome: Outcome, printer: _Printer, raw: bytes) -> None:
     cut = len(raw) > len(piece) or len(data) > MAX_LINE
     if len(data) > MAX_LINE:
         text = data[:MAX_LINE].decode("utf-8", "ignore")
+    if not outcome.target.local:
+        if not outcome.run_output and _is_aiup_run_line(text):
+            outcome.run_output = True
+            outcome.connected = True
+        elif not outcome.connected and not _is_ssh_transport_line(text):
+            outcome.connected = True
     _put(outcome, printer, text + (LINE_CUT if cut else ""))
 
 
-def _stop(process: "subprocess.Popen[bytes]", local: bool) -> None:
-    """Kill a child. The local aiup goes with its whole process tree."""
+def _stop(process: "subprocess.Popen[bytes]", local: bool, own_session: bool = False) -> None:
+    """Kill a child. A local aiup in its own session (or on Windows) goes with its process tree."""
     try:
         if local and os.name == "nt":
             taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
             subprocess.run([str(taskkill), "/T", "/F", "/PID", str(process.pid)], stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
-        elif local:
+        elif own_session and os.name != "nt":
             os.killpg(process.pid, signal.SIGKILL)     # its own session: see _run_step
     except (OSError, subprocess.SubprocessError):
         pass
@@ -499,13 +619,15 @@ def _stop(process: "subprocess.Popen[bytes]", local: bool) -> None:
 
 
 def _interrupt(outcome: Outcome) -> None:
-    """Ctrl-C for one child: the local aiup and its group get SIGINT, as from the terminal."""
+    """Ctrl-C for one child: the local aiup (and its group when isolated) gets SIGINT."""
     process = outcome.process
     if process is None or process.poll() is not None:
         return
     try:
-        if outcome.target.local and os.name != "nt":
+        if outcome.own_session and os.name != "nt":
             os.killpg(process.pid, signal.SIGINT)
+        elif outcome.target.local and os.name != "nt":
+            process.send_signal(signal.SIGINT)
         else:
             process.terminate()
     except OSError:
@@ -521,7 +643,7 @@ def _follow(outcome: Outcome, printer: _Printer, process: "subprocess.Popen[byte
     while True:
         if not exited and os.fstat(reader.fileno()).st_size > MAX_CAPTURE:
             outcome.flooded = True
-            _stop(process, outcome.target.local)
+            _stop(process, outcome.target.local, outcome.own_session)
             _emit(outcome, printer, "aiup fleet: stopped this computer's run, it wrote more than 64 MiB")
             return
         chunk = reader.read(65536)
@@ -548,15 +670,16 @@ def _follow(outcome: Outcome, printer: _Printer, process: "subprocess.Popen[byte
         _show(outcome, printer, pending)
 
 
-def _open_private(path: Path) -> IO[bytes]:
+def _open_private(path: Path, append: bool = False) -> IO[bytes]:
     """Open a log for writing, readable only by this user, never through a symbolic link."""
     paths.refuse_symlink(path)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    mode_flag = os.O_APPEND if append else os.O_TRUNC
+    flags = os.O_WRONLY | os.O_CREAT | mode_flag | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     handle = os.open(str(path), flags, 0o600)
     try:
         if os.name != "nt":
             os.fchmod(handle, 0o600)       # a log left from an older run may be wider
-        return os.fdopen(handle, "wb")
+        return os.fdopen(handle, "ab" if append else "wb")
     except OSError:
         os.close(handle)
         raise
@@ -603,7 +726,8 @@ def _open_capture(logs: Path) -> Tuple[Path, IO[bytes], IO[bytes]]:
 _SPAWN = threading.Lock()
 
 
-def _run_step(outcome: Outcome, printer: _Printer, logs: Path, step: Step, stop: threading.Event) -> int:
+def _run_step(outcome: Outcome, printer: _Printer, logs: Path, step: Step, stop: threading.Event,
+              env: Optional[Dict[str, str]] = None, keep_tty: bool = False) -> int:
     """Run one aiup command for a computer and follow its output; returns its exit status."""
     # The child writes to a private capture file, never to a pipe: Windows
     # ssh.exe does not exit while its output is a pipe this process made. The
@@ -613,22 +737,24 @@ def _run_step(outcome: Outcome, printer: _Printer, logs: Path, step: Step, stop:
     except OSError as exc:
         _emit(outcome, printer, "could not open a capture file: " + _reason(exc))
         return EXIT_FAILED
+    child_env = outcome.target.env if env is None else env
     try:
         with writer, reader:
             with _SPAWN:
                 if stop.is_set():
                     return EXIT_INTERRUPTED
-                # On macOS and Linux the local aiup gets its own session, so a
-                # flood stop can end its whole process tree. Like the remote
-                # runs it then has no terminal: a prompt on /dev/tty fails
-                # instead of waiting, and Ctrl-C reaches it through _interrupt.
-                own_session = outcome.target.local and os.name != "nt"
+                # On macOS and Linux the local aiup gets its own session unless
+                # keep_tty is set (SudoKeepalive authenticated on the controlling
+                # tty, so setsid() would hide the per-tty sudo ticket).
+                own_session = outcome.target.local and os.name != "nt" and not keep_tty
                 try:
                     process = subprocess.Popen(step.argv, stdin=subprocess.DEVNULL, stdout=writer,
-                                               stderr=subprocess.STDOUT, start_new_session=own_session)
+                                               stderr=subprocess.STDOUT, start_new_session=own_session,
+                                               env=child_env)
                 except OSError as exc:
                     _emit(outcome, printer, "could not start: " + _reason(exc))
                     return 127
+                outcome.own_session = own_session
                 outcome.process = process
             writer.close()
             _follow(outcome, printer, process, reader)
@@ -640,7 +766,146 @@ def _run_step(outcome: Outcome, printer: _Printer, logs: Path, step: Step, stop:
             pass
 
 
-def _run_one(outcome: Outcome, printer: _Printer, logs: Path, stop: threading.Event) -> None:
+def _parse_latest_history(text: str) -> Tuple[str, str, str, Dict[str, int]]:
+    """Parse the newest run entry from ``aiup history`` output.
+
+    Returns ``(run_id, status, summary_line, counts)``. ``status`` is
+    ``"running"``, ``"complete"``, ``"interrupted"``, ``"legacy"``, or ``""``.
+    """
+    lines = [_clean(line).strip() for line in text.splitlines()]
+    for index, line in enumerate(lines):
+        if not _HISTORY_RUN_RE.match(line):
+            continue
+        summary = lines[index + 1] if index + 1 < len(lines) else ""
+        if not summary:
+            return line, "", "", {}
+        if summary.lower().startswith("legacy log"):
+            return line, "legacy", summary, {}
+        parts = [part.strip() for part in re.split(r"\s*(?:·|\ufffd)\s*", summary)]
+        status = parts[0].lower() if parts else ""
+        counts: Dict[str, int] = {}
+        for part in parts[2:]:
+            match = _COUNT_RE.match(part)
+            if match:
+                counts[match.group(2).lower()] = int(match.group(1))
+        return line, status, summary, counts
+    return "", "", "", {}
+
+
+def _ssh_probe(outcome: Outcome, ssh: str, host: str, remote_words: Sequence[str],
+               stop: threading.Event, timeout: float = 30.0) -> Tuple[int, str]:
+    """Run one read-only SSH probe command; returns (returncode, text)."""
+    argv = [ssh] + list(PROBE_OPTIONS) + [host, "aiup"] + list(remote_words)
+    try:
+        with tempfile.TemporaryFile() as out:
+            with _SPAWN:
+                if stop.is_set():
+                    return EXIT_INTERRUPTED, ""
+                try:
+                    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out,
+                                               stderr=subprocess.STDOUT)
+                except OSError:
+                    return 255, ""
+                outcome.own_session = False
+                outcome.process = process
+            try:
+                code = process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _stop(process, False)
+                try:
+                    process.wait(timeout=5)
+                except subprocess.SubprocessError:
+                    pass
+                return 255, ""
+            out.seek(0)
+            text = out.read(65536).decode("utf-8", "replace")
+            return code, text
+    except OSError:
+        return 255, ""
+
+
+def _reconnect(outcome: Outcome, printer: _Printer, step: Step, stop: threading.Event,
+               step_started: Optional[float] = None) -> int:
+    """Wait for a remote host to answer SSH again after a mid-run drop and recover its run state."""
+    ssh = step.argv[0] if step.argv else (shutil.which("ssh") or "")
+    host = outcome.target.label
+    if not ssh:
+        outcome.disconnected_mid_run = True
+        return 255
+    started = time.time() if step_started is None else step_started
+    _emit(outcome, printer, "SSH disconnected mid-run; waiting to reconnect...")
+    is_update = step.word in _SUDO_COMMANDS and "--dry-run" not in step.words
+    probe_words = ["history"] if is_update else ["version"]
+    code = 255
+    text = ""
+    for delay in _RECONNECT_BACKOFF:
+        if stop.wait(delay):
+            return EXIT_INTERRUPTED
+        code, text = _ssh_probe(outcome, ssh, host, probe_words, stop)
+        if stop.is_set() or code == EXIT_INTERRUPTED:
+            return EXIT_INTERRUPTED
+        if code != 255:
+            break
+    if code == 255:
+        outcome.disconnected_mid_run = True
+        _emit(outcome, printer, "could not reconnect over SSH after mid-run drop")
+        return 255
+    if not is_update:
+        outcome.disconnected_mid_run = True
+        _emit(outcome, printer, "reconnected over SSH, but `{}` was interrupted mid-run".format(
+            " ".join(["aiup"] + step.words)))
+        return 255
+    run_id, status, summary_line, counts = _parse_latest_history(text)
+    stale = bool(run_id) and _is_stale_run_id(run_id, started)
+    if not stale and status == "running":
+        _emit(outcome, printer, "reconnected over SSH; waiting for remote aiup run ({}) to finish...".format(run_id))
+        deadline = time.monotonic() + _ACTIVE_WAIT_SECONDS
+        while status == "running" and time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            if stop.wait(min(_ACTIVE_POLL_SECONDS, max(0.1, remaining))):
+                return EXIT_INTERRUPTED
+            poll_code, poll_text = _ssh_probe(outcome, ssh, host, ["history"], stop)
+            if stop.is_set() or poll_code == EXIT_INTERRUPTED:
+                return EXIT_INTERRUPTED
+            if poll_code != 255:
+                code, text = poll_code, poll_text
+                run_id, status, summary_line, counts = _parse_latest_history(text)
+                if run_id and _is_stale_run_id(run_id, started):
+                    stale = True
+                    break
+    outcome.reconnected = True
+    if stale:
+        _emit(outcome, printer,
+              "reconnected over SSH, but the newest `aiup history` entry ({}) is older than this fleet run"
+              .format(run_id))
+        return EXIT_FAILED
+    if run_id and summary_line:
+        _emit(outcome, printer, "reconnected over SSH; remote run {}:".format(run_id))
+        _emit(outcome, printer, "  " + summary_line)
+    else:
+        _emit(outcome, printer, "reconnected over SSH, but could not read the remote run result from `aiup history`")
+        return EXIT_FAILED
+    if status == "complete":
+        if counts.get("deferred", 0) > 0:
+            outcome.deferred = True
+        if counts.get("failed", 0) > 0 or counts.get("cancelled", 0) > 0:
+            return EXIT_FAILED
+        return EXIT_OK
+    if status == "running":
+        _emit(outcome, printer, "remote aiup run is still active after waiting; check it later with `aiup history`")
+    elif status == "interrupted":
+        _emit(outcome, printer, "remote aiup run was interrupted; run `aiup resume` on this host to finish it")
+    elif status == "legacy":
+        _emit(outcome, printer, "remote `aiup history` only has a legacy log entry; check the host directly")
+    else:
+        _emit(outcome, printer,
+              "remote aiup run ended with unrecognized status ({}); check `aiup history` on this host"
+              .format(status or "unknown"))
+    return EXIT_FAILED
+
+
+def _run_one(outcome: Outcome, printer: _Printer, logs: Path, stop: threading.Event,
+             keep_tty: bool = False) -> None:
     target = outcome.target
     start = time.monotonic()
     log_path = logs / (_safe_name(target.label) + ".log")
@@ -656,7 +921,13 @@ def _run_one(outcome: Outcome, printer: _Printer, logs: Path, stop: threading.Ev
         for index, step in enumerate(target.steps):
             if index:
                 _emit(outcome, printer, "aiup fleet: now `{}`".format(" ".join(["aiup"] + step.words)))
-            code = _run_step(outcome, printer, logs, step, stop)
+            step_started = time.time()
+            code = _run_step(outcome, printer, logs, step, stop, keep_tty=keep_tty)
+            is_update = step.word in _SUDO_COMMANDS and "--dry-run" not in step.words
+            can_reconnect = outcome.run_output if is_update else outcome.connected
+            if (not target.local and code == 255 and can_reconnect
+                    and not outcome.flooded and not stop.is_set()):
+                code = _reconnect(outcome, printer, step, stop, step_started=step_started)
             if code != EXIT_OK and final == EXIT_OK:
                 final = code
             # A later step runs after a failed one, but not when the computer
@@ -686,22 +957,28 @@ def _describe(outcome: Outcome) -> str:
     code = outcome.code
     if code == 0:
         if outcome.sudo_deferred:
-            return "deferred: sudo password"
+            return "deferred: sudo password (reconnected)" if outcome.reconnected else "deferred: sudo password"
         if outcome.deferred:
-            return "done, some deferred"
+            return "done, some deferred (reconnected)" if outcome.reconnected else "done, some deferred"
+        if outcome.reconnected:
+            return "done (reconnected)"
         return "done"
     if outcome.flooded:
         return "stopped: too much output"
     if not outcome.target.local and code == 255:
+        if outcome.disconnected_mid_run or outcome.connected:
+            return "SSH dropped mid-run"
         return "could not connect over SSH"
     if code == 127 or outcome.not_found:
         return "aiup not found on its PATH"
     if code == EXIT_INTERRUPTED:
         return "stopped"
+    if outcome.reconnected:
+        return "something failed (reconnected)"
     return "something failed (exit {})".format(code)
 
 
-def run_targets(targets: Sequence[Target], logs: Path) -> List[Outcome]:
+def run_targets(targets: Sequence[Target], logs: Path, keep_tty: bool = False) -> List[Outcome]:
     """Run every target at once, streaming prefixed output.
 
     Ctrl-C stops the local run and every ssh. With no terminal on the other
@@ -712,7 +989,8 @@ def run_targets(targets: Sequence[Target], logs: Path) -> List[Outcome]:
     printer = _Printer(width)
     stop = threading.Event()
     outcomes = [Outcome(target=t) for t in targets]
-    threads = [threading.Thread(target=_run_one, args=(o, printer, logs, stop), daemon=True) for o in outcomes]
+    threads = [threading.Thread(target=_run_one, args=(o, printer, logs, stop, keep_tty), daemon=True)
+               for o in outcomes]
     for thread in threads:
         thread.start()
     try:
@@ -729,7 +1007,7 @@ def run_targets(targets: Sequence[Target], logs: Path) -> List[Outcome]:
 
 
 def build_targets(os_name: str, hosts: Sequence[str], runs: Sequence[Sequence[str]],
-                  ssh: Optional[str]) -> Tuple[List[Target], List[str]]:
+                  ssh: Optional[str], no_sudo: bool = False) -> Tuple[List[Target], List[str]]:
     """This computer first, then each listed host that is not this computer."""
     names = self_names(os_name, tailscale_status(os_name))
     local_label = ""
@@ -741,7 +1019,15 @@ def build_targets(os_name: str, hosts: Sequence[str], runs: Sequence[Sequence[st
             remote.append(host)
     if not local_label:
         local_label = socket.gethostname().split(".")[0].lower() or "this-computer"
-    targets = [Target(label=local_label, steps=[_step(w, local_argv(w)) for w in runs], local=True)]
+    local_env: Optional[Dict[str, str]] = None
+    if remote or no_sudo:
+        local_env = dict(os.environ)
+        if remote:
+            local_env["AIUP_FLEET_COORDINATOR"] = "1"
+        if no_sudo:
+            local_env["AIUP_NO_SUDO"] = "1"
+    targets = [Target(label=local_label, steps=[_step(w, local_argv(w)) for w in runs],
+                      local=True, env=local_env)]
     if remote and ssh is None:
         raise AiupError("ssh is not on PATH, so aiup fleet cannot reach the other computers")
     for host in remote:
@@ -762,7 +1048,7 @@ def _summary(outcomes: Sequence[Outcome], logs: Path) -> int:
         out.write("  {:<{w}}  {:<28} {:>7}{}\n".format(outcome.target.label, _describe(outcome),
                                                       _duration(outcome.seconds), note, w=width))
     out.write("Full output for each computer: {}\n".format(logs))
-    if any(o.code == 255 and not o.target.local for o in outcomes):
+    if any(o.code == 255 and not o.target.local and not o.connected for o in outcomes):
         out.write("A host that could not connect needs key-based SSH that works with "
                   "`ssh HOST aiup version` (no password or host-key prompt).\n")
     for note in _SYSTEM_DEFERRALS:
@@ -775,13 +1061,67 @@ def _summary(outcomes: Sequence[Outcome], logs: Path) -> int:
     return EXIT_OK if good == len(outcomes) else EXIT_FAILED
 
 
+def _has_terminal() -> bool:
+    """True when stdin and stderr are terminals (prompts go to stderr)."""
+    try:
+        return sys.stdin.isatty() and sys.stderr.isatty()
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def _run_deferred_tailscale(outcomes: Sequence[Outcome], args: "Args", logs: Path,
+                            no_sudo: bool, keep_tty: bool = False) -> None:
+    """Run ``aiup only tailscale`` locally after remote hosts finish, when deferred for fleet safety."""
+    local = next((o for o in outcomes if o.target.local), None)
+    if local is None or not local.tailscale_deferred or local.code == EXIT_INTERRUPTED or local.flooded:
+        return
+    ts_words = ["only", "tailscale"]
+    for attr, flag in PASS_FLAGS:
+        if getattr(args, attr, False):
+            ts_words.append(flag)
+    ts_step = _step(ts_words, local_argv(ts_words))
+    followup_env = dict(os.environ)
+    followup_env.pop("AIUP_FLEET_COORDINATOR", None)
+    if no_sudo:
+        followup_env["AIUP_NO_SUDO"] = "1"
+    width = max(len(o.target.label) for o in outcomes)
+    printer = _Printer(width)
+    stop = threading.Event()
+    start = time.monotonic()
+    if local.log is not None:
+        try:
+            local.log_file = _open_private(local.log, append=True)
+        except (OSError, AiupError):
+            local.log_file = None
+    try:
+        _emit(local, printer, "aiup fleet: remote hosts finished; running `{}`".format(
+            " ".join(["aiup"] + ts_words)))
+        code = _run_step(local, printer, logs, ts_step, stop, env=followup_env, keep_tty=keep_tty)
+        if code != EXIT_OK and local.code == EXIT_OK:
+            local.code = code
+    except KeyboardInterrupt:
+        with _SPAWN:
+            stop.set()
+            _interrupt(local)
+        raise
+    finally:
+        local.seconds += time.monotonic() - start
+        if local.log_file is not None:
+            try:
+                local.log_file.close()
+            except OSError:
+                pass
+            local.log_file = None
+
+
 def run_fleet(args: "Args", os_name: str) -> int:
     """aiup fleet [COMMAND]: run on this computer and every listed host."""
     path = fleet_file(os_name)
     hosts = read_hosts(path)
     ssh = shutil.which("ssh")
     runs = remote_runs(args)
-    targets, remote = build_targets(os_name, hosts, runs, ssh)
+    no_sudo = bool(getattr(args, "no_sudo", False) or os.environ.get("AIUP_NO_SUDO") == "1")
+    targets, remote = build_targets(os_name, hosts, runs, ssh, no_sudo=no_sudo)
     if not remote:
         sys.stdout.write("aiup fleet: no other computers are listed in {}\n"
                          "Add some with aiup fleet add HOST..., or aiup fleet discover with Tailscale. "
@@ -791,7 +1131,12 @@ def run_fleet(args: "Args", os_name: str) -> int:
     sys.stdout.write("aiup fleet: running {} on {}\n".format(
         shown, ", ".join(t.label for t in targets)))
     sys.stdout.flush()
-    outcomes = run_targets(targets, logs)
+    command = args.subcommand or "update"
+    need_sudo = os_name != "windows" and command in _SUDO_COMMANDS
+    with SudoKeepalive(needed=need_sudo, interactive=_has_terminal(),
+                       dry_run=bool(args.dry_run), no_sudo=no_sudo) as keepalive:
+        outcomes = run_targets(targets, logs, keep_tty=keepalive.authenticated)
+        _run_deferred_tailscale(outcomes, args, logs, no_sudo=no_sudo, keep_tty=keepalive.authenticated)
     return _summary(outcomes, logs)
 
 

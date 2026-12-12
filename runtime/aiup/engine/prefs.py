@@ -2,7 +2,7 @@
 
 ``preferences.json`` keeps the macOS format: ``excluded``, ``holds``,
 ``groups``, ``cleanup``, ``welcomed``. This runtime adds three keys, ``system``
-(report | ask | auto), ``aur`` (review | trust) and ``extras`` (one
+(report | ask | auto), ``aur`` (trust | review; ``auto`` maps to ``trust``) and ``extras`` (one
 ``manager: auto | report | off`` pair per package lane that differs from its
 default, design doc section 6.8). Keys this runtime does not know are kept as
 they are when the file is written. An ``extras`` lane or setting this
@@ -44,9 +44,14 @@ TOOL_ID = re.compile(r"[a-z0-9][a-z0-9-]*")
 
 SYSTEM_SETTINGS = ("report", "ask", "auto")
 EXTRAS_SETTINGS = ("auto", "report", "off")
-AUR_SETTINGS = ("review", "trust")
+AUR_SETTINGS = ("review", "trust", "auto")
 CLEANUP_SETTINGS = ("auto", "review")
 RECIPES_SETTINGS = ("on", "off")
+
+
+def _normalize_aur(value: str) -> str:
+    """Normalize ``auto`` to ``trust`` while keeping ``review`` explicit."""
+    return "trust" if value == "auto" else value
 
 COMMON_POLICIES = ("newest", "keep")
 LINUX_POLICIES = ("system", "pacman", "aur", "apt", "dnf", "zypper", "brew", "flatpak", "snap", "nix")
@@ -93,7 +98,7 @@ class Settings:
     """The user settings the engine follows (``aiup settings``)."""
 
     system: str = "auto"     # 7.3: report | ask | auto
-    aur: str = "review"      # 7.2: review | trust
+    aur: str = "trust"       # 7.2: trust | review (auto maps to trust)
     cleanup: str = "auto"    # stored for portability; no effect here
     extras: Mapping[str, str] = field(default_factory=dict)   # 6.8: lane -> auto | report | off, non-defaults only
     recipes: str = "on"      # on | off: user recipes (catalog/recipes.py); off never reads recipes.conf
@@ -124,7 +129,7 @@ class Preferences:
     cleanup: str = "auto"
     welcomed: bool = False
     system: str = "auto"
-    aur: str = "review"
+    aur: str = "trust"
     extras: Dict[str, str] = field(default_factory=dict)
     extra: Dict[str, object] = field(default_factory=dict)
     extras_unknown: Dict[str, object] = field(default_factory=dict)   # lanes or settings from a newer aiup, kept
@@ -145,7 +150,7 @@ class Preferences:
             data["welcomed"] = True
         if self.system != "auto":
             data["system"] = self.system
-        if self.aur != "review":
+        if self.aur not in ("trust", "auto"):
             data["aur"] = self.aur
         if self.recipes == "off":
             data["recipes"] = "off"
@@ -236,7 +241,7 @@ def _parse(data: object, ids: IdRules) -> Preferences:
             raise PreferencesError("Invalid group")
     cleanup = _choice(data, "cleanup", CLEANUP_SETTINGS, "auto", "Invalid cleanup setting")
     system = _choice(data, "system", SYSTEM_SETTINGS, "auto", "Invalid system setting")
-    aur = _choice(data, "aur", AUR_SETTINGS, "review", "Invalid aur setting")
+    aur = _normalize_aur(_choice(data, "aur", AUR_SETTINGS, "trust", "Invalid aur setting"))
     recipes = _choice(data, "recipes", RECIPES_SETTINGS, "on", "Invalid recipes setting")
     raw_extras = data.get("extras", {})
     extras = valid_extras(raw_extras)
@@ -300,7 +305,7 @@ def read_settings(dirs: Dirs) -> Settings:
         value = data.get(key) if isinstance(data, dict) else None
         return str(value) if value in allowed else default
     return Settings(system=pick("system", SYSTEM_SETTINGS, "auto"),
-                    aur=pick("aur", AUR_SETTINGS, "review"),
+                    aur=_normalize_aur(pick("aur", AUR_SETTINGS, "trust")),
                     cleanup=pick("cleanup", CLEANUP_SETTINGS, "auto"),
                     extras=valid_extras(data.get("extras")),
                     recipes=pick("recipes", RECIPES_SETTINGS, "on"))
@@ -438,8 +443,8 @@ def set_setting(prefs: Preferences, key: str, value: str, os_name: str) -> None:
         if os_name != "linux":
             raise AiupError("AUR is Linux only")
         if value not in AUR_SETTINGS:
-            raise PreferencesError("Choose review or trust")
-        prefs.aur = value
+            raise PreferencesError("Choose trust, auto or review")
+        prefs.aur = _normalize_aur(value)
     elif key == "recipes":
         if value not in RECIPES_SETTINGS:
             raise PreferencesError("Choose on or off")
@@ -486,7 +491,7 @@ def merge(prefs: Preferences, ids: IdRules, incoming: object) -> None:
     if incoming.get("system") in SYSTEM_SETTINGS:
         prefs.system = str(incoming["system"])
     if incoming.get("aur") in AUR_SETTINGS:
-        prefs.aur = str(incoming["aur"])
+        prefs.aur = _normalize_aur(str(incoming["aur"]))
     lanes = valid_extras(incoming.get("extras"))   # lanes or settings this aiup does not know are skipped
     if lanes:
         merged = dict(prefs.extras)

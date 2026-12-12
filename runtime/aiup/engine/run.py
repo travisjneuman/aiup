@@ -44,11 +44,12 @@ from aiup.engine.execute import (Outcome, RunState, _installed, _moved_up, execu
                                  lock_note, run_steps, skipped_row)
 from aiup.engine.latest import forget
 from aiup.engine.lanes import Lanes, Sink
-from aiup.engine.plan import PACKAGE_PREFIX, Job, empty_result, installed_ids, plan_jobs
+from aiup.engine.plan import LAST_TOOLS, PACKAGE_PREFIX, Job, empty_result, installed_ids, plan_jobs
 from aiup.engine.prefs import IdRules, load_preferences
 from aiup.engine.privilege import (NEEDS_TERMINAL, SUDO_NEEDS_TERMINAL, SYSTEM_ASK_DEFERRED,
-                                   SYSTEM_REPORT_DEFERRED, SYSTEM_SUDO_DEFERRED, ask_system, elevated_note,
-                                   needs_question, root_refusal, shown_command)
+                                   SYSTEM_REPORT_DEFERRED, SYSTEM_SUDO_DEFERRED, SudoKeepalive,
+                                   ask_system, elevated_note, needs_question, needs_sudo,
+                                   root_refusal, shown_command)
 from aiup.engine.report import (INTERRUPTED_NOTE, RUN_SCHEMA, Progress, Report, Row, logs_dir, open_report,
                                 clean, row_for)
 
@@ -68,6 +69,7 @@ EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_INTERRUPTED = 130
 FULL_UPGRADE_NOTE = "This runs a full system upgrade: "
+FLEET_TAILSCALE_DEFERRED = "Deferred on the fleet coordinator so remote SSH connections stay up."
 REMOVE_LOG = "remove.log"
 LOG_LIMIT = 1024 * 1024
 SHOWN_SYSTEM_UPDATES = 20
@@ -145,6 +147,10 @@ def run(ctx: "Context", catalog: "Catalog", request: RunRequest) -> int:
             row.before = row.after = ""
             row.result, row.note = "skipped", "This system manager has no full upgrade here now."
             report.record(row)
+    if ctx.env.get("AIUP_FLEET_COORDINATOR") == "1":
+        for job in jobs:
+            if job.tool == "tailscale" and job.status == "run" and not job.system_manager:
+                job.stop("deferred", FLEET_TAILSCALE_DEFERRED)
     for job in jobs:
         if job.status != "run":
             report.record(skipped_row(job))
@@ -153,11 +159,13 @@ def run(ctx: "Context", catalog: "Catalog", request: RunRequest) -> int:
     with _signals_as_interrupt():
         try:
             _approve(state, runnable, actions)
-            _run_system_actions(state, actions, explicit=False)
-            if "pacman" in request.system_managers and coverage.get("pacman") == "system:aur":
-                aur = report.rows["system:aur"]
-                report.record(replace(aur, tool="system:pacman", channel="pacman"))
-            _run_all(state, runnable)
+            has_sudo = _has_sudo_steps(ctx, runnable, actions, explicit_actions=False)
+            with SudoKeepalive(ctx, needed=has_sudo):
+                _run_system_actions(state, actions, explicit=False)
+                if "pacman" in request.system_managers and coverage.get("pacman") == "system:aur":
+                    aur = report.rows["system:aur"]
+                    report.record(replace(aur, tool="system:pacman", channel="pacman"))
+                _run_all(state, runnable)
         except KeyboardInterrupt:
             state.cancel.set()
         except BaseException:
@@ -214,6 +222,28 @@ def _refresh_steps(ctx: "Context", provider: "Provider") -> List[Step]:
     return list(action.steps) if action is not None else []
 
 
+def _has_sudo_steps(ctx: "Context", jobs: Sequence[Job], actions: Sequence[Tuple[Provider, Action]],
+                    explicit_actions: bool = False) -> bool:
+    """True when any planned system or tool step is allowed and will invoke sudo."""
+    for provider, action in actions:
+        for step in action.steps:
+            if needs_sudo(step, provider, "system", explicit_actions, ctx):
+                return True
+    refreshed: Dict[str, bool] = {}
+    for job in jobs:
+        provider, action = job.provider, job.action
+        if provider is None or action is None or job.system_manager:
+            continue
+        steps = list(action.steps)
+        if provider.name not in refreshed:
+            refreshed[provider.name] = True
+            steps = _refresh_steps(ctx, provider) + steps
+        for step in steps:
+            if needs_sudo(step, provider, job.op, job.explicit, ctx):
+                return True
+    return False
+
+
 def _run_all(state: RunState, jobs: Sequence[Job]) -> None:
     """Main lane in order, with the parallel lanes beside it (macOS ``main_update``)."""
     ctx, report = state.ctx, state.report
@@ -246,7 +276,7 @@ def _run_all(state: RunState, jobs: Sequence[Job]) -> None:
                 break
             if id(job) in first_ids:
                 continue
-            if lane_set is not None and lanes.conflicts(job, lane_set.running):
+            if lane_set is not None and (job.tool in LAST_TOOLS or lanes.conflicts(job, lane_set.running)):
                 later.append(job)
                 continue
             _run_main(state, job, main_sink)
@@ -457,7 +487,9 @@ def system_actions(ctx: "Context") -> List[Tuple["Provider", Action]]:
             found.append((provider, action))
     # A helper normally upgrades both sets of packages. When its review needs a terminal,
     # official repositories can still be upgraded without bypassing the AUR review.
-    if not ctx.interactive and any(p.name == "aur" and any(s.interactive for s in a.steps) for p, a in found):
+    if (not ctx.interactive
+            and any(p.name == "aur" and any(s.interactive for s in a.steps) for p, a in found)
+            and not any(p.name == "pacman" for p, _ in found)):
         from aiup.providers.linux_pacman import repository_upgrade
 
         pacman = ctx.provider("pacman")
@@ -558,7 +590,9 @@ def run_system(ctx: "Context") -> int:
     state = RunState(ctx=ctx, report=report, progress=None)
     with _signals_as_interrupt():
         try:
-            _run_system_actions(state, actions, explicit=True)
+            has_sudo = _has_sudo_steps(ctx, (), actions, explicit_actions=True)
+            with SudoKeepalive(ctx, needed=has_sudo):
+                _run_system_actions(state, actions, explicit=True)
         except KeyboardInterrupt:
             state.cancel.set()
     report.interrupted = state.interrupted

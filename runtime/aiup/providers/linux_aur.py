@@ -7,10 +7,10 @@
   for the pacman part, so its steps use privilege ``helper-sudo``: the engine
   applies the sudo rules (``settings system``, explicit actions) without
   wrapping the command. aiup never runs makepkg.
-- ``settings aur review`` (the default): every helper step needs the terminal,
-  so the user can read the PKGBUILD. ``settings aur trust``: updates of AUR
-  packages that are already installed skip the review prompts. New AUR
-  installs always stay interactive.
+- ``settings aur trust`` (the default; ``auto`` is accepted as equivalent):
+  updates of AUR packages that are already installed skip the review prompts.
+  ``settings aur review``: every helper step needs the terminal, so the user
+  can read the PKGBUILD. New AUR installs always stay interactive.
 - Removal is plain ``pacman -Rs``.
 """
 
@@ -92,8 +92,19 @@ def aur_versions(ctx: "Context", names: Iterable[str], timeout: float) -> Dict[s
 
 
 def _trusted(ctx: "Context") -> bool:
-    """True with ``settings aur trust``."""
-    return setting(ctx, "aur", "review") == "trust"
+    """True with ``settings aur trust`` (the default) or ``auto``."""
+    return setting(ctx, "aur", "trust") in ("trust", "auto")
+
+
+def _pacman_runs_repos(ctx: "Context") -> bool:
+    """True when the pacman provider already queues ``system:pacman`` for official repos."""
+    provider = ctx.provider("pacman") if hasattr(ctx, "provider") else None
+    if provider is None:
+        return False
+    try:
+        return provider.system_upgrade(ctx) is not None
+    except (AttributeError, NotImplementedError, OSError, ValueError):
+        return False
 
 
 def _skip_review_flags(helper: str) -> Tuple[str, ...]:
@@ -233,15 +244,27 @@ class AurProvider(Provider):
         return result
 
     def system_upgrade(self, ctx: "Context") -> Optional[Action]:
-        """``paru -Syu`` or ``yay -Syu`` as the user: repositories and AUR in one pass.
+        """Upgrade AUR packages (or repositories and AUR together when pacman does not).
 
-        None on Omarchy: the pacman provider's ``omarchy update -y`` updates AUR packages too.
+        None on Omarchy (``omarchy update -y`` updates AUR packages too), when
+        no foreign packages are installed, or when running without a terminal
+        and no non-VCS foreign packages are outdated.
         """
         if not self.available(ctx) or omarchy(ctx):
             return None
+        foreign = foreign_names(ctx)
+        if not foreign:
+            return None
+        if not ctx.interactive and not any(is_vcs(n) for n in foreign) and not self.outdated(ctx):
+            return None
         helper = self._helper(ctx)
-        step = _helper_step(ctx, helper, ("-Syu",), helper + " -Syu", may_trust=True)
-        note = "This runs a full system upgrade with {}: {} -Syu".format(helper, helper)
+        if _pacman_runs_repos(ctx):
+            flag = "-Sua"
+            note = "This runs an AUR upgrade with {}: {} -Sua".format(helper, helper)
+        else:
+            flag = "-Syu"
+            note = "This runs a full system upgrade with {}: {} -Syu".format(helper, helper)
+        step = _helper_step(ctx, helper, (flag,), "{} {}".format(helper, flag), may_trust=True)
         return Action(tool="system", op="update", channel=self.name, steps=(step,), note=note)
 
     def lock_held(self, ctx: "Context") -> str:

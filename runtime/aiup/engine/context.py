@@ -74,6 +74,7 @@ class Context:
     verbose: bool = False
     refresh: bool = False
     force: bool = False
+    no_sudo: bool = False
     json_output: bool = False
     log: RunLog = field(default_factory=RunLog)
     out: TextIO = field(default_factory=lambda: sys.stderr)
@@ -149,7 +150,7 @@ class Context:
 def create_context(args: Any, catalog: Optional["Catalog"] = None) -> Context:
     """The context for one command, from the parsed command line (``cli.Args``).
 
-    Reads ``dry_run``, ``verbose``, ``refresh``, ``force``, ``json``,
+    Reads ``dry_run``, ``verbose``, ``refresh``, ``force``, ``no_sudo``, ``json``,
     ``json_stream`` and the already loaded ``config``; a missing attribute
     counts as off.
     """
@@ -159,6 +160,7 @@ def create_context(args: Any, catalog: Optional["Catalog"] = None) -> Context:
         verbose=bool(getattr(args, "verbose", False)),
         refresh=bool(getattr(args, "refresh", False)),
         force=bool(getattr(args, "force", False)),
+        no_sudo=bool(getattr(args, "no_sudo", False)),
         json_output=bool(getattr(args, "json", False)),
         config=config if isinstance(config, Config) else None,
     )
@@ -170,7 +172,7 @@ def create_context(args: Any, catalog: Optional["Catalog"] = None) -> Context:
 
 
 def build_context(*, dry_run: bool = False, verbose: bool = False, refresh: bool = False,
-                  force: bool = False, json_output: bool = False,
+                  force: bool = False, no_sudo: bool = False, json_output: bool = False,
                   env: Optional[Mapping[str, str]] = None,
                   platform: Optional["Platform"] = None,
                   settings: Optional[Settings] = None,
@@ -199,6 +201,7 @@ def build_context(*, dry_run: bool = False, verbose: bool = False, refresh: bool
         verbose=verbose,
         refresh=refresh,
         force=force,
+        no_sudo=bool(no_sudo or environ.get("AIUP_NO_SUDO") == "1"),
         json_output=json_output,
     )
 

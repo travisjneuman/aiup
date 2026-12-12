@@ -64,7 +64,13 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # An epoch ("1:2.3-1") and "~" / "^" belong to pacman, dpkg and rpm versions.
 _VERSION_IN_TEXT = re.compile(r"(?:\d+:)?\d+\.\d+[^\s]*")
 _KNOWN_VERSION = re.compile(r"(?:v?\d[0-9A-Za-z._,+:~^-]*|r\d+)")
+_BULK_COUNT = re.compile(r"^\d+\s+(?:tools?|extensions?|packages?|items?|toolchains?|gems?)$")
 _LOG_CHARS = string.ascii_letters + string.digits
+
+
+def is_bulk_count(text: str) -> bool:
+    """True for bulk provider counts like ``4 tools`` or ``17 extensions``."""
+    return bool(_BULK_COUNT.fullmatch(str(text or "").strip()))
 
 
 def clean(text: object) -> str:
@@ -114,13 +120,20 @@ def remap(result: str, before: str, after: str, scheme: str = "generic") -> str:
         if before == after:
             return "unchanged"
         return "downgraded" if version_cmp(after, before, scheme) < 0 else "updated"
+    if is_bulk_count(before) and is_bulk_count(after):
+        if result == "current":
+            return "unchanged"
+        return "updated" if before != after else "unchanged"
     return "unverified"
 
 
 # ----- warnings in a tool's part of the log ------------------------------------------
 
 _WARN_LINE = re.compile(r"\s*(?:==>\s*)?(?:npm\s+)?(?:warn(?:ing)?\b|error\b|err!)", re.I)
-_WARN_IGNORE = re.compile(r"already installed|not upgrading|not linked because \S+ is already linked", re.I)
+_WARN_IGNORE = re.compile(
+    r"already installed|not upgrading|not linked because \S+ is already linked|\bnpm\s+warn\s+deprecated\b",
+    re.I,
+)
 # "shadowed by other commands" lines, ignored only for the channels whose
 # after_change note already names the copy that runs first on PATH.
 _SHADOW_LINE = re.compile(r"\bshadowed by\b", re.I)
@@ -368,8 +381,15 @@ def _status_code(status: str) -> str:
     return "38;5;245"
 
 
+_QUIET_UNCHANGED_NOTES = frozenset({
+    "",
+    "Covered by the system upgrade.",
+    "Updated by this run's full system upgrade.",
+})
+
+
 def _quiet(row: Row) -> bool:
-    return ((row.result == "unchanged" and not row.warning and not row.note)
+    return ((row.result == "unchanged" and not row.warning and row.note in _QUIET_UNCHANGED_NOTES)
             or (row.result == "self-updated" and not row.warning) or row.result == "pending")
 
 

@@ -32,13 +32,14 @@ import shutil
 import sys
 import threading
 import time
+from collections.abc import Mapping as AbcMapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 from aiup.errors import AiupError
-from aiup.model import Installed, Step, Target
+from aiup.model import Installed, Latest, Step, Target
 from aiup.paths import ensure_dir, private_mkdir, refuse_symlink
 from aiup.platform import proc
 from aiup.versions import scheme_for, version_cmp
@@ -50,7 +51,7 @@ from aiup.engine.net import HostRefused, NetError
 from aiup.engine.plan import Job, empty_result, plan_note
 from aiup.engine.privilege import (NEEDS_TERMINAL, SUDO_NEEDS_TERMINAL, PrivilegeDecision, confirm_step, decide,
                                    sudo_password_refused, wrapped_argv)
-from aiup.engine.report import INTERRUPTED_NOTE, Row, log_warning, row_for
+from aiup.engine.report import INTERRUPTED_NOTE, Row, is_bulk_count, log_warning, row_for
 
 try:
     from aiup.redact import redact
@@ -84,6 +85,7 @@ class RunState:
     upgraded: Set[str] = field(default_factory=set)     # non-targeted providers already run
     refreshed: Set[str] = field(default_factory=set)    # metadata refreshed this run
     system_started: Set[str] = field(default_factory=set)  # system actions and firmware updates that ran
+    post_system_outdated: Dict[str, Optional[Mapping[str, Latest]]] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
@@ -143,8 +145,9 @@ def execute_job(state: RunState, job: Job, sink: Sink, in_lane: bool) -> Row:
     row.before = before
     row.after = outcome.after or before
     row.result = outcome.result
-    row.note = _join(plan_note(job), outcome.note) if outcome.result == "completed" else outcome.note
-    marker = {"completed": "DONE", "cancelled": "INTERRUPTED"}.get(outcome.result, outcome.result.upper())
+    row.note = _join(plan_note(job), outcome.note) if outcome.result in ("completed", "updated") else outcome.note
+    marker = {"completed": "DONE", "updated": "DONE", "unchanged": "DONE",
+              "cancelled": "INTERRUPTED"}.get(outcome.result, outcome.result.upper())
     _log(sink, "========== TOOL " + marker + ": " + job.tool + " ==========")
     row.end = sink.size()
     row.duration = int(time.monotonic() - began)
@@ -193,6 +196,8 @@ def _work(state: RunState, job: Job, sink: Sink, in_lane: bool) -> Tuple[Outcome
                 "Could not remove the copy from " + retire_label(job.retire) + "; nothing was installed."
                 + (" " + removed.note if removed.note else ""))
             return Outcome(_result_of(removed), note), before
+    bulk_before = (_bulk_snapshot(ctx, provider, before)
+                   if _is_bulk_job(job) and is_bulk_count(before) and not ctx.dry_run else None)
     moved = _moved_up(ctx, provider, target, job.op, live) if job.op in ("install", "update") else None
     ran = run_steps(state, job.tool, provider, action.steps, job.op, job.explicit, sink, in_lane,
                     version_check=moved)
@@ -201,7 +206,7 @@ def _work(state: RunState, job: Job, sink: Sink, in_lane: bool) -> Tuple[Outcome
     if not provider.targeted_update:
         with state.lock:
             state.upgraded.add(provider.name)
-    done = _after_success(state, job, provider, target, sink, in_lane, retire_first)
+    done = _after_success(state, job, provider, target, sink, in_lane, retire_first, before, bulk_before)
     if ran.note or ran.warning:
         done = Outcome(done.result, _join(done.note, ran.note), done.after, warning=done.warning or ran.warning)
     return done, before
@@ -218,12 +223,112 @@ def _after_system(state: RunState, job: Job, provider: "Provider", target: Targe
         return Outcome("skipped", system.note)
     live = _installed(state.ctx, provider, target)
     if live is None or not live.version:
+        forget_provider(provider)
+        if provider.name == "aur":
+            forget_provider(state.ctx.provider("pacman"))
+        live = _installed(state.ctx, provider, target)
+    if live is None or not live.version:
         return Outcome("unverified", "Could not read the installed version after the system upgrade.", "unknown")
     if system.result == "failed" and live.version == job.before:
+        if not _still_needs_update(state, job, provider, target, live.version):
+            return Outcome("unchanged", "Covered by the system upgrade.", live.version)
         return Outcome("deferred", "The system upgrade failed before this tool changed.", live.version)
     if live.version != job.before:
         forget(state.ctx, job.tool, target.channel)
     return Outcome("completed", "Covered by the system upgrade.", live.version)
+
+
+def _post_system_outdated(state: RunState, provider: "Provider") -> Optional[Mapping[str, Latest]]:
+    """Read ``provider.outdated(ctx)`` once after a failed system upgrade; None when unsupported or failed."""
+    with state.lock:
+        if provider.name in state.post_system_outdated:
+            return state.post_system_outdated[provider.name]
+    outdated_fn = getattr(provider, "outdated", None)
+    if outdated_fn is None:
+        return None
+    from aiup.providers.base import Provider as BaseProvider
+
+    if (isinstance(provider, BaseProvider)
+            and "outdated" not in getattr(provider, "__dict__", {})
+            and type(provider).outdated is BaseProvider.outdated):
+        return None
+    try:
+        result = outdated_fn(state.ctx)
+    except (AttributeError, NotImplementedError, OSError, ValueError, AiupError):
+        result = None
+    cached: Optional[Mapping[str, Latest]] = dict(result) if isinstance(result, AbcMapping) else None
+    with state.lock:
+        state.post_system_outdated[provider.name] = cached
+    return cached
+
+
+def _lookup_outdated(rows: Mapping[str, Latest], target: Target, os_name: str) -> Optional[Latest]:
+    """Find ``target`` in a provider's ``outdated()`` map."""
+    hit = rows.get(target.package)
+    if hit is not None:
+        return hit
+    short = target.package.rsplit("/", 1)[-1]
+    if short != target.package:
+        hit = rows.get(short)
+        if hit is not None:
+            return hit
+    if os_name == "windows" and rows:
+        wanted = target.package.strip().lower()
+        for name, row in rows.items():
+            if name.lower() == wanted:
+                return row
+    return None
+
+
+def _is_newer_entry(current: str, latest: Latest, channel: str) -> Optional[bool]:
+    """True when ``latest`` has a pending update over ``current``, False if confirmed current, None if unknown."""
+    if latest.managed:
+        return False
+    if latest.pending and not latest.version:
+        return True
+    if not latest.version:
+        return None
+    return version_cmp(current, latest.version, scheme_for(channel)) < 0
+
+
+_AUR_VCS_SUFFIXES = ("-git", "-hg", "-svn", "-bzr", "-darcs", "-fossil", "-cvs")
+
+
+def _still_needs_update(state: RunState, job: Job, provider: "Provider", target: Target, current: str) -> bool:
+    """True when a tool covered by a failed system upgrade still has a pending update (or status is unknown)."""
+    if provider.name == "aur" and target.package.endswith(_AUR_VCS_SUFFIXES):
+        return True
+    if job.latest is not None:
+        verdict = _is_newer_entry(current, job.latest, target.channel)
+        if verdict is not None:
+            return verdict
+    outdated = _post_system_outdated(state, provider)
+    if not outdated:
+        return True
+    hit = _lookup_outdated(outdated, target, state.ctx.os_name)
+    if hit is None:
+        return False
+    verdict = _is_newer_entry(current, hit, target.channel)
+    return True if verdict is None else verdict
+
+
+def _is_bulk_job(job: Job) -> bool:
+    """True for bulk package jobs such as ``pkg:mise:*`` or ``pkg:vscode-ext:*``."""
+    return job.tool.endswith(":*") or (job.target is not None and job.target.package == "*")
+
+
+def _bulk_snapshot(ctx: "Context", provider: "Provider", count_label: str) -> Optional[Tuple[Tuple[str, str], ...]]:
+    """Sorted ``(name, version)`` pairs for a bulk provider, or None when unreadable."""
+    try:
+        records = provider.extras(ctx)
+    except (AttributeError, OSError, ValueError, NotImplementedError):
+        return None
+    if records is None:
+        return None
+    pairs = tuple(sorted((r.name, r.version) for r in records if r.name))
+    if not pairs and not count_label.strip().startswith("0 "):
+        return None
+    return pairs
 
 
 def _moved_up(ctx: "Context", provider: "Provider", target: Target, op: str,
@@ -252,7 +357,8 @@ def _result_of(outcome: Outcome) -> str:
 
 
 def _after_success(state: RunState, job: Job, provider: "Provider", target: Target, sink: Sink,
-                   in_lane: bool, retired: bool) -> Outcome:
+                   in_lane: bool, retired: bool, before: str = "",
+                   bulk_before: Optional[Tuple[Tuple[str, str], ...]] = None) -> Outcome:
     ctx = state.ctx
     if ctx.dry_run:
         return Outcome("completed", "", job.before)
@@ -275,7 +381,21 @@ def _after_success(state: RunState, job: Job, provider: "Provider", target: Targ
         else:
             note = _join(note, "Installed; could not remove the copy from " + retire_label(job.retire) + "."
                          + (" " + removed.note if removed.note else ""))
-    return Outcome("completed", note, after.version or "unknown")
+    after_version = after.version or "unknown"
+    result = "completed"
+    if _is_bulk_job(job) and is_bulk_count(before) and is_bulk_count(after_version):
+        bulk_after = _bulk_snapshot(ctx, provider, after_version)
+        if before != after_version:
+            result = "updated"
+        elif bulk_before is not None and bulk_after is not None:
+            result = "updated" if bulk_after != bulk_before else "unchanged"
+        elif not provider.bulk_only:
+            result = "updated"
+        else:
+            result = "unchanged"
+        if result == "unchanged" and job.action is not None and job.action.note:
+            note = _join(job.action.note, note)
+    return Outcome(result, note, after_version)
 
 
 def _after_change(state: RunState, job: Job, provider: "Provider", target: Target, after: Installed,

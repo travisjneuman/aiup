@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import threading
 import unicodedata
 from pathlib import Path
@@ -369,6 +370,8 @@ AGREE = ("--accept-source-agreements", "--disable-interactivity")
 QUIET = ("--silent", "--accept-package-agreements") + AGREE
 MIN_VERSION = (1, 6)                 # --no-upgrade and --disable-interactivity
 STEP_TIMEOUT = 3600.0
+_TAILSCALE_DEFERRED_IDS = frozenset({"tailscale.tailscale"})
+_TARGETED_UPGRADE_LIMIT = 40
 _VERSION_LINE = re.compile(r"v?(\d+)\.(\d+)(?:\.(\d+))?")
 _MEMO = Memo()
 _REASON = Memo()                     # kept across forget(): winget does not appear mid-run
@@ -432,6 +435,65 @@ def valid_id(source: str, ident: str) -> bool:
 def package_key(source: str, ident: str) -> str:
     """The key ``outdated`` uses, matching ``Target.package``."""
     return "msstore:" + ident if source == "msstore" else ident
+
+
+def _in_ssh_session(ctx: "Context") -> bool:
+    """True when running inside an SSH session."""
+    env = getattr(ctx, "env", None)
+    mapping = env if isinstance(env, Mapping) else os.environ
+    return bool(mapping.get("SSH_CONNECTION") or mapping.get("SSH_CLIENT"))
+
+
+def _is_fleet_coordinator(ctx: "Context") -> bool:
+    """True when this machine is coordinating an ``aiup fleet`` run over Tailscale SSH."""
+    env = getattr(ctx, "env", None)
+    mapping = env if isinstance(env, Mapping) else os.environ
+    return mapping.get("AIUP_FLEET_COORDINATOR") == "1"
+
+
+def _standalone_system_run() -> bool:
+    """True when running standalone ``aiup system`` (no tool steps follow ``system_upgrade``)."""
+    frame = sys._getframe(1) if hasattr(sys, "_getframe") else None
+    try:
+        while frame is not None:
+            code = frame.f_code
+            if os.path.basename(code.co_filename) == "run.py":
+                if code.co_name == "run_system":
+                    return True
+                if code.co_name == "run":
+                    return False
+            frame = frame.f_back
+    finally:
+        del frame
+    argv = sys.argv[1:] if len(sys.argv) > 1 else []
+    skip_next = False
+    for word in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if word in ("--heartbeat-seconds", "--category", "--view", "--sort", "--platform"):
+            skip_next = True
+            continue
+        if word.startswith("-"):
+            continue
+        return word == "system"
+    return False
+
+
+def _targeted_upgrade_step(exe: str, ident: str) -> Step:
+    """One targeted ``winget upgrade --id`` step.
+
+    ``winget upgrade`` accepts only one ``--id`` per invocation, and
+    ``Step.on_fail="next"`` is a fallback chain that skips remaining steps on
+    success, so targeted steps keep the default ``on_fail="stop"``.
+    """
+    return Step(
+        argv=(exe, "upgrade", "--id", ident, "--exact", "--source", "winget") + QUIET,
+        label="winget upgrade " + ident,
+        privilege="uac-possible",
+        timeout=STEP_TIMEOUT,
+        ok_codes=UPDATE_OK,
+    )
 
 
 class WingetProvider(Provider):
@@ -728,9 +790,51 @@ class WingetProvider(Provider):
         return Action(target.package, "remove", self.name, (step,))
 
     def system_upgrade(self, ctx: "Context") -> Optional[Action]:
-        """``winget upgrade --all`` for ``aiup system``. UAC prompts are Windows' own."""
+        """``winget upgrade --all`` for ``aiup system``. UAC prompts are Windows' own.
+
+        Over SSH or on a Windows fleet coordinator, when ``Tailscale.Tailscale``
+        is outdated, non-Tailscale outdated packages (up to
+        ``_TARGETED_UPGRADE_LIMIT``) are upgraded individually so Tailscale does
+        not drop SSH mid-run. During a full ``aiup`` run or fleet coordination,
+        Tailscale stays out of ``system_upgrade`` for the final ``tailscale``
+        step (or coordinator follow-up); during standalone ``aiup system`` over
+        SSH, Tailscale is appended as the final step so it is never skipped.
+        """
         if not self.available(ctx):
             return None
+        ssh = _in_ssh_session(ctx)
+        coordinator = _is_fleet_coordinator(ctx)
+        if ssh or coordinator:
+            outdated = self.outdated(ctx)
+            deferred_ids = sorted(
+                ident for ident in outdated
+                if ident.lower() in _TAILSCALE_DEFERRED_IDS and valid_id("winget", ident)
+            )
+            if deferred_ids:
+                others = sorted(
+                    ident for ident in outdated
+                    if ident.lower() not in _TAILSCALE_DEFERRED_IDS and valid_id("winget", ident)
+                )
+                if ssh and not coordinator and _standalone_system_run():
+                    if len(others) <= _TARGETED_UPGRADE_LIMIT:
+                        exe = self.exe(ctx)
+                        steps = tuple(_targeted_upgrade_step(exe, ident) for ident in others + deferred_ids)
+                        return Action(
+                            "system", "update", self.name, steps,
+                            note="Upgrading Tailscale.Tailscale last over SSH.",
+                        )
+                else:
+                    note = (
+                        "Left Tailscale.Tailscale out of bulk winget upgrades on the fleet coordinator."
+                        if coordinator
+                        else "Left Tailscale.Tailscale for the final tailscale step over SSH."
+                    )
+                    if not others:
+                        return Action("system", "update", self.name, (), note=note, result="skipped")
+                    if len(others) <= _TARGETED_UPGRADE_LIMIT:
+                        exe = self.exe(ctx)
+                        steps = tuple(_targeted_upgrade_step(exe, ident) for ident in others)
+                        return Action("system", "update", self.name, steps, note=note)
         argv = (self.exe(ctx), "upgrade", "--all") + QUIET
         step = Step(argv=argv, label="winget upgrade --all", privilege="uac-possible",
                     ok_codes=code_forms(0, UPDATE_NOT_APPLICABLE, *_REBOOT_OK))

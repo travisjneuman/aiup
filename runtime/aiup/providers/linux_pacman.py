@@ -501,16 +501,14 @@ class PacmanProvider(Provider):
         return result
 
     def system_upgrade(self, ctx: "Context") -> Optional[Action]:
-        """``sudo pacman -Syu``. With an AUR helper, the aur provider's upgrade covers both.
+        """``sudo pacman -Syu``. On Omarchy, ``omarchy update -y`` covers repos and AUR together.
 
-        On Omarchy, ``omarchy update -y`` covers both instead.
+        The aur provider handles AUR-only updates separately when foreign packages exist.
         """
         if not self.available(ctx):
             return None
         if omarchy(ctx):
             return omarchy_upgrade(ctx)
-        if aur_helper(ctx) is not None:
-            return None
         return repository_upgrade(ctx)
 
     def metadata_refresh(self, ctx: "Context") -> Optional[Action]:

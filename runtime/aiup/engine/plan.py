@@ -56,6 +56,26 @@ OS_LABELS = {"linux": "Linux", "windows": "Windows", "darwin": "macOS"}
 EXTRAS_SKIP: Mapping[str, Tuple[str, ...]] = {"brew": ("node",)}
 # The package part of a bulk job id: pkg:<manager>:* (providers.base.BULK_PACKAGE).
 BULK_NAME = "*"
+# Transport-critical tools that may restart networking or VPN tunnels; run last so SSH sessions finish first.
+LAST_TOOLS = frozenset({"tailscale"})
+
+
+def _defer_tailscale_from_system(ctx: "Context") -> bool:
+    """True when Tailscale must stay out of bulk Windows system upgrades (SSH or fleet coordinator)."""
+    env = getattr(ctx, "env", None)
+    mapping = env if isinstance(env, Mapping) else os.environ
+    return bool(
+        mapping.get("SSH_CONNECTION")
+        or mapping.get("SSH_CLIENT")
+        or mapping.get("AIUP_FLEET_COORDINATOR") == "1"
+    )
+
+
+def _bulk_count_label(count: int, label: str) -> str:
+    """Format a bulk count with singular/plural grammar (``1 tool``, ``4 tools``)."""
+    if count == 1 and label.endswith("s") and not label.endswith("ss"):
+        label = label[:-1]
+    return "{} {}".format(count, label)
 
 
 @dataclass
@@ -110,9 +130,11 @@ class Job:
 
 
 def order_tools(catalog: "Catalog", tools: Sequence[str]) -> List[str]:
-    """Infrastructure first (macOS ``main_update``), then package ids, recipe ids last, otherwise the given order."""
+    """Infrastructure first (macOS ``main_update``), then package ids, recipes, transport-critical tools last."""
     unique = list(dict.fromkeys(tools))
     def rank(tool: str) -> int:
+        if tool in LAST_TOOLS:
+            return 4
         if tool.startswith(RECIPE_PREFIX):
             return 3
         if tool.startswith(PACKAGE_PREFIX):
@@ -134,8 +156,11 @@ def plan_jobs(ctx: "Context", catalog: "Catalog", tools: Sequence[str], op: str,
     jobs = resolve_jobs(ctx, catalog, tools, op, explicit, prefs, choices, installed_only)
     hold_shared_runtimes(ctx, jobs)
     if system_coverage:
+        defer_windows_tailscale = ctx.os_name == "windows" and _defer_tailscale_from_system(ctx)
         for job in jobs:
             if job.status == "run" and job.op == "update" and job.installed is not None:
+                if defer_windows_tailscale and job.tool in LAST_TOOLS and job.channel == "winget":
+                    continue
                 job.system_manager = system_coverage.get(job.channel, "")
     providers = {job.provider.name: job.provider for job in jobs
                  if job.status == "run" and job.provider is not None and job.op == "update"
@@ -701,7 +726,7 @@ def _bulk_job(ctx: "Context", manager: str, provider: "Provider", group: Sequenc
     except (OSError, ValueError, NotImplementedError):
         installed = None
     if installed is None:
-        installed = Installed("{} {}".format(len(names), provider.bulk_label), None, "user", manager)
+        installed = Installed(_bulk_count_label(len(names), provider.bulk_label), None, "user", manager)
     tool = bulk_id(manager)
     notes = ["Updates together: " + ", ".join(_bulk_part(job) for job in group) + "."]
     notes.extend(n for job in group for n in job.notes if n)

@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from aiup.errors import AiupError
 from aiup.model import CatalogEntry, Installed, Target
-from aiup.versions import version_is_greater
+from aiup.versions import upstream_version_is_greater
 
 from aiup.engine import host
 from aiup.engine.cache import atomic_write_text, read_text_bounded
@@ -449,7 +449,8 @@ def _hint(ctx: "Context", entry: CatalogEntry, resolution: Resolution, version: 
         if provider is None:
             continue
         other = read_latest(ctx, provider, target, entry.id, "").version
-        if other and version_is_greater(other, version) and (best is None or version_is_greater(other, best[1])):
+        if (other and upstream_version_is_greater(other, version, target.channel, active.channel)
+                and (best is None or upstream_version_is_greater(other, best[1], target.channel, best[0]))):
             best = (target.channel, other)
     if best is None:
         return None

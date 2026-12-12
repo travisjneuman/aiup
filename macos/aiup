@@ -2,7 +2,7 @@
 set -u
 set -o pipefail
 
-AIUP_VERSION="2026.11.28-05"
+AIUP_VERSION="2026.12.11-01"
 
 # macOS starts shells with a soft limit of 256 open files. Bash 3.2 holds the
 # descriptor of every < <(...) in a loop until the enclosing function returns,
@@ -194,6 +194,12 @@ UPDATE_REPORT_TOOLS=()
 UPDATE_REPORT_BEFORE=()
 UPDATE_REPORT_ROWS=()
 AIUP_VERBOSE=0
+AIUP_NO_SUDO="${AIUP_NO_SUDO:-0}"
+case "$AIUP_NO_SUDO" in 1) ;; *) AIUP_NO_SUDO=0 ;; esac
+AIUP_SUDO_KEEPALIVE="${AIUP_SUDO_KEEPALIVE:-0}"
+case "$AIUP_SUDO_KEEPALIVE" in 1) ;; *) AIUP_SUDO_KEEPALIVE=0 ;; esac
+AIUP_SUDO_KEEPALIVE_PID=""
+AIUP_DEFER_TAILSCALE="${AIUP_DEFER_TAILSCALE:-0}"
 AIUP_JSON=0
 AIUP_JSON_PRINTED=0
 # Parallel npm/uv lanes for one run (lanes_start); never read from the environment.
@@ -225,6 +231,8 @@ AIUP_REDACTED=''
 # A total time limit in seconds for the next run_with_heartbeat command only.
 AIUP_STEP_TIMEOUT=''
 AIUP_STEP_TIMED_OUT=0
+AIUP_STEP_SUDO_DEFERRED=0
+AIUP_STEP_SUDO_DETACHED=0
 # Set by vendor_updater_with_fallback for its caller.
 AIUP_VENDOR_RESULT=''
 # Mac App Store lane (mas_load). MODE is auto, report or off (off also when
@@ -304,9 +312,10 @@ if [ -n "${ZSH_VERSION:-}" ]; then
 fi
 
 # Shared Python version ordering (keep free of single quotes). Missing segments
-# count as zero; a pre-release tag (-beta, -nightly.N, 3.5.0beta18) sorts below
-# its release; "_N"/"-N" revisions sort above it; cask ",build" suffixes compare
-# only when both are numeric.
+# count as zero; a pre-release tag (-beta, -nightly.N, 3.5.0beta18, 3.8a1)
+# sorts below its release; a single trailing letter immediately after digits
+# (3.8a, 1.1.1k) is a post-release patch above its release; "_N"/"-N" revisions
+# sort above it; cask ",build" suffixes compare only when both are numeric.
 AIUP_VERSION_PY='
 import re
 def _version_key(value):
@@ -317,10 +326,15 @@ def _version_key(value):
         return None
     main = [int(part) for part in match.group().split(".")]
     rest = main_text[match.end():].split("+", 1)[0]
-    tag = re.match(r"[-._~]?([A-Za-z][0-9A-Za-z._-]*)", rest)
-    pre = [int(p) if p.isdigit() else p.lower() for p in re.findall(r"\d+|[A-Za-z]+", tag.group(1))] if tag else None
-    revision = None if tag else re.match(r"[-_](\d+)", rest)
-    tail = [int(revision.group(1))] if revision else []
+    letter = re.fullmatch(r"([A-Za-z])(?:[-_](\d+))?", rest)
+    if letter:
+        pre = ["post", letter.group(1).lower()]
+        tail = [int(letter.group(2))] if letter.group(2) else []
+    else:
+        tag = re.match(r"[-._~]?([A-Za-z][0-9A-Za-z._-]*)", rest)
+        pre = [int(p) if p.isdigit() else p.lower() for p in re.findall(r"\d+|[A-Za-z]+", tag.group(1))] if tag else None
+        revision = None if tag else re.match(r"[-_](\d+)", rest)
+        tail = [int(revision.group(1))] if revision else []
     build = [int(part) for part in suffix.split(".")] if re.fullmatch(r"\d+(?:\.\d+)*", suffix) else None
     return main, pre, tail, build
 _TAG_RANK = {"dev": 0, "a": 1, "alpha": 1, "b": 2, "beta": 2, "c": 3, "rc": 3, "pre": 3, "preview": 3, "post": 5, "rev": 5}
@@ -826,19 +840,76 @@ print_result_summary() {
 
 # The first sudo process on each branch of the tree rooted at PID. A sudo
 # monitor or another sudo below it gets its signals through the front process.
+# Skip the background sudo keepalive subshell so its 55s sudo -n -v refresh is
+# never mistaken for an interactive password prompt.
 process_tree_sudo_fronts() {
-  ps -axo pid=,ppid=,comm= 2>/dev/null | awk -v root="$1" '
+  ps -axo pid=,ppid=,comm= 2>/dev/null | awk -v root="$1" -v skip="${AIUP_SUDO_KEEPALIVE_PID:-0}" '
     { parent[$1] = $2; name[$1] = $3 }
     END {
       for (p in name) if (name[p] ~ /(^|\/)sudo$/) sudo[p] = 1
       if (root in sudo) { print root; exit }
       for (p in sudo) {
         for (q = parent[p]; q != "" && q > 1; q = parent[q]) {
+          if (q == skip) break
           if (q in sudo) break
           if (q == root) { print p; break }
         }
       }
     }'
+}
+
+# Acquire sudo credentials once up front for interactive terminal update runs
+# and refresh them every 55s in the background so Homebrew casks, macOS updates
+# and sudo recipes do not stall or interleave password prompts mid-run.
+sudo_keepalive_stop() {
+  if [ -n "${AIUP_SUDO_KEEPALIVE_PID:-}" ]; then
+    kill "$AIUP_SUDO_KEEPALIVE_PID" 2>/dev/null || true
+    wait "$AIUP_SUDO_KEEPALIVE_PID" 2>/dev/null || true
+    AIUP_SUDO_KEEPALIVE_PID=""
+  fi
+}
+
+sudo_keepalive_start() {
+  [ "$DRY_RUN" -eq 0 ] || return 0
+  [ "${AIUP_NO_SUDO:-0}" != 1 ] || return 0
+  [ "${AIUP_SUDO_KEEPALIVE:-0}" != 1 ] || return 0
+  [ "${EUID:-$(id -u)}" -ne 0 ] || return 0
+  [ -t 0 ] && [ -t 1 ] && tty_usable || return 0
+  command_exists sudo || return 0
+  if ! sudo -n -v </dev/null >/dev/null 2>&1; then
+    local saved_int rc=0
+    printf 'aiup: checking administrator access for casks and system updates (Ctrl-C to skip)...\n' >&2
+    saved_int="$(trap -p INT)"
+    trap ':' INT
+    sudo -v </dev/tty >/dev/tty 2>&1 || rc=$?
+    trap - INT
+    [ -z "$saved_int" ] || eval "$saved_int"
+    if [ "$rc" -ne 0 ]; then
+      AIUP_NO_SUDO=1
+      export AIUP_NO_SUDO
+      printf 'aiup: continuing without sudo; user-level updates will still run.\n' >&2
+      return 0
+    fi
+  fi
+  export AIUP_SUDO_KEEPALIVE=1
+  local parent_pid
+  parent_pid="$(current_shell_pid)"
+  (
+    sleep_pid=""
+    trap '[ -z "$sleep_pid" ] || kill "$sleep_pid" 2>/dev/null || true; exit 0' INT TERM HUP
+    while kill -0 "$parent_pid" 2>/dev/null; do
+      sleep 55 &
+      sleep_pid=$!
+      wait "$sleep_pid" 2>/dev/null || { kill "$sleep_pid" 2>/dev/null || true; exit 0; }
+      sleep_pid=""
+      kill -0 "$parent_pid" 2>/dev/null || exit 0
+      sudo -n -v </dev/null >/dev/null 2>&1 || exit 0
+    done
+  ) </dev/null >/dev/null 2>&1 4>&- 6>&- 7>&- &
+  AIUP_SUDO_KEEPALIVE_PID=$!
+  trap 'sudo_keepalive_stop' EXIT
+  [ -n "$(trap -p INT)" ] || trap 'sudo_keepalive_stop; exit 130' INT
+  [ -n "$(trap -p TERM)" ] || trap 'sudo_keepalive_stop; exit 143' TERM
 }
 
 # $$ stays the main aiup shell inside subshells, so callers pass that.
@@ -941,19 +1012,50 @@ run_with_heartbeat() {
   shift
   AIUP_STEP_TIMEOUT=''
   AIUP_STEP_TIMED_OUT=0
+  AIUP_STEP_SUDO_DEFERRED=0
+  AIUP_STEP_SUDO_DETACHED=0
   case "$timeout" in ''|*[!0-9]*|0) timeout='' ;; esac
+  if [ -z "$timeout" ]; then
+    case "$label" in
+      'brew upgrade --cask '*|'brew install --cask '*)
+        if [ -n "${AIUP_FLEET_LOCAL_LABEL:-}" ]; then
+          timeout="${AIUP_CASK_STEP_TIMEOUT:-1200}"
+        else
+          timeout="${AIUP_CASK_STEP_TIMEOUT:-1800}"
+        fi
+        case "$timeout" in ''|*[!0-9]*|0) timeout='' ;; esac
+        ;;
+    esac
+  fi
 
   if [ "$DRY_RUN" -eq 1 ]; then
     info "DRY-RUN: $label"
     return 0
   fi
 
-  local start_ts pid='' rc elapsed hb_pid='' saved_traps hb_rc=0 hb_waited=0 direct_sudo=0 direct_tty=0
+  local start_ts pid='' rc elapsed hb_pid='' saved_traps hb_rc=0 hb_waited=0 direct_sudo=0 direct_tty=0 detach_sudo=0 no_sudo_guard=0
   case "${1##*/}" in
     sudo) direct_sudo=1 ;;
     recipe_exec_update) case "${2:-}" in tty|n) direct_sudo=1 ;; esac ;;
     sw_exec_tty) direct_sudo=1; direct_tty=1 ;;
   esac
+  if [ "${AIUP_NO_SUDO:-0}" = 1 ] || [ "${SUDO_ASKPASS:-}" = /usr/bin/false ]; then
+    no_sudo_guard=1
+  fi
+  # Detach from /dev/tty with SUDO_ASKPASS=/usr/bin/false when --no-sudo is set,
+  # or in non-TTY runs without an active upfront sudo keepalive, so sudo fails
+  # fast instead of hanging on a hidden prompt. Keep /dev/tty when upfront
+  # sudo -v succeeded (AIUP_SUDO_KEEPALIVE=1) because macOS tty_tickets bind
+  # cached sudo credentials to the controlling tty.
+  if [ "${AIUP_NO_SUDO:-0}" = 1 ]; then
+    detach_sudo=1
+  elif [ "$direct_tty" -eq 0 ] && [ "$direct_sudo" -eq 0 ] && [ "${AIUP_SUDO_KEEPALIVE:-0}" != 1 ] && [ ! -t 0 ] && [ ! -t 1 ] && [ ! -t 4 ]; then
+    detach_sudo=1
+  fi
+  if [ "$detach_sudo" -eq 1 ]; then
+    no_sudo_guard=1
+    AIUP_STEP_SUDO_DETACHED=1
+  fi
   # After Ctrl-C, start nothing new (an updater's fallback command included).
   [ "$AIUP_INTERRUPTED" -eq 0 ] || return 130
   start_ts="$(date +%s)"
@@ -967,15 +1069,26 @@ run_with_heartbeat() {
   trap 'run_with_heartbeat_interrupt HUP' HUP
   # 6 is --json's stdout and 7 the report sink's own descriptor; a process the
   # command leaves running must not hold them.
-  "$@" </dev/null 6>&- 7>&- &
+  if [ "$detach_sudo" -eq 1 ]; then
+    if [ "$(type -t "$1" 2>/dev/null)" != function ]; then
+      env SUDO_ASKPASS=/usr/bin/false NONINTERACTIVE=1 \
+        python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
+        "$@" </dev/null 6>&- 7>&- &
+    else
+      SUDO_ASKPASS=/usr/bin/false NONINTERACTIVE=1 "$@" </dev/null 6>&- 7>&- &
+    fi
+  else
+    "$@" </dev/null 6>&- 7>&- &
+  fi
   pid=$!
 
   (
-    local progress sudo_shown=0 sudo_pids
+    local progress sudo_shown=0 sudo_pids step_sudo_pids now_ts sudo_since=0 sudo_warned=0 sudo_wait host_tag tool_tag
     while step_process_alive "$pid" "$direct_sudo"; do
       sleep "$HEARTBEAT_SECONDS"
       if step_process_alive "$pid" "$direct_sudo"; then
-        elapsed=$(( $(date +%s) - start_ts ))
+        now_ts="$(date +%s)"
+        elapsed=$(( now_ts - start_ts ))
         if [ -n "$timeout" ] && [ "$elapsed" -ge "$timeout" ]; then
           info "time limit reached: $label ($(duration_words "$timeout")); stopping it"
           if [ "$direct_sudo" -eq 1 ]; then sudo_pids="$pid"
@@ -983,6 +1096,30 @@ run_with_heartbeat() {
           process_tree_stop "$pid" "$sudo_pids"
           [ -z "$sudo_pids" ] || exit 124
           break
+        fi
+        if [ "$direct_sudo" -eq 1 ]; then step_sudo_pids="$pid"
+        else step_sudo_pids="$(process_tree_sudo_fronts "$pid")"; fi
+        if [ -n "$step_sudo_pids" ]; then
+          [ "$sudo_since" -gt 0 ] || sudo_since="$now_ts"
+          sudo_wait=$(( now_ts - sudo_since ))
+          if [ "$sudo_wait" -ge 15 ]; then
+            if [ "$no_sudo_guard" -eq 1 ]; then
+              info "sudo blocked while --no-sudo is active: $label; stopping it"
+              process_tree_stop "$pid" "$step_sudo_pids"
+              exit 125
+            elif [ "$direct_tty" -eq 0 ] && [ ! -t 4 ] && [ "$sudo_warned" -eq 0 ]; then
+              sudo_warned=1
+              host_tag="${AIUP_FLEET_LOCAL_LABEL:-$(hostname -s 2>/dev/null || printf 'local')}"
+              tool_tag="${UPDATE_REPORT_CURRENT_TOOL:-$label}"
+              [ "$UPDATE_REPORT_ACTIVE" -ne 1 ] || printf '[%s] sudo password required for %s:\n' "$host_tag" "$tool_tag" 2>/dev/null >&4 || true
+              if tty_usable; then
+                printf '\n[%s] sudo password required for %s:\n' "$host_tag" "$tool_tag" >/dev/tty 2>/dev/null || true
+              fi
+            fi
+          fi
+        else
+          sudo_since=0
+          sudo_warned=0
         fi
         if [ "$direct_tty" -eq 0 ] && [ "$UPDATE_REPORT_ACTIVE" -eq 1 ] && [ "$AIUP_VERBOSE" -eq 0 ] && [ -t 4 ] && [ -z "${NO_COLOR:-}" ]; then
           if [ "$UPDATE_REPORT_COMPLETED" -lt "${#UPDATE_REPORT_TOOLS[@]}" ]; then
@@ -1009,18 +1146,19 @@ run_with_heartbeat() {
   hb_pid=$!
 
   # A sudo command can outlive the watchdog. Check both jobs before waiting
-  # on the command so a timeout can return even if sudo is still running.
-  if [ -n "$timeout" ]; then
+  # on the command so a timeout or --no-sudo abort can return even if sudo is
+  # still running.
+  if [ -n "$timeout" ] || [ "$no_sudo_guard" -eq 1 ]; then
     while step_process_alive "$pid" "$direct_sudo" && kill -0 "$hb_pid" 2>/dev/null; do sleep 0.5; done
     elapsed=$(( $(date +%s) - start_ts ))
-    if ! kill -0 "$hb_pid" 2>/dev/null || [ "$elapsed" -ge "$timeout" ]; then
+    if ! kill -0 "$hb_pid" 2>/dev/null || { [ -n "$timeout" ] && [ "$elapsed" -ge "$timeout" ]; }; then
       wait "$hb_pid" 2>/dev/null || hb_rc=$?
       hb_waited=1
     fi
   fi
-  if [ "$hb_rc" -eq 124 ]; then
+  if [ "$hb_rc" -eq 124 ] || [ "$hb_rc" -eq 125 ]; then
     wait_for_sudo_step "$pid" "$direct_sudo"
-    rc=124
+    rc="$hb_rc"
   else
     wait "$pid"
     rc=$?
@@ -1037,6 +1175,12 @@ run_with_heartbeat() {
   if [ "${AIUP_INTERRUPTED:-0}" -eq 1 ]; then
     error "INTERRUPTED: $label ($(( $(date +%s) - start_ts ))s)"
     return 130
+  fi
+  if [ "$hb_rc" -eq 125 ]; then
+    AIUP_STEP_SUDO_DEFERRED=1
+    UPDATE_REPORT_NOTE='needs sudo; run aiup in a terminal'
+    info "DEFERRED (sudo): $label ($(( $(date +%s) - start_ts ))s)"
+    return 125
   fi
   if [ "$hb_rc" -eq 124 ] || { [ -n "$timeout" ] && [ "$rc" -ne 0 ] && [ "$elapsed" -ge "$timeout" ]; }; then
     AIUP_STEP_TIMED_OUT=1
@@ -4645,6 +4789,7 @@ brew_cask_adopt() {
     info "Homebrew now manages $name. aiup did not request a data zap."
     return 0
   fi
+  [ "${AIUP_STEP_SUDO_DEFERRED:-0}" -ne 1 ] || return 125
   warn "Homebrew could not adopt the existing copy (usually a version mismatch)."
   if [ -n "$app" ] && app_bundle_running "$app"; then
     update_status_set deferred
@@ -9991,12 +10136,12 @@ recipe_run_update() {
   label=''
   for word in "${AIUP_RECIPE_WORDS[@]}"; do label="${label:+$label }$word"; done
   if [ "${AIUP_RECIPE_SUDO[$i]}" = 1 ] && [ "$EUID" -ne 0 ]; then
-    if [ "$AIUP_LANE" != 1 ] && tty_usable; then
+    if [ "$AIUP_LANE" != 1 ] && [ "${AIUP_NO_SUDO:-0}" != 1 ] && tty_usable; then
       how=tty
     else
       how=n
-      # Without a terminal sudo never asks; say so instead of failing.
-      if [ "$DRY_RUN" -eq 0 ] && ! /usr/bin/sudo -n true < /dev/null > /dev/null 2>&1; then
+      # Without a terminal (or with --no-sudo) sudo never asks; say so instead of failing.
+      if [ "$DRY_RUN" -eq 0 ] && { [ "${AIUP_NO_SUDO:-0}" = 1 ] || ! /usr/bin/sudo -n true < /dev/null > /dev/null 2>&1; }; then
         UPDATE_REPORT_NOTE='needs sudo; run aiup in a terminal'
         update_status_set deferred
         result_record deferred "$tool"
@@ -10321,9 +10466,56 @@ mas_run_update() {
   run_step_with_timeout "$VENDOR_STEP_SECONDS" "mas upgrade $id" mas_upgrade_capture "$out" "$id" || rc=$?
   if [ "$AIUP_INTERRUPTED" -eq 1 ]; then rm -f "$out"; return 130; fi
   if [ "$rc" -eq 0 ]; then
-    # The new version shows in the results.
-    if [ "$DRY_RUN" -eq 0 ] && bounded_provider_capture "$out" 60 mas list; then
-      AIUP_MAS_INSTALLED="$(mas_parse_list "$out")"
+    # Capture the upgraded version and app path printed by mas before
+    # refreshing mas list, as Spotlight-backed mas list can transiently miss
+    # or report a stale version for the newly replaced bundle right after an
+    # upgrade.
+    local mas_parsed='' mas_ver='' mas_app='' fallback_ver='' mas_list_ok=0 mas_need_fallback=0 mas_after=''
+    if [ "$DRY_RUN" -eq 0 ]; then
+      mas_parsed="$(python3 - "$out" <<'PYMAS'
+import re, sys
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as handle:
+    text = handle.read()
+text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+matches = re.findall(r"Updated\s+.*\(([^()\r\n]+)\)\s+in\s+(/[^\r\n]+\.app)", text)
+if matches:
+    ver, app = matches[-1]
+    print(ver.strip() + "\t" + app.strip())
+PYMAS
+)" || mas_parsed=''
+      if [ -n "$mas_parsed" ]; then
+        IFS=$'\t' read -r mas_ver mas_app <<< "$mas_parsed"
+      fi
+      if bounded_provider_capture "$out" 60 mas list; then
+        AIUP_MAS_INSTALLED="$(mas_parse_list "$out")"
+        mas_list_ok=1
+      fi
+      if [ "$mas_list_ok" -eq 0 ] || ! mas_lookup "$AIUP_MAS_INSTALLED" "$id"; then
+        mas_need_fallback=1
+      else
+        IFS=$'\t' read -r _ _ mas_after <<< "$AIUP_MAS_ROW"
+        if [ "$mas_after" = "$installed" ] && [ "$installed" != "$new" ]; then
+          mas_need_fallback=1
+        fi
+      fi
+      if [ "$mas_need_fallback" -eq 1 ]; then
+        if [ -n "$mas_app" ] && [ -f "$mas_app/Contents/Info.plist" ]; then
+          fallback_ver="$(plutil -extract CFBundleShortVersionString raw "$mas_app/Contents/Info.plist" 2>/dev/null || true)"
+        fi
+        [ -n "$fallback_ver" ] || fallback_ver="$mas_ver"
+        [ -n "$fallback_ver" ] || fallback_ver="$new"
+        fallback_ver="$(printf '%s' "$fallback_ver" | tr -d '\t\r\n')"
+        if [ -n "$fallback_ver" ]; then
+          if [ -n "$AIUP_MAS_INSTALLED" ]; then
+            AIUP_MAS_INSTALLED="$(printf '%s\n' "$AIUP_MAS_INSTALLED" | awk -F '\t' -v id="$id" '$1 != id')"
+          fi
+          if [ -n "$AIUP_MAS_INSTALLED" ]; then
+            AIUP_MAS_INSTALLED="$(printf '%s\n%s\t%s\t%s' "$AIUP_MAS_INSTALLED" "$id" "$name" "$fallback_ver")"
+          else
+            AIUP_MAS_INSTALLED="$(printf '%s\t%s\t%s' "$id" "$name" "$fallback_ver")"
+          fi
+        fi
+      fi
     fi
     rm -f "$out"
     update_status_set completed
@@ -10567,14 +10759,19 @@ sw_run_update() {
   fi
   if [ -z "$AIUP_SW_CONSENT" ]; then
     AIUP_SW_CONSENT=allow
-    if [ -t 0 ] && tty_usable; then AIUP_SW_TTY=1; fi
-    if [ "$AIUP_SW_MODE" = ask ] && [ "$DRY_RUN" -eq 0 ]; then
-      if [ "$AIUP_SW_TTY" -eq 0 ]; then AIUP_SW_CONSENT=tty
-      elif ! confirm_tty 'Install the available macOS updates? [y/N] '; then AIUP_SW_CONSENT=declined
+    if [ "${AIUP_NO_SUDO:-0}" = 1 ]; then
+      AIUP_SW_CONSENT=nosudo
+    else
+      if [ -t 0 ] && tty_usable; then AIUP_SW_TTY=1; fi
+      if [ "$AIUP_SW_MODE" = ask ] && [ "$DRY_RUN" -eq 0 ]; then
+        if [ "$AIUP_SW_TTY" -eq 0 ]; then AIUP_SW_CONSENT=tty
+        elif ! confirm_tty 'Install the available macOS updates? [y/N] '; then AIUP_SW_CONSENT=declined
+        fi
       fi
     fi
   fi
   case "$AIUP_SW_CONSENT" in
+    nosudo) note='macOS updates need an administrator password: skipped because --no-sudo is set.' ;;
     tty) note='Approval needed: run aiup in a terminal.' ;;
     declined) note='Installation declined.' ;;
   esac
@@ -11252,9 +11449,11 @@ text = re.sub(r"(?m)^.*allow-scripts setting is being ignored because --allow-sc
 # Only lines that report a warning or error count; a word like "error" inside
 # brew update formula descriptions or other prose does not. aiup log lines
 # start with "[". A keg left unlinked because another version is linked is
-# normal Homebrew coexistence (openssl@3 beside openssl@4).
+# normal Homebrew coexistence (openssl@3 beside openssl@4), and transitive
+# "npm warn deprecated" notices from sub-dependencies are not actionable.
 lines = [line.strip() for line in text.splitlines()
          if re.match(r"\s*(?:==>\s*)?(?:npm\s+)?(?:warn(?:ing)?\b|error\b|err!)", line, re.I)
+         and not re.match(r"\s*(?:==>\s*)?npm\s+warn\s+deprecated\b", line, re.I)
          and not re.search(r"already installed|not upgrading|not linked because \S+ is already linked", line, re.I)]
 held, reviewed_only = [], False
 if lines:
@@ -11338,7 +11537,7 @@ update_report_begin() {
   local offset i pid file saved_traps count
   count="$(check_worker_count)"
   saved_traps="$(trap -p INT TERM HUP)"
-  trap 'for pid in "${workers[@]}"; do kill "$pid" 2>/dev/null || true; done; wait 2>/dev/null || true; rm -f "${UPDATE_REPORT_LOG}".version.* "${UPDATE_REPORT_LOG}.active"; exit 130' INT TERM HUP
+  trap 'for pid in ${workers[@]+"${workers[@]}"}; do kill "$pid" 2>/dev/null || true; done; for pid in ${workers[@]+"${workers[@]}"}; do wait "$pid" 2>/dev/null || true; done; rm -f "${UPDATE_REPORT_LOG}".version.* "${UPDATE_REPORT_LOG}.active"; exit 130' INT TERM HUP
   for ((offset=0; offset<count; offset++)); do
     (
       for ((i=offset; i<${#selected[@]}; i+=count)); do
@@ -11411,6 +11610,8 @@ run_tool_update() {
   brew_before="$(brew_install_fingerprint)"
   UPDATE_REPORT_NOTE=''
   UPDATE_REPORT_WARNING=0
+  AIUP_STEP_SUDO_DEFERRED=0
+  AIUP_STEP_SUDO_DETACHED=0
   UPDATE_REPORT_CURRENT_TOOL="$tool"
   UPDATE_REPORT_LOG_START="$(wc -c < "$UPDATE_REPORT_LOG")"
   if [ -t 4 ] && [ "$AIUP_VERBOSE" -eq 0 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -11429,8 +11630,45 @@ run_tool_update() {
   UPDATE_REPORT_TOOL_SECONDS=$(( $(date +%s) - tool_started ))
   UPDATE_REPORT_COMPLETED=$((UPDATE_REPORT_COMPLETED + 1))
   profile_mark "update $tool"
-  update_report_warnings
-  UPDATE_REPORT_WARNINGS=$((UPDATE_REPORT_WARNINGS + UPDATE_REPORT_WARNING))
+  local sudo_denied=0
+  if [ "$rc" -ne 0 ] && [ "$AIUP_INTERRUPTED" -eq 0 ] && { [ "${AIUP_NO_SUDO:-0}" = 1 ] || [ "${SUDO_ASKPASS:-}" = /usr/bin/false ] || [ "${AIUP_STEP_SUDO_DEFERRED:-0}" = 1 ] || [ "${AIUP_STEP_SUDO_DETACHED:-0}" = 1 ]; }; then
+    if [ "${AIUP_STEP_SUDO_DEFERRED:-0}" = 1 ]; then
+      sudo_denied=1
+    elif [ "$UPDATE_REPORT_LOG_END" -gt "$UPDATE_REPORT_LOG_START" ] 2>/dev/null; then
+      if python3 - "$UPDATE_REPORT_LOG" "$UPDATE_REPORT_LOG_START" "$UPDATE_REPORT_LOG_END" <<'PYSUDO'
+import re, sys
+with open(sys.argv[1], "rb") as handle:
+    handle.seek(int(sys.argv[2]))
+    text = handle.read(max(0, int(sys.argv[3]) - int(sys.argv[2]))).decode("utf-8", "replace")
+if re.search(r"sudo:.*(?:password is required|no password was provided|unable to read password|terminal is required|no askpass|authentication|askpass)", text, re.I):
+    raise SystemExit(0)
+raise SystemExit(1)
+PYSUDO
+      then
+        sudo_denied=1
+      fi
+    fi
+    if [ "$sudo_denied" -eq 1 ]; then
+      local last_idx
+      if [ "${#FAILED_TOOLS[@]}" -gt 0 ]; then
+        last_idx=$(( ${#FAILED_TOOLS[@]} - 1 ))
+        [ "${FAILED_TOOLS[$last_idx]}" != "$tool" ] || unset "FAILED_TOOLS[$last_idx]"
+      fi
+      if [ "${#RESULT_FAILED[@]}" -gt 0 ]; then
+        last_idx=$(( ${#RESULT_FAILED[@]} - 1 ))
+        [ "${RESULT_FAILED[$last_idx]}" != "$tool" ] || unset "RESULT_FAILED[$last_idx]"
+      fi
+      result_record deferred "$tool"
+      UPDATE_REPORT_NOTE='needs sudo; run aiup in a terminal'
+      UPDATE_REPORT_WARNING=0
+      AIUP_LAST_UPDATE_STATUS=deferred
+      rc=0
+    fi
+  fi
+  if [ "$sudo_denied" -eq 0 ] && [ "${AIUP_STEP_SUDO_DEFERRED:-0}" != 1 ]; then
+    update_report_warnings
+    UPDATE_REPORT_WARNINGS=$((UPDATE_REPORT_WARNINGS + UPDATE_REPORT_WARNING))
+  fi
   case "$tool:$rc:$AIUP_LAST_UPDATE_STATUS" in
     sw:*|*:0:current|*:0:self-updated|*:0:deferred|*:0:cancelled|*:0:skipped|*:0:planned) ;;
     *)
@@ -11667,6 +11905,20 @@ run_tool_update_impl() {
     info "$tool is current in this run's Homebrew snapshot"
     return 0
   fi
+  if [ "${AIUP_DEFER_TAILSCALE:-0}" = 1 ] && [ "$DRY_RUN" -eq 0 ]; then
+    case "$tool" in
+      tailscale|bc:tailscale-app|bc:tailscale|bf:tailscale)
+        UPDATE_REPORT_NOTE='Deferred until remote fleet hosts finish (tailscale).'
+        update_status_set deferred
+        result_record deferred "$tool"
+        info "$tool: deferred for fleet safety; will update after remote hosts finish"
+        if [ "$UPDATE_REPORT_ACTIVE" -eq 1 ]; then
+          printf '  %s: deferred for fleet safety (will update after remote hosts finish)\n' "$tool" >&4
+        fi
+        return 0
+        ;;
+    esac
+  fi
   mutation_authoritative_preflight "$tool update" || return 1
   brew_cache_load
   ensure_system_npm_prefix
@@ -11690,6 +11942,11 @@ run_tool_update_impl() {
         result_record "${AIUP_LAST_UPDATE_STATUS:-completed}" "$tool"
         return 0
       fi
+      if [ "${AIUP_STEP_SUDO_DEFERRED:-0}" = 1 ]; then
+        update_status_set deferred
+        result_record deferred "$tool"
+        return 0
+      fi
       append_failure "$tool"; return 1 ;;
   esac
   local prev_method updated=0
@@ -11707,6 +11964,13 @@ run_tool_update_impl() {
       *) result_record completed "$tool" ;;
     esac
     info "========== TOOL DONE: $tool =========="
+    tui_cache_invalidate
+    return 0
+  fi
+  if [ "${AIUP_STEP_SUDO_DEFERRED:-0}" = 1 ]; then
+    update_status_set deferred
+    result_record deferred "$tool"
+    info "========== TOOL DEFERRED (sudo): $tool =========="
     tui_cache_invalidate
     return 0
   fi
@@ -14168,6 +14432,7 @@ Options:
   --show-unchanged         Include unchanged tools in the final report
   --force                  Run npm/Homebrew updates even when versions are current
   --no-install             Do not install missing tools; fails if required fzf is absent
+  --no-sudo                Skip upfront sudo prompt and defer steps that require sudo
   --plain                  Disable colors; keep readable status words
   --refresh                Rebuild the local inventory; with check, ask every release source again
   --heartbeat-seconds N    Override the heartbeat interval for this run
@@ -14185,6 +14450,7 @@ Settings (environment variables, set to 0 to turn off):
   AIUP_NPM_PROVENANCE_CHECK  Ask before an npm release that lost its provenance record
   AIUP_BREW_ATTESTATIONS   Have Homebrew verify bottle attestations when gh is signed in
   AIUP_NO_PAGER=1          Print aiup logs without a pager
+  AIUP_NO_SUDO=1           Skip upfront sudo prompt and defer steps that require sudo
 
 Inventory scans use local paths, app bundles, and Homebrew records. The Apple
 Software Update check contacts Apple. aiup applies macOS updates by default
@@ -14295,17 +14561,29 @@ cmd_update_installed() {
     cmd_welcome
     [ "$DRY_RUN" -eq 1 ] || preferences welcome >/dev/null || return 1
   fi
-  local tool
-  local -a selected=()
+  sudo_keepalive_start
+  local tool rc=0
+  local -a selected=() tailscale_tools=()
   brew_cache_load
   ensure_system_npm_prefix
   AIUP_RECIPES_ASK=1
   AIUP_SW_ALL=1
   extra_items_prime --all
   recipes_report_problems
-  while IFS= read -r tool; do [ -z "$tool" ] || selected+=("$tool"); done < <(installed_update_tools)
-  update_report_begin "${AIUP_REQUIRED_TOOLS[@]}" "${selected[@]}" || return 1
-  main_update "${selected[@]}"
+  while IFS= read -r tool; do
+    [ -n "$tool" ] || continue
+    case "$tool" in
+      tailscale|bc:tailscale-app|bc:tailscale|bf:tailscale) tailscale_tools+=("$tool") ;;
+      *) selected+=("$tool") ;;
+    esac
+  done < <(installed_update_tools)
+  if [ "${#tailscale_tools[@]}" -gt 0 ]; then
+    selected+=("${tailscale_tools[@]}")
+  fi
+  update_report_begin "${AIUP_REQUIRED_TOOLS[@]}" "${selected[@]}" || { sudo_keepalive_stop; return 1; }
+  main_update "${selected[@]}" || rc=$?
+  sudo_keepalive_stop
+  return "$rc"
 }
 
 update_tool_confirmed_current() {
@@ -14635,8 +14913,14 @@ lane_kind_for() {
 }
 
 # True when TOOL only uses Homebrew, so it can run while the lanes do.
+# Keep Tailscale last (after lanes finish) so a VPN restart cannot disrupt
+# concurrent downloads or other tools.
 lane_safe_beside() {
-  case "$1" in bf:*|bc:*) return 0 ;; usr:*|mas:*|sw:*) return 1 ;; esac
+  case "$1" in
+    tailscale|bc:tailscale-app|bc:tailscale|bf:tailscale) return 1 ;;
+    bf:*|bc:*) return 0 ;;
+    usr:*|mas:*|sw:*) return 1 ;;
+  esac
   ! tool_custom_updater "$1" || return 1
   case "$(catalog_kind "$1")" in brew-formula|brew-cask) return 0 ;; esac
   return 1
@@ -14975,6 +15259,11 @@ parse_args() {
       --no-install)
         NO_INSTALL=1
         NO_INSTALL_EXPLICIT=1
+        shift
+        ;;
+      --no-sudo)
+        AIUP_NO_SUDO=1
+        export AIUP_NO_SUDO
         shift
         ;;
       --heartbeat-seconds|--category|--view|--sort)
@@ -15373,6 +15662,8 @@ FLEET_MAX_HOSTS=64
 FLEET_NOT_FOUND_WINDOWS="is not recognized as an internal or external command"
 FLEET_TAB="$(printf '\t')"
 FLEET_TMP_DIR=""
+FLEET_SUB="update"
+FLEET_DEFER_TAILSCALE=0
 # A line longer than this many bytes is cut; a computer's log stops at
 # FLEET_MAX_LOG bytes with one marker line. A step whose raw output passes
 # FLEET_MAX_CAPTURE bytes is stopped, so a runaway or hostile host can never
@@ -15591,71 +15882,398 @@ fleet_safe_name() {
 
 fleet_has_flag() { grep -qx "$2" "$1" 2>/dev/null; }
 
-# fleet_log_lines PADDED LOG FLAGS: print each cleaned line after the
-# computer's name and append it to LOG, cutting long lines and stopping the log
-# at FLEET_MAX_LOG bytes; then add what the lines said to FLAGS, one word a line.
-fleet_log_lines() {
-  local LC_ALL=C
-  local padded="$1" log="$2" flags="$3" line trimmed bytes=0 full=0
-  local not_found=0 deferred=0 sudo=0 reboot=0
-  [ "$log" = /dev/null ] || bytes="$(wc -c < "$log" 2>/dev/null | tr -d ' ')"
-  case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
-  ! fleet_has_flag "$flags" logfull || full=1
-  while IFS= read -r line || [ -n "$line" ]; do
-    [ "${#line}" -le "$FLEET_MAX_LINE" ] || line="${line:0:$FLEET_MAX_LINE}$FLEET_LINE_CUT"
-    printf '%s  %s\n' "$padded" "$line"
-    case "$line" in *"$FLEET_NOT_FOUND_WINDOWS"*) not_found=1 ;; esac
-    case "$line" in *"run aiup in a terminal"*|*"run aiup in a desktop terminal"*) deferred=1 ;; esac
-    case "$line" in *"needs sudo; run aiup in a terminal"*|*"macOS updates need an administrator password:"*) sudo=1 ;; esac
-    trimmed="${line#"${line%%[![:space:]]*}"}"
-    case "$trimmed" in "Reboot needed"*) reboot=1 ;; esac
-    [ "$full" -eq 0 ] || continue
-    bytes=$((bytes + ${#line} + 1))
-    if [ "$bytes" -gt "$FLEET_MAX_LOG" ]; then
-      printf '%s\n' "$FLEET_LOG_FULL" >> "$log"
-      printf 'logfull\n' >> "$flags"
-      full=1
-    else
-      printf '%s\n' "$line" >> "$log"
-    fi
-  done
-  [ "$not_found" -eq 0 ] || printf 'notfound\n' >> "$flags"
-  [ "$deferred" -eq 0 ] || printf 'deferred\n' >> "$flags"
-  [ "$sudo" -eq 0 ] || printf 'sudo\n' >> "$flags"
-  [ "$reboot" -eq 0 ] || printf 'reboot\n' >> "$flags"
-  return 0
+# Unbuffered streaming filter for fleet_run_step (keep free of single quotes).
+# Reads raw chunks from stdin via os.read(0, 4096) so output streams live and
+# reaches the host log immediately without BSD head -c block-buffering.
+# Enforces the 64 MiB capture cap (stopping and closing stdin on flood), 16 MiB
+# log cap, 8 KiB line cap, ANSI/C0/C1/bidi stripping, secret redaction, and
+# tracks host flags including connected as soon as remote output arrives.
+FLEET_STREAM_PY='
+import os, re, sys
+
+padded, log_path, flags_path = sys.argv[1], sys.argv[2], sys.argv[3]
+is_local = sys.argv[4] == "1"
+max_capture, max_log, max_line = int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7])
+line_cut, log_full, not_found_win = sys.argv[8], sys.argv[9], sys.argv[10]
+
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]")
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+URL_USERINFO = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]{0,31}://)[^\s/?#@]+@")
+AUTHORIZATION = re.compile(r"(?i)\b(authorization[\"\x27]?\s*[:=]\s*)\S[^\r\n]*")
+TOKENS = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    r"gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|glpat-[A-Za-z0-9_-]{20,}"
+    r"|xox[abpr]-[A-Za-z0-9-]{10,}"
+    r"|npm_[A-Za-z0-9]{36}(?![A-Za-z0-9])"
+    r"|AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"
+    r")"
+    r"|(?<![A-Za-z0-9_./-])sk-(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{20,}"
+)
+HINTS = ("://", "authorization", "ghp_", "gho_", "ghs_", "ghu_", "ghr_",
+         "github_pat_", "glpat-", "xox", "npm_", "akia", "sk-")
+SSH_PRE_ERR = re.compile(
+    r"^(?:"
+    r"ssh:\s|"
+    r"ssh_exchange_identification:|"
+    r"kex_exchange_identification:|"
+    r"Permission denied\b|"
+    r"[^\s:]+:\s+Permission denied\b|"
+    r"Host key verification failed|"
+    r"WARNING:\s+REMOTE HOST IDENTIFICATION|"
+    r"@+\s+WARNING:\s+REMOTE HOST IDENTIFICATION|"
+    r"Warning:\s+Permanently added\b|"
+    r"Warning:\s+the\s+.*host key\b|"
+    r"No\s+\S+\s+host key is known\b|"
+    r"Connection closed by\b|"
+    r"Connection reset by\b|"
+    r"Connection refused\b|"
+    r"Connection timed out\b|"
+    r"Received disconnect from\b|"
+    r"client_loop:\s|"
+    r"packet_write_wait:|"
+    r"Broken pipe\b|"
+    r"banner exchange:|"
+    r"No route to host\b|"
+    r"Operation timed out\b|"
+    r"Too many authentication failures|"
+    r"Authenticated to\b|"
+    r"Pseudo-terminal will not be allocated|"
+    r"Offending .* key in\b|"
+    r"Add correct host key in\b|"
+    r"Host key for .* has changed|"
+    r"The authenticity of host\b|"
+    r"(?:ECDSA|ED25519|RSA) key fingerprint\b|"
+    r"The fingerprint for the\b|"
+    r"SHA256:[A-Za-z0-9+/=]+|"
+    r"IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY|"
+    r"Someone could be doing something nasty|"
+    r"Someone could be eavesdropping\b|"
+    r"It is also possible that a host key\b|"
+    r"Please contact your system administrator|"
+    r"@+\s*$"
+    r")",
+    re.I,
+)
+TAILSCALE_DEFERRED = re.compile(
+    r"(?:^|\s)(tailscale|bc:tailscale-app|bc:tailscale|bf:tailscale):\s+deferred for fleet safety\b"
+)
+RUN_OUTPUT = re.compile(
+    r"(?:^|\s)(?:aiup\s+(?:·|[^\s]+\s+tool operations)|Reading installed\b|\[\d+/\d+\])"
+)
+REDACT_MARGIN = 1024
+BUF_LIMIT = max_line + REDACT_MARGIN
+
+seen_flags = set()
+try:
+    with open(flags_path, "r", encoding="utf-8", errors="replace") as fh:
+        for existing in fh:
+            w = existing.strip()
+            if w:
+                seen_flags.add(w)
+except OSError:
+    pass
+
+def add_flag(name):
+    if name in seen_flags:
+        return
+    seen_flags.add(name)
+    try:
+        with open(flags_path, "a", encoding="utf-8") as fh:
+            fh.write(name + "\n")
+            fh.flush()
+    except OSError:
+        pass
+
+log_fh = None
+log_bytes = 0
+log_is_full = "logfull" in seen_flags
+if log_path != "/dev/null":
+    try:
+        log_bytes = os.path.getsize(log_path) if os.path.exists(log_path) else 0
+        log_fh = open(log_path, "ab", buffering=0)
+    except OSError:
+        log_fh = None
+
+def redact_text(s):
+    low = s.lower()
+    if not any(h in low for h in HINTS):
+        return s
+    s = URL_USERINFO.sub(r"\1***@", s)
+    s = AUTHORIZATION.sub(r"\1***", s)
+    return TOKENS.sub("***", s)
+
+def emit_line(raw_bytes, overlong):
+    global log_bytes, log_is_full
+    text = raw_bytes.decode("utf-8", "replace")
+    text = ANSI.sub("", text)
+    text = text.replace("\t", " ")
+    text = CONTROL.sub("", text)
+    text = redact_text(text)
+    encoded = text.encode("utf-8")
+    if overlong or len(encoded) > max_line:
+        text = encoded[:max_line].decode("utf-8", "ignore") + line_cut
+        encoded = text.encode("utf-8")
+    stripped = text.strip()
+    if is_local or (stripped and not SSH_PRE_ERR.match(stripped)):
+        add_flag("connected")
+        if RUN_OUTPUT.search(stripped):
+            add_flag("run_output")
+    try:
+        sys.stdout.buffer.write((padded + "  ").encode("utf-8") + encoded + b"\n")
+        sys.stdout.buffer.flush()
+    except BrokenPipeError:
+        pass
+    if not_found_win in text:
+        add_flag("notfound")
+    if "run aiup in a terminal" in text or "run aiup in a desktop terminal" in text:
+        add_flag("deferred")
+    if "needs sudo; run aiup in a terminal" in text or "macOS updates need an administrator password:" in text:
+        add_flag("sudo")
+    ts_m = TAILSCALE_DEFERRED.search(text)
+    if ts_m:
+        add_flag("tailscale_deferred")
+        add_flag("tailscale_deferred:" + ts_m.group(1))
+    if text.lstrip().startswith("Reboot needed"):
+        add_flag("reboot")
+    if log_fh is not None and not log_is_full:
+        line_bytes = encoded + b"\n"
+        log_bytes += len(line_bytes)
+        if log_bytes > max_log:
+            try:
+                log_fh.write((log_full + "\n").encode("utf-8"))
+            except OSError:
+                pass
+            add_flag("logfull")
+            log_is_full = True
+        else:
+            try:
+                log_fh.write(line_bytes)
+            except OSError:
+                pass
+
+captured = 0
+buf = bytearray()
+overlong = False
+flooded = False
+
+while True:
+    try:
+        chunk = os.read(0, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    if is_local:
+        add_flag("connected")
+    if captured + len(chunk) > max_capture:
+        keep = max(0, max_capture - captured)
+        chunk = chunk[:keep]
+        captured = max_capture
+        flooded = True
+    else:
+        captured += len(chunk)
+    pos = 0
+    n = len(chunk)
+    while pos < n:
+        nl = chunk.find(b"\n", pos)
+        if nl == -1:
+            if not overlong:
+                rem = BUF_LIMIT - len(buf)
+                if n - pos > rem:
+                    buf.extend(chunk[pos:pos + rem])
+                    overlong = True
+                else:
+                    buf.extend(chunk[pos:])
+            pos = n
+        else:
+            if not overlong:
+                rem = BUF_LIMIT - len(buf)
+                if nl - pos > rem:
+                    buf.extend(chunk[pos:pos + rem])
+                    overlong = True
+                else:
+                    buf.extend(chunk[pos:nl])
+            emit_line(bytes(buf), overlong)
+            buf.clear()
+            overlong = False
+            pos = nl + 1
+    if flooded:
+        add_flag("flooded")
+        break
+
+if buf:
+    emit_line(bytes(buf), overlong)
+
+if log_fh is not None:
+    try:
+        log_fh.close()
+    except OSError:
+        pass
+if flooded:
+    try:
+        os.close(0)
+    except OSError:
+        pass
+'
+
+fleet_emit_note() {
+  local padded="$1" log="$2" flags="$3" msg="$4"
+  printf '%s  %s\n' "$padded" "$msg"
+  if [ "$log" != /dev/null ] && ! fleet_has_flag "$flags" logfull; then
+    printf '%s\n' "$msg" >> "$log"
+  fi
 }
 
-# fleet_cap FLAGS: pass on at most FLEET_MAX_CAPTURE bytes. When more comes,
-# write "flooded" to FLAGS and stop reading, so the writer stops on SIGPIPE and
-# a line that never ends can't fill memory. head may read a little past its
-# limit, so a step that ends at most one read buffer past the limit can lose
-# that tail without being marked.
-fleet_cap() {
-  head -c "$FLEET_MAX_CAPTURE"
-  [ "$(head -c 1 | wc -c | tr -d ' ')" = 0 ] || printf 'flooded\n' >> "$1"
+# Parse the newest run from `aiup history` output on stdin: prints
+# "RUN_ID<TAB>STATUS<TAB>SUMMARY" (STATUS is running|complete|interrupted|stale|unknown).
+fleet_parse_history_latest() {
+  local step_start_epoch="${1:-0}"
+  python3 -c '
+import datetime, re, sys
+step_start = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 0
+text = sys.stdin.buffer.read().decode("utf-8", "replace")
+text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]", "", text)
+lines = [line.rstrip("\r") for line in text.splitlines()]
+for i, line in enumerate(lines):
+    m = re.match(r"^\s*(update-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})\.[A-Za-z0-9]+)\s*$", line)
+    if not m:
+        continue
+    run_id = m.group(1)
+    summary = lines[i + 1].strip() if i + 1 < len(lines) else ""
+    stale = False
+    if step_start > 0:
+        try:
+            dt = datetime.datetime(
+                int(m.group(2)), int(m.group(3)), int(m.group(4)),
+                int(m.group(5)), int(m.group(6)), int(m.group(7)),
+                tzinfo=datetime.timezone.utc,
+            )
+            if dt.timestamp() < step_start - 26 * 3600:
+                stale = True
+        except ValueError:
+            stale = True
+    low = summary.lower()
+    if stale:
+        status = "stale"
+    elif low.startswith("running"):
+        status = "running"
+    elif low.startswith("complete"):
+        status = "complete"
+    elif low.startswith("interrupted"):
+        status = "interrupted"
+    else:
+        status = "unknown"
+    print(run_id + "\t" + status + "\t" + summary)
+    break
+' "$step_start_epoch"
+}
+
+# After an SSH drop (exit 255) on a host that already streamed aiup run output,
+# retry up to 8 times with backoff using `aiup history` (which reads newest
+# update-*.json + .active on macOS, Linux and Windows).
+fleet_reconnect_after_drop() {
+  local label="$1" padded="$2" log="$3" flags="$4" step_start_epoch="${5:-0}"
+  local delay probe_out probe_rc parsed run_id status summary wait_i
+  fleet_emit_note "$padded" "$log" "$flags" "reconnecting after SSH drop..."
+  for delay in 5 8 10 15 15 20 20 30; do
+    sleep "$delay"
+    probe_rc=0
+    # shellcheck disable=SC2086  # fixed option words
+    probe_out="$(ssh $FLEET_PROBE_OPTIONS "$label" aiup history 2>/dev/null </dev/null | head -c 65536 | tr -d '\000')" || probe_rc=$?
+    [ "$probe_rc" -ne 255 ] || continue
+    parsed="$(printf '%s\n' "$probe_out" | fleet_parse_history_latest "$step_start_epoch")"
+    if [ -z "$parsed" ]; then
+      fleet_emit_note "$padded" "$log" "$flags" "reconnected, but no saved run status was found (check host)"
+      return 255
+    fi
+    IFS="$FLEET_TAB" read -r run_id status summary <<< "$parsed"
+    if [ "$status" = running ]; then
+      fleet_emit_note "$padded" "$log" "$flags" "reconnected; $run_id is still active on host, waiting briefly..."
+      wait_i=0
+      while [ "$status" = running ] && [ "$wait_i" -lt 12 ]; do
+        wait_i=$((wait_i + 1))
+        sleep 10
+        probe_rc=0
+        # shellcheck disable=SC2086  # fixed option words
+        probe_out="$(ssh $FLEET_PROBE_OPTIONS "$label" aiup history 2>/dev/null </dev/null | head -c 65536 | tr -d '\000')" || probe_rc=$?
+        [ "$probe_rc" -ne 255 ] || continue
+        parsed="$(printf '%s\n' "$probe_out" | fleet_parse_history_latest "$step_start_epoch")"
+        [ -n "$parsed" ] || continue
+        IFS="$FLEET_TAB" read -r run_id status summary <<< "$parsed"
+      done
+    fi
+    if [ "$status" = stale ]; then
+      fleet_emit_note "$padded" "$log" "$flags" "reconnected, but latest saved run ($run_id) predates this fleet run (check host with aiup history)"
+      return 255
+    elif [ "$status" = complete ]; then
+      fleet_emit_note "$padded" "$log" "$flags" "reconnected: $run_id ($summary)"
+      printf 'reconnected\n' >> "$flags"
+      case "$summary" in
+        *[1-9]" failed"*|*[0-9][0-9]" failed"*) return 1 ;;
+      esac
+      case "$summary" in
+        *[1-9]" deferred"*|*[0-9][0-9]" deferred"*) printf 'deferred\n' >> "$flags" ;;
+      esac
+      return 0
+    elif [ "$status" = interrupted ]; then
+      fleet_emit_note "$padded" "$log" "$flags" "reconnected: $run_id was interrupted when SSH dropped (run aiup resume on host)"
+      return 255
+    elif [ "$status" = running ]; then
+      fleet_emit_note "$padded" "$log" "$flags" "reconnected: $run_id is still active (check host with aiup history)"
+      return 255
+    else
+      fleet_emit_note "$padded" "$log" "$flags" "reconnected: $run_id has unknown status (check host with aiup history)"
+      return 255
+    fi
+  done
+  fleet_emit_note "$padded" "$log" "$flags" "SSH disconnected mid-run (check host)"
+  return 255
 }
 
 # fleet_run_step LABEL LOCAL PADDED LOG FLAGS WORDS...: run one aiup
 # command and follow its output. Returns the command's exit status.
 fleet_run_step() {
-  local label="$1" is_local="$2" padded="$3" log="$4" flags="$5" code
+  local label="$1" is_local="$2" padded="$3" log="$4" flags="$5" code child_pid="" child_rc=0 step_start_epoch
   shift 5
+  step_start_epoch="$(date +%s)"
   {
     if [ "$is_local" -eq 1 ]; then
-      bash "$(tui_runtime_path)" "$@"
+      if [ "${AIUP_NO_SUDO:-0}" = 1 ] || [ "${AIUP_SUDO_KEEPALIVE:-0}" != 1 ]; then
+        trap '[ -z "$child_pid" ] || { kill -TERM -- -"$child_pid" 2>/dev/null || kill -TERM "$child_pid" 2>/dev/null || true; }; exit 130' INT TERM
+        env AIUP_FLEET_LOCAL_LABEL="$label" AIUP_DEFER_TAILSCALE="$FLEET_DEFER_TAILSCALE" \
+          AIUP_NO_SUDO="${AIUP_NO_SUDO:-0}" SUDO_ASKPASS=/usr/bin/false NONINTERACTIVE=1 \
+          python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
+          bash "$(tui_runtime_path)" "$@" &
+        child_pid=$!
+        wait "$child_pid" || child_rc=$?
+        exit "$child_rc"
+      else
+        env AIUP_FLEET_LOCAL_LABEL="$label" AIUP_DEFER_TAILSCALE="$FLEET_DEFER_TAILSCALE" \
+          AIUP_SUDO_KEEPALIVE=1 \
+          bash "$(tui_runtime_path)" "$@"
+      fi
     else
       # shellcheck disable=SC2086  # fixed option words
       ssh $FLEET_SSH_OPTIONS "$label" aiup "$@"
     fi
-  } </dev/null 2>&1 | fleet_cap "$flags" | \
-    LC_ALL=C sed -E -l "${FLEET_CLEAN_SED[@]}" "${FLEET_REDACT_SED[@]}" | \
-    fleet_log_lines "$padded" "$log" "$flags"
+  } </dev/null 2>&1 | python3 -u -c "$FLEET_STREAM_PY" \
+    "$padded" "$log" "$flags" "$is_local" "$FLEET_MAX_CAPTURE" "$FLEET_MAX_LOG" \
+    "$FLEET_MAX_LINE" "$FLEET_LINE_CUT" "$FLEET_LOG_FULL" "$FLEET_NOT_FOUND_WINDOWS"
   code="${PIPESTATUS[0]}"
   if fleet_has_flag "$flags" flooded; then
     printf '%s  %s\n' "$padded" "$FLEET_FLOODED"
     fleet_has_flag "$flags" logfull || printf '%s\n' "$FLEET_FLOODED" >> "$log"
     [ "$code" -ne 0 ] || code=1
+  elif [ "$is_local" -eq 0 ] && [ "$code" -eq 255 ] && [ "$DRY_RUN" -eq 0 ] && \
+    fleet_has_flag "$flags" connected && fleet_has_flag "$flags" run_output && ! fleet_has_flag "$flags" notfound; then
+    case "${FLEET_SUB:-update}" in
+      update|resume|retry)
+        code=0
+        fleet_reconnect_after_drop "$label" "$padded" "$log" "$flags" "$step_start_epoch" || code=$?
+        ;;
+    esac
   fi
   return "$code"
 }
@@ -15680,12 +16298,20 @@ fleet_run_one() {
 fleet_describe() {
   local code="$1" is_local="$2" flags="$3"
   if [ "$code" -eq 0 ]; then
-    if fleet_has_flag "$flags" sudo; then printf 'deferred: sudo password'
+    if fleet_has_flag "$flags" reconnected; then
+      if fleet_has_flag "$flags" sudo; then printf 'done (reconnected, deferred: sudo password)'
+      elif fleet_has_flag "$flags" deferred; then printf 'done (reconnected, some deferred)'
+      else printf 'done (reconnected)'
+      fi
+    elif fleet_has_flag "$flags" sudo; then printf 'deferred: sudo password'
     elif fleet_has_flag "$flags" deferred; then printf 'done, some deferred'
     else printf 'done'
     fi
   elif fleet_has_flag "$flags" flooded; then printf 'stopped: too much output'
-  elif [ "$is_local" -eq 0 ] && [ "$code" -eq 255 ]; then printf 'could not connect over SSH'
+  elif [ "$is_local" -eq 0 ] && [ "$code" -eq 255 ]; then
+    if fleet_has_flag "$flags" connected; then printf 'SSH dropped mid-run'
+    else printf 'could not connect over SSH'
+    fi
   elif [ "$code" -eq 127 ] || fleet_has_flag "$flags" notfound; then printf 'aiup not found on its PATH'
   elif [ "$code" -eq 130 ]; then printf 'stopped'
   else printf 'something failed (exit %s)' "$code"
@@ -15694,6 +16320,7 @@ fleet_describe() {
 
 fleet_stop_all() {
   trap '' INT TERM
+  sudo_keepalive_stop
   kill -TERM 0 2>/dev/null
   [ -z "$FLEET_TMP_DIR" ] || rm -rf "$FLEET_TMP_DIR"
   printf '\naiup: stopped\n' >&2
@@ -15703,7 +16330,9 @@ fleet_stop_all() {
 # fleet_run WORDS...: this Mac plus every listed host that is not this Mac.
 fleet_run() {
   local file names host labels="" local_label="" remote_count=0 width=0 index label is_local
-  local padded logs code seconds good=0 total=0 any_ssh=0 any_reboot=0 shown summary="" note
+  local padded local_padded="" logs code seconds good=0 total=0 any_ssh=0 any_reboot=0 shown summary="" note
+  local pid ts_start ts_code local_code local_seconds w
+  local -a fleet_pids=()
   file="$(fleet_file)"
   names="$(fleet_self_names)"
   while IFS= read -r host; do
@@ -15729,11 +16358,20 @@ $labels"
   if [ "$remote_count" -eq 0 ]; then
     printf 'aiup fleet: no other computers are listed in %s\nAdd some with aiup fleet add HOST..., or aiup fleet discover with Tailscale. Running here only.\n\n' "$file"
   fi
+  case "${FLEET_SUB:-update}" in
+    update|resume|retry) sudo_keepalive_start ;;
+  esac
+  FLEET_DEFER_TAILSCALE=0
+  if [ "$remote_count" -gt 0 ] && [ "$DRY_RUN" -eq 0 ]; then
+    case "${FLEET_SUB:-update}" in
+      update|resume|retry) FLEET_DEFER_TAILSCALE=1 ;;
+    esac
+  fi
   logs="$STATE_DIR/fleet"
-  [ ! -L "$logs" ] || { fleet_say_error "refusing symbolic-link state path: $logs"; return 1; }
-  (umask 077; mkdir -p "$logs") || { fleet_say_error "could not create $logs"; return 1; }
+  [ ! -L "$logs" ] || { sudo_keepalive_stop; fleet_say_error "refusing symbolic-link state path: $logs"; return 1; }
+  (umask 077; mkdir -p "$logs") || { sudo_keepalive_stop; fleet_say_error "could not create $logs"; return 1; }
   chmod 700 "$logs" 2>/dev/null || true
-  FLEET_TMP_DIR="$(mktemp -d "$STATE_DIR/.fleet.XXXXXX")" || { fleet_say_error "could not create a temporary folder"; return 1; }
+  FLEET_TMP_DIR="$(mktemp -d "$STATE_DIR/.fleet.XXXXXX")" || { sudo_keepalive_stop; fleet_say_error "could not create a temporary folder"; return 1; }
   while IFS= read -r label; do
     [ -n "$label" ] || continue
     [ "${#label}" -le "$width" ] || width="${#label}"
@@ -15750,12 +16388,50 @@ EOF_FLEET_WIDTH
     is_local=0
     [ "$index" -ne 1 ] || is_local=1
     padded="$(printf "%-${width}s" "$label")"
+    [ "$is_local" -eq 0 ] || local_padded="$padded"
     fleet_run_one "$label" "$is_local" "$padded" "$logs/$(fleet_safe_name "$label").log" "$FLEET_TMP_DIR/$index" "$@" &
+    fleet_pids+=("$!")
   done <<EOF_FLEET_RUN
 $labels
 EOF_FLEET_RUN
-  wait
+  for pid in ${fleet_pids[@]+"${fleet_pids[@]}"}; do
+    wait "$pid" 2>/dev/null || true
+  done
+  if [ "$remote_count" -gt 0 ] && [ "$DRY_RUN" -eq 0 ] && fleet_has_flag "$FLEET_TMP_DIR/1.flags" tailscale_deferred; then
+    local -a ts_ids=() ts_args=()
+    local ts_line ts_id
+    while IFS= read -r ts_line; do
+      case "$ts_line" in
+        tailscale_deferred:*)
+          ts_id="${ts_line#tailscale_deferred:}"
+          case "$ts_id" in
+            tailscale|bc:tailscale-app|bc:tailscale|bf:tailscale) ts_ids+=("$ts_id") ;;
+          esac
+          ;;
+      esac
+    done < "$FLEET_TMP_DIR/1.flags"
+    if [ "${#ts_ids[@]}" -gt 0 ]; then
+      ts_args=(--no-install only "${ts_ids[@]}")
+      for w in "$@"; do
+        case "$w" in --verbose|--force|--show-unchanged|--plain) ts_args+=("$w") ;; esac
+      done
+      fleet_emit_note "$local_padded" "$logs/$(fleet_safe_name "$local_label").log" "$FLEET_TMP_DIR/1.flags" \
+        "running deferred local Tailscale update now that remote hosts are done..."
+      ts_start=$SECONDS
+      ts_code=0
+      FLEET_DEFER_TAILSCALE=0
+      fleet_run_step "$local_label" 1 "$local_padded" \
+        "$logs/$(fleet_safe_name "$local_label").log" "$FLEET_TMP_DIR/1.flags" "${ts_args[@]}" || ts_code=$?
+      local_code=1
+      local_seconds=0
+      [ ! -f "$FLEET_TMP_DIR/1" ] || read -r local_code local_seconds < "$FLEET_TMP_DIR/1"
+      [ "$local_code" -ne 0 ] || local_code="$ts_code"
+      printf '%s %s\n' "$local_code" $((local_seconds + SECONDS - ts_start)) > "$FLEET_TMP_DIR/1"
+    fi
+  fi
+  FLEET_DEFER_TAILSCALE=0
   trap - INT TERM
+  sudo_keepalive_stop
   index=0
   while IFS= read -r label; do
     [ -n "$label" ] || continue
@@ -15767,7 +16443,7 @@ EOF_FLEET_RUN
     seconds=0
     [ ! -f "$FLEET_TMP_DIR/$index" ] || read -r code seconds < "$FLEET_TMP_DIR/$index"
     [ "$code" -ne 0 ] || good=$((good + 1))
-    [ "$is_local" -eq 1 ] || [ "$code" -ne 255 ] || fleet_has_flag "$FLEET_TMP_DIR/$index.flags" flooded || any_ssh=1
+    [ "$is_local" -eq 1 ] || [ "$code" -ne 255 ] || fleet_has_flag "$FLEET_TMP_DIR/$index.flags" flooded || fleet_has_flag "$FLEET_TMP_DIR/$index.flags" connected || any_ssh=1
     note=""
     if fleet_has_flag "$FLEET_TMP_DIR/$index.flags" reboot; then note="  reboot needed"; any_reboot=1; fi
     [ "$is_local" -eq 0 ] || note="$note (this computer)"
@@ -16000,7 +16676,9 @@ fleet_main() {
   local word sub="" seen_fleet=0 add_all=0 all_owners=0 pass="" hosts=""
   for word in "$@"; do
     case "$word" in
-      --dry-run|--verbose|--force|--show-unchanged|--refresh) pass="$pass $word" ;;
+      --dry-run) DRY_RUN=1; pass="$pass $word" ;;
+      --verbose|--force|--show-unchanged|--refresh) pass="$pass $word" ;;
+      --no-sudo) AIUP_NO_SUDO=1; export AIUP_NO_SUDO ;;
       --plain) export NO_COLOR=1 ;;
       --add) add_all=1 ;;
       --all-owners) all_owners=1 ;;
@@ -16038,6 +16716,7 @@ fleet_main() {
     discover) fleet_discover "$add_all" "$all_owners" ;;
     *)
       case "$FLEET_RUN_COMMANDS" in *" $sub "*) ;; *) usage_error "expected: $FLEET_USAGE"; return 2 ;; esac
+      FLEET_SUB="$sub"
       [ "$sub" = update ] || pass=" $sub$pass"
       # shellcheck disable=SC2086  # fixed command and flag words
       set -- $pass
@@ -16101,4 +16780,5 @@ if [ "$AIUP_JSON" -eq 1 ] && [ "$AIUP_JSON_PRINTED" -eq 0 ] && [ "$AIUP_EXIT_STA
   if [ "$AIUP_INTERRUPTED" -eq 1 ]; then set -- "$1" "$2" true; else set -- "$1" "$2" false; fi
   printf '{"schema": "%s", "mode": "%s", "duration": 0, "interrupted": %s, "counts": {}, "tools": []}\n' "$1" "$2" "$3" 2>/dev/null >&6 || true
 fi
+sudo_keepalive_stop
 exit "$AIUP_EXIT_STATUS"

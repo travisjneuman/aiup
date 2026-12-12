@@ -109,9 +109,9 @@ def _show_settings(ctx: "Context", ids: IdRules) -> None:
     ]
     if ctx.os_name == "linux":
         cards.append(("AUR packages · " + prefs.aur,
-                      "Change with: aiup settings aur review|trust. review: the AUR helper shows each build "
-                      "script before it builds. trust: updates of AUR packages you already have skip those "
-                      "prompts. New AUR installs always ask."))
+                      "Change with: aiup settings aur trust|review|auto. trust (default; auto is an alias): "
+                      "updates of AUR packages you already have skip build-script prompts. review: the AUR "
+                      "helper shows each build script before it builds. New AUR installs always ask."))
     lanes = _lane_values(ctx, prefs)
     if lanes:
         cards.append(("Package managers in a plain run · " + lanes,

@@ -63,6 +63,7 @@ _SCRIPT_COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("https://app.factory.ai/cli", "droid"),
     ("https://opencode.ai/", "opencode"),
     ("https://hermes-agent.nousresearch.com/install", "hermes"),
+    ("https://code.kimi.com/kimi-code/install", "kimi"),
 )
 
 
@@ -88,6 +89,13 @@ _SOURCES: Dict[str, _Source] = {
 # Commands that update themselves once installed (macOS update_antigravity).
 _SELF_UPDATING: Dict[str, str] = {
     "agy": "Antigravity CLI updates itself in the background.",
+}
+
+# Tighter non-interactive idle timeouts (seconds) for fast CLI self-updaters that
+# can hang after updating (for example, hermes update waiting on a Windows
+# dashboard restart). Interactive terminal runs drop idle_timeout in engine.execute.
+_UPDATER_IDLE_TIMEOUTS: Mapping[str, float] = {
+    "hermes": 180.0,
 }
 
 _GROK_CHANNEL = re.compile(r"^[a-z0-9_-]{1,32}$")
@@ -158,7 +166,8 @@ def _catalog_commands(ctx: "Context", target: Target) -> Tuple[str, ...]:
 # vendor installer put in place, so aiup does not run its updater or count it.
 _SYSTEM_ROOTS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/lib", "/usr/libexec", "/usr/share",
                  "/nix/store", "/snap", "/var/lib/snapd", "/var/lib/flatpak")
-_MANAGED_PARTS = ("/flatpak/exports/", "/cellar/", "/windowsapps/", "/scoop/", "/chocolatey/", "/winget/")
+_MANAGED_PARTS = ("/flatpak/exports/", "/cellar/", "/windowsapps/", "/scoop/", "/chocolatey/", "/winget/",
+                  "/pipx/venvs/")
 
 
 def python_env_script(path: str) -> bool:
@@ -177,17 +186,37 @@ def python_env_script(path: str) -> bool:
     return name == "bin" and (root / "pyvenv.cfg").is_file()
 
 
-def vendor_copy(ctx: "Context", path: str) -> bool:
-    """False when ``path`` (or the file it links to) sits in another manager's folders.
+# Script installers whose official install script delegates to ``uv tool install``
+# (fallback when ``ctx.catalog`` is not attached to a synthetic context).
+_UV_SCRIPT_COMMANDS = frozenset({"aider", "vibe", "ramalama", "hf", "dcode"})
 
-    Other managers here include npm (its global ``bin`` links into
-    ``lib/node_modules``, and on Windows its shim folders), version managers
-    (mise and asdf shims, never removed by aiup), and pnpm global packages
-    (pnpm's own shims for them, see ``_pnpm_package``).
+
+def _script_allows_uv(ctx: "Context", target: Target) -> bool:
+    """True when a ``script`` target belongs to a tool whose installer may use ``uv tool``."""
+    if target.channel != "script":
+        return False
+    entry = catalog_entry(ctx, target)
+    if entry is not None:
+        return any(t.channel == "uv" for t in entry.targets_for(os_name(ctx)))
+    return command_of(target) in _UV_SCRIPT_COMMANDS
+
+
+def vendor_copy(ctx: "Context", path: str, allow_uv: bool = False) -> bool:
+    """False when ``path`` is missing or (directly or via symlink) belongs to another manager.
+
+    Other managers here include ``uv`` tools (unless ``allow_uv`` is True for a
+    uv-backed ``script`` installer such as ``aider``), ``pipx``, npm (its global
+    ``bin`` links into ``lib/node_modules``, and on Windows its shim folders),
+    version managers (mise and asdf shims/installs, never removed by aiup), and
+    pnpm global packages (pnpm's own shims for them, see ``_pnpm_package``).
     """
+    if not path or not os.path.isfile(path):
+        return False
     if python_env_script(path):
         return False
-    if version_manager_of(path) or _npm_owned(ctx, path) or _pnpm_package(ctx, path):
+    if version_manager_of(path) or _mise_owned(ctx, path) or (not allow_uv and _uv_owned(ctx, path)):
+        return False
+    if _npm_owned(ctx, path) or _pnpm_package(ctx, path):
         return False
     for candidate in (path, real_path(path)):
         if not is_windows(ctx) and any(path_inside(candidate, root) for root in _SYSTEM_ROOTS):
@@ -196,6 +225,51 @@ def vendor_copy(ctx: "Context", path: str) -> bool:
         if any(part in lowered for part in _MANAGED_PARTS):
             return False
     return True
+
+
+def _mise_owned(ctx: "Context", path: str) -> bool:
+    """True when ``path`` (or its symlink target) lives under mise's data folder."""
+    if version_manager_of(path) == "mise":
+        return True
+    env = env_of(ctx)
+    roots: List[str] = []
+    for var in ("MISE_DATA_DIR", "MISE_INSTALLS_DIR"):
+        value = env.get(var, "")
+        if value and os.path.isabs(value):
+            roots.append(value)
+    if is_windows(ctx):
+        from aiup.paths import local_appdata
+
+        roots.append(str(local_appdata(env) / "mise"))
+    else:
+        roots.append(str(env_dir(ctx, "XDG_DATA_HOME", home(ctx) / ".local" / "share") / "mise"))
+    for candidate in (path, real_path(path)):
+        if any(path_inside(candidate, root) for root in roots):
+            return True
+    return False
+
+
+def _uv_owned(ctx: "Context", path: str) -> bool:
+    """True when ``path`` (or its symlink target) belongs to a ``uv tool`` installation."""
+    for candidate in (path, real_path(path)):
+        if "/uv/tools/" in _slashed(candidate):
+            return True
+    from aiup.providers import uv as uv_mod
+
+    root = uv_mod.tool_dir(ctx)
+    resolved = real_path(path)
+    if path_inside(resolved, real_path(str(root))):
+        return True
+    if path_inside(path, str(uv_mod.bin_dir(ctx))) and root.is_dir():
+        wanted = os.path.normcase(os.path.normpath(path))
+        try:
+            entries = sorted(root.iterdir())
+        except OSError:
+            return False
+        for env_folder in entries:
+            if any(os.path.normcase(os.path.normpath(p)) == wanted for p in uv_mod.receipt_paths(env_folder)):
+                return True
+    return False
 
 
 def _slashed(path: str) -> str:
@@ -401,12 +475,12 @@ def machine_copy(ctx: "Context", path: str) -> bool:
     return is_windows(ctx) and bool(path) and any(path_inside(path, root) for root in _program_files_roots(ctx))
 
 
-def find_vendor_command(ctx: "Context", command: str) -> Optional[str]:
+def find_vendor_command(ctx: "Context", command: str, allow_uv: bool = False) -> Optional[str]:
     """``command`` on PATH or in the vendor folders, skipping other managers' copies."""
     if not command:
         return None
     dirs = vendor_dirs(ctx) + command_dirs(ctx, (command,)) + program_files_dirs(ctx, (command,))
-    return find_command(ctx, command, dirs, lambda path: vendor_copy(ctx, path))
+    return find_command(ctx, command, dirs, lambda path: vendor_copy(ctx, path, allow_uv=allow_uv))
 
 
 def vendor_dirs(ctx: "Context") -> Tuple[str, ...]:
@@ -485,9 +559,12 @@ def installed_vendor(ctx: "Context", target: Target, channel: str) -> Optional[I
     (``_COMMAND_HOMES``, ``_PROGRAM_FILES_HOMES``), which SSH sessions often
     lack on PATH. A copy under Program Files has machine scope.
     """
+    allow_uv = _script_allows_uv(ctx, target)
     commands = known_commands(ctx, target)
     dirs = vendor_dirs(ctx) + command_dirs(ctx, commands) + program_files_dirs(ctx, commands)
-    found = installed_by_commands(ctx, commands, channel, dirs, lambda path: vendor_copy(ctx, path))
+    found = installed_by_commands(
+        ctx, commands, channel, dirs, lambda path: vendor_copy(ctx, path, allow_uv=allow_uv),
+    )
     if found is not None and machine_copy(ctx, found.path or ""):
         found = Installed(found.version, found.path, "machine", found.channel)
     source = _SOURCES.get(command_of(target))
@@ -507,15 +584,17 @@ def remove_command_action(ctx: "Context", target: Target, channel: str) -> Actio
     its own home folder (``_COMMAND_HOMES``, pnpm) is removed with the other
     commands its installer put there, and nothing else in that folder.
     """
+    allow_uv = _script_allows_uv(ctx, target)
     commands = known_commands(ctx, target)
     command = commands[0] if commands else ""
     found: Optional[str] = None
     for name in commands:
-        found = find_vendor_command(ctx, name)
-        if found:
+        candidate = find_vendor_command(ctx, name, allow_uv=allow_uv)
+        if candidate and os.path.lexists(candidate):
+            found = candidate
             break
     if not found:
-        return empty_action(target, "remove", "Nothing to remove: " + (command or target.package) + " was not found.")
+        return empty_action(target, "remove", (command or target.package) + " is already removed.", result="skipped")
     shims = _home_shims(ctx, found)
     if shims:
         step = Step(argv=(python_executable(ctx), "-I", "-c", _DELETE_FILES_CODE) + shims,
@@ -786,7 +865,10 @@ class VendorProvider(Provider):
         """``CMD`` (for example ``claude update``), then the install script if it fails.
 
         A machine copy's updater (``tailscale update``) needs an elevated session;
-        without one the engine defers it and says so.
+        without one the engine defers it and says so. Fast CLI self-updaters
+        listed in ``_UPDATER_IDLE_TIMEOUTS`` (such as ``hermes``) get a tighter
+        non-interactive idle limit so post-update stalls (like a Windows
+        dashboard restart prompt) do not hang for the full 20-minute default.
         """
         steps: List[Step] = []
         command = command_of(target)
@@ -795,9 +877,10 @@ class VendorProvider(Provider):
         if exe and command in _SELF_UPDATING:
             return empty_action(target, "update", _SELF_UPDATING[command], result="self-updated")
         if exe and argv and batch_args_safe(exe, argv[1:]):
+            idle = _UPDATER_IDLE_TIMEOUTS.get(command, STEP_IDLE_TIMEOUT)
             steps.append(Step(argv=(exe,) + argv[1:], label=target.update_command, on_fail="next",
                               privilege="elevated-required" if machine_copy(ctx, exe) else "none",
-                              timeout=STEP_TIMEOUT, idle_timeout=STEP_IDLE_TIMEOUT))
+                              timeout=STEP_TIMEOUT, idle_timeout=idle))
         script = script_step(ctx, target.install_script, "run the installer from " + target.install_script) \
             if target.install_script else None
         if script is not None:

@@ -26,6 +26,7 @@ from aiup.paths import ensure_dir, refuse_symlink
 
 from aiup.engine.cache import remove_quietly
 from aiup.engine.context import RunLog
+from aiup.engine.plan import LAST_TOOLS
 from aiup.engine.privilege import PRIVILEGED
 
 if TYPE_CHECKING:
@@ -123,6 +124,8 @@ def lane_for(job: "Job") -> str:
     """The lane a planned job may run in, or "main"."""
     if job.status != "run" or job.action is None or job.provider is None:
         return "main"
+    if job.tool in LAST_TOOLS:
+        return "main"
     lane = job.lane
     if lane not in PARALLEL_LANES or job.retire:
         return "main"
@@ -158,6 +161,8 @@ def runtimes_first(main: Sequence["Job"], lanes: Mapping[str, Sequence["Job"]]) 
     wanted = {tool for lane in lanes for tool in LANE_RUNTIMES.get(lane, ())}
     first: List["Job"] = []
     for job in main:
+        if job.tool in LAST_TOOLS:
+            continue
         provider = job.provider
         full_upgrade = provider is not None and not provider.targeted_update and job.status == "run"
         if job.tool in wanted or full_upgrade:

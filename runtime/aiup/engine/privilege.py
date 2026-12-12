@@ -23,9 +23,13 @@ Rules this module enforces:
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
 import sys
+import threading
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
 from aiup.model import Step
 
@@ -55,6 +59,7 @@ WINDOWS_ELEVATED_NOTE = ("aiup is running elevated. User-level tools install for
 
 # sudo -n prints one of these when it would have to ask.
 _SUDO_PASSWORD_LINES = ("a password is required", "a terminal is required")
+SUDO_KEEPALIVE_INTERVAL = 55.0
 
 
 @dataclass(frozen=True)
@@ -332,3 +337,121 @@ def wrapped_argv(decision: PrivilegeDecision, step: Step) -> Tuple[Tuple[str, ..
     if pairs:
         return decision.wrap + ("env",) + pairs + tuple(step.argv), {}
     return decision.wrap + tuple(step.argv), {}
+
+
+def no_sudo_requested(ctx: Optional["Context"] = None) -> bool:
+    """True when ``--no-sudo`` or ``AIUP_NO_SUDO=1`` disables upfront sudo auth."""
+    if ctx is not None:
+        return bool(getattr(ctx, "no_sudo", False)) or ctx.env.get("AIUP_NO_SUDO") == "1"
+    return os.environ.get("AIUP_NO_SUDO") == "1"
+
+
+def needs_sudo(step: Step, provider: "Provider", op: str, explicit: bool, ctx: "Context") -> bool:
+    """True when ``step`` is allowed to run and will invoke sudo directly or via a helper."""
+    if step.privilege not in ("sudo", "helper-sudo"):
+        return False
+    if ctx.os_name == "windows" or host.is_root():
+        return False
+    decision = decide(step, provider, op, explicit, ctx)
+    if not decision.allowed:
+        return False
+    return bool(decision.wrap and decision.wrap[0] == "sudo") or step.privilege == "helper-sudo"
+
+
+class SudoKeepalive:
+    """Authenticate sudo once upfront on a terminal and refresh the timestamp in the background.
+
+    Active only on POSIX when not root, interactive, not a dry run, not opted
+    out via ``--no-sudo`` / ``AIUP_NO_SUDO=1``, ``sudo`` is on PATH, and the
+    run needs sudo. Runs ``sudo -v`` inheriting the terminal so Touch ID or
+    password prompts show cleanly before progress or fleet output begins, then
+    refreshes ``sudo -n -v`` every 55 seconds on a daemon thread until exit.
+    A failed or skipped ``sudo -v`` never aborts the run.
+    """
+
+    def __init__(
+        self,
+        ctx: Optional["Context"] = None,
+        *,
+        needed: bool = True,
+        interactive: Optional[bool] = None,
+        dry_run: Optional[bool] = None,
+        no_sudo: Optional[bool] = None,
+        interval: float = SUDO_KEEPALIVE_INTERVAL,
+    ) -> None:
+        self._ctx = ctx
+        self._needed = bool(needed)
+        self._interactive = bool(ctx.interactive) if interactive is None and ctx is not None else bool(interactive)
+        self._dry_run = bool(ctx.dry_run) if dry_run is None and ctx is not None else bool(dry_run)
+        self._no_sudo = no_sudo_requested(ctx) if no_sudo is None else bool(no_sudo)
+        self._interval = max(1.0, float(interval))
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self.authenticated: bool = False
+        self.active: bool = False
+
+    def _eligible(self) -> Optional[str]:
+        if os.name == "nt":
+            return None
+        if self._ctx is not None and self._ctx.os_name == "windows":
+            return None
+        if host.is_root():
+            return None
+        if not self._needed or not self._interactive or self._dry_run or self._no_sudo:
+            return None
+        return shutil.which("sudo")
+
+    def __enter__(self) -> "SudoKeepalive":
+        sudo_path = self._eligible()
+        if not sudo_path:
+            return self
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
+        try:
+            done = subprocess.run([sudo_path, "-v"], check=False)
+        except OSError:
+            return self
+        if done.returncode != 0:
+            return self
+        self.authenticated = True
+        self.active = True
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._loop,
+            args=(sudo_path,),
+            name="aiup-sudo-keepalive",
+            daemon=True,
+        )
+        self._thread.start()
+        return self
+
+    def _loop(self, sudo_path: str) -> None:
+        while not self._stop.wait(self._interval):
+            try:
+                done = subprocess.run(
+                    [sudo_path, "-n", "-v"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return
+            if done.returncode != 0:
+                return
+
+    def stop(self) -> None:
+        """Stop the background keepalive thread cleanly."""
+        self._stop.set()
+        thread = self._thread
+        self._thread = None
+        self.active = False
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop()

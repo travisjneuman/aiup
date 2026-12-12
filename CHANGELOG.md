@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026.12.11-01
+
+- New: `aiup` and `aiup fleet` now ask for `sudo` once up front in a local terminal and keep it alive in the background, instead of pausing mid-run for a hidden password prompt. Pass `--no-sudo` (or set `AIUP_NO_SUDO=1`) to skip sudo and put off privileged updates cleanly.
+- Fixed (fleet): when a remote host drops SSH after connecting (for example during a Tailscale restart), `aiup fleet` no longer reports "could not connect over SSH". It waits and reconnects to check the finished run, streams remote output line by line without block buffering, and runs Tailscale updates last (including deferring local Tailscale until remote hosts finish).
+- Fixed (Linux): `aiup settings aur` now defaults to `trust` (with `auto` accepted as an alias and `review` still available), and `system:aur` is skipped when no foreign or outdated AUR packages are installed. `pacman` runs the official repository upgrade first so AUR helpers run `-Sua` without repeating the repo sync.
+- Fixed (Windows): Windows Update over SSH now runs through a temporary local `SYSTEM` Scheduled Task when `CreateUpdateInstaller` returns `0x80070005` (`E_ACCESSDENIED`), streams its log back, and removes the task and folder when done. Over SSH, `winget` leaves `Tailscale.Tailscale` for the final Tailscale step.
+- Fixed: version comparison now orders single-letter post-release patches (`3.8 < 3.8a < 3.8b`) above the base release and strips distro epochs and packaging revisions (`-1`, `-2`) when comparing versions across channels.
+- Fixed: bulk package lanes (`mise`, editor extensions) now verify real changes instead of reporting `unverified` or bad plural labels, unchanged tools covered by a system upgrade stay quiet unless `--show-unchanged` is set, partial system-upgrade failures no longer falsely defer already-current tools, `mas` checks `.app/Contents/Info.plist` when Spotlight lags, `hermes` uses a 3-minute idle timeout in non-interactive runs, `kimi` no longer triggers a phantom removal warning, benign `npm warn deprecated` lines no longer flag rows with `!`, and `pnpm` uses a single `.stamp` filename.
+
 ## 2026.11.28-05
 
 - Fixed (Linux): on Omarchy, `omarchy update -y` without a terminal no longer hangs on the orphaned-package question. aiup sets `OMARCHY_UPDATE_LOGGED=1` so Omarchy skips its own terminal recorder; orphaned packages are listed and nothing is removed. aiup's run log keeps the output. In a terminal nothing changes.

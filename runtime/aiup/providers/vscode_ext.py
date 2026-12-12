@@ -193,7 +193,8 @@ class VscodeExtensionsProvider(Provider):
         # so the row still shows and says why nothing runs.
         counted = [e for e in found if not e.auto_update_off] or found
         count = sum(len(_extensions(e.folder)) for e in counted)
-        return Installed("{} {}".format(count, self.bulk_label), counted[0].cli, "user", self.name)
+        unit = "extension" if count == 1 else "extensions"
+        return Installed("{} {}".format(count, unit), counted[0].cli, "user", self.name)
 
     def latest(self, ctx: "Context", target: Target, timeout: float) -> Latest:
         return Latest("", self.name, "each editor checks its extension versions while it updates them")

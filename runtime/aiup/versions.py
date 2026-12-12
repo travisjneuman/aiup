@@ -26,11 +26,18 @@ Part = Union[int, str]
 VersionKey = Tuple[List[int], Optional[List[Part]], List[int], Optional[List[int]]]
 
 _MAIN = re.compile(r"\d+(?:\.\d+)*")
+_LETTER_PATCH = re.compile(r"([A-Za-z])(?=$|[^0-9A-Za-z._~-]|[-_]\d+(?![0-9A-Za-z]))")
+_LETTER_PATCH_MARKER = "+patch"
 _TAG = re.compile(r"[-._~]?([A-Za-z][0-9A-Za-z._-]*)")
 _TAG_PARTS = re.compile(r"\d+|[A-Za-z]+")
 _REVISION = re.compile(r"[-_](\d+)")
 _DOTTED = re.compile(r"\d+(?:\.\d+)*")
 _NUMBERS = re.compile(r"\d+")
+_EPOCH = re.compile(r"^\d+:")
+_ISO_DATE = re.compile(r"v?\d{4}-\d{2}-\d{2}")
+_DISTRO_RELEASE = re.compile(r"(?<=.)-\d+[0-9A-Za-z.+~^]*$")
+_BREW_REVISION = re.compile(r"(?<=.)_\d+$")
+_PRERELEASE_AFTER_TILDE = re.compile(r"(?:dev|alpha|beta|rc|pre|preview|[abc]\d)", re.I)
 
 _CHANNEL_SCHEMES: Dict[str, str] = {
     "pacman": "pacman", "aur": "pacman", "apt": "dpkg", "dnf": "rpm", "zypper": "rpm",
@@ -39,6 +46,7 @@ _CHANNEL_SCHEMES: Dict[str, str] = {
 _TAG_RANK = {
     "dev": 0, "a": 1, "alpha": 1, "b": 2, "beta": 2,
     "c": 3, "rc": 3, "pre": 3, "preview": 3, "post": 5, "rev": 5,
+    _LETTER_PATCH_MARKER: 5,
 }
 _RELEASE_RANK = 4
 _UNKNOWN_TAG_RANK = 3
@@ -53,11 +61,17 @@ def version_key(value: object) -> Optional[VersionKey]:
         return None
     main = [int(part) for part in match.group().split(".")]
     rest = main_text[match.end():].split("+", 1)[0]
-    tag = _TAG.match(rest)
+    letter_patch = _LETTER_PATCH.match(rest)
+    tag = None if letter_patch else _TAG.match(rest)
     pre: Optional[List[Part]] = None
-    if tag:
+    if letter_patch:
+        pre = [_LETTER_PATCH_MARKER, letter_patch.group(1).lower()]
+        revision = _REVISION.match(rest[letter_patch.end():])
+    elif tag:
         pre = [int(p) if p.isdigit() else p.lower() for p in _TAG_PARTS.findall(tag.group(1))]
-    revision = None if tag else _REVISION.match(rest)
+        revision = None
+    else:
+        revision = _REVISION.match(rest)
     tail = [int(revision.group(1))] if revision else []
     build = [int(part) for part in suffix.split(".")] if _DOTTED.fullmatch(suffix) else None
     return main, pre, tail, build
@@ -152,6 +166,60 @@ def version_is_greater(a: str, b: str, scheme: str = "generic") -> bool:
     if result > 0:
         return True
     return scheme == "generic" and result == 0 and "," in a and "," in b and a != b
+
+
+def _strip_distro_tilde(text: str) -> str:
+    """Strip distro/snapshot ``~`` suffixes while keeping upstream pre-release tags like ``~rc1``."""
+    index = text.find("~")
+    while index > 0:
+        if not _PRERELEASE_AFTER_TILDE.match(text[index + 1:]):
+            return text[:index]
+        index = text.find("~", index + 1)
+    return text
+
+
+def upstream_version(value: str, channel: str = "") -> str:
+    """Normalize ``value`` for cross-channel comparison by stripping packaging suffixes.
+
+    Strips distro epochs (``1:``), distro packaging release suffixes (``-1``,
+    ``-2``, ``-1+deb13u4``, ``-1.fc41``), RPM ``^`` snapshot suffixes, ``+``
+    build/repack metadata, and non-prerelease ``~`` suffixes. For Homebrew,
+    strips ``,build`` and ``_rev`` revisions.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    ch = str(channel or "").strip().lower()
+    if not ch or scheme_for(ch) != "generic":
+        text = _EPOCH.sub("", text)
+        if not _ISO_DATE.fullmatch(text):
+            text = _DISTRO_RELEASE.sub("", text)
+        head, sep, _ = text.partition("+")
+        if sep and head:
+            text = head
+        head, sep, _ = text.partition("^")
+        if sep and head:
+            text = head
+        text = _strip_distro_tilde(text)
+    elif ch == "brew":
+        head, sep, _ = text.partition(",")
+        if sep and head:
+            text = head
+        text = _BREW_REVISION.sub("", text)
+    else:
+        head, sep, _ = text.partition("+")
+        if sep and head:
+            text = head
+    return text.strip()
+
+
+def upstream_version_is_greater(a: str, b: str, a_channel: str = "", b_channel: str = "") -> bool:
+    """True when ``a`` is newer than ``b`` in generic upstream order across channels."""
+    ua = upstream_version(a, a_channel)
+    ub = upstream_version(b, b_channel)
+    if not ua or not ub:
+        return False
+    return _generic_cmp(ua, ub) > 0
 
 
 # ----- epoch:version-release (pacman, rpm) ----------------------------------------------

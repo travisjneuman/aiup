@@ -2,4 +2,4 @@
 
 from __future__ import annotations
 
-AIUP_VERSION = "2026.11.28-05"
+AIUP_VERSION = "2026.12.11-01"
