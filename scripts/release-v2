@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Build, sign (Ed25519), and publish aiup v2 multi-arch release binaries locally.
+# Zero GitHub Actions: builds on the local host (plus an optional Windows SSH
+# build host via AIUP_WINDOWS_BUILD_HOST / AIUP_WINDOWS_BUILD_DIR).
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+VERSION="$(awk -F': ' '/^# aiup-runtime-version: /{print $2; exit}' macos/catalog/manifest.tsv)"
+if [ -z "$VERSION" ]; then
+  echo "release-v2: could not read aiup-runtime-version from macos/catalog/manifest.tsv" >&2
+  exit 1
+fi
+
+KEY_PATH="${AIUP_SIGNING_KEY:-$HOME/.local/share/aiup-release/ed25519.pem}"
+DIST_DIR="$ROOT/dist/$VERSION"
+PUBLISH=0
+SKIP_BUILD=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --publish) PUBLISH=1 ;;
+    --skip-build) SKIP_BUILD=1 ;;
+    *)
+      echo "usage: scripts/release-v2 [--publish] [--skip-build]" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+mkdir -p "$DIST_DIR"
+
+pack_unix() {
+  local target="$1"
+  local bin="$ROOT/target/$target/release/aiup"
+  if [ ! -f "$bin" ]; then
+    echo "release-v2: missing built binary $bin" >&2
+    exit 1
+  fi
+  local archive="$DIST_DIR/aiup-${target}.tar.gz"
+  COPYFILE_DISABLE=1 tar -czf "$archive" -C "$(dirname "$bin")" aiup
+  echo "packed $(basename "$archive") ($(du -h "$archive" | awk '{print $1}'))"
+}
+
+if [ "$SKIP_BUILD" -eq 0 ]; then
+  echo "Building aiup $VERSION for aarch64-apple-darwin..."
+  cargo build --release --target aarch64-apple-darwin
+  pack_unix aarch64-apple-darwin
+
+  echo "Building aiup $VERSION for x86_64-apple-darwin..."
+  cargo build --release --target x86_64-apple-darwin
+  pack_unix x86_64-apple-darwin
+
+  if command -v cargo-zigbuild >/dev/null 2>&1 && command -v zig >/dev/null 2>&1; then
+    echo "Building aiup $VERSION for x86_64-unknown-linux-gnu (glibc 2.31)..."
+    cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.31
+    pack_unix x86_64-unknown-linux-gnu
+
+    echo "Building aiup $VERSION for aarch64-unknown-linux-gnu (glibc 2.31)..."
+    cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31
+    pack_unix aarch64-unknown-linux-gnu
+  else
+    echo "release-v2: zig / cargo-zigbuild not found; skipping Linux cross-builds" >&2
+  fi
+
+  if [ -n "${AIUP_WINDOWS_BUILD_HOST:-}" ] && [ -n "${AIUP_WINDOWS_BUILD_DIR:-}" ]; then
+    echo "Building aiup $VERSION for x86_64-pc-windows-msvc on remote Windows build host..."
+    ssh -o BatchMode=yes "$AIUP_WINDOWS_BUILD_HOST" \
+      "powershell -NoProfile -Command \"Set-Location '$AIUP_WINDOWS_BUILD_DIR'; cargo build --release; Compress-Archive -Path 'target\\release\\aiup.exe' -DestinationPath 'target\\release\\aiup-x86_64-pc-windows-msvc.zip' -Force\""
+    scp -q "${AIUP_WINDOWS_BUILD_HOST}:${AIUP_WINDOWS_BUILD_DIR}/target/release/aiup-x86_64-pc-windows-msvc.zip" \
+      "$DIST_DIR/aiup-x86_64-pc-windows-msvc.zip"
+    echo "packed aiup-x86_64-pc-windows-msvc.zip ($(du -h "$DIST_DIR/aiup-x86_64-pc-windows-msvc.zip" | awk '{print $1}'))"
+  fi
+fi
+
+printf '{"version":"%s"}\n' "$VERSION" > "$DIST_DIR/release-v2.json"
+
+(
+  cd "$DIST_DIR"
+  rm -f SHA256SUMS SHA256SUMS.sig
+  files=(release-v2.json)
+  for f in aiup-*.tar.gz aiup-*.zip; do
+    [ -f "$f" ] && files+=("$f")
+  done
+  shasum -a 256 "${files[@]}" > SHA256SUMS
+  if [ -f "$KEY_PATH" ]; then
+    openssl pkeyutl -sign -inkey "$KEY_PATH" -rawin -in SHA256SUMS -out SHA256SUMS.sig
+    PUB_TMP="$DIST_DIR/.verify-pub.pem"
+    trap 'rm -f "$PUB_TMP"' EXIT
+    openssl pkey -in "$KEY_PATH" -pubout -out "$PUB_TMP" 2>/dev/null
+    openssl pkeyutl -verify -pubin -inkey "$PUB_TMP" -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig >/dev/null
+    rm -f "$PUB_TMP"
+    echo "signed and verified SHA256SUMS.sig"
+  else
+    echo "release-v2: signing key not found at $KEY_PATH" >&2
+    exit 1
+  fi
+)
+
+if [ "$PUBLISH" -eq 1 ]; then
+  TAG="v${VERSION}"
+  assets=("$DIST_DIR/release-v2.json" "$DIST_DIR/SHA256SUMS" "$DIST_DIR/SHA256SUMS.sig")
+  for f in "$DIST_DIR"/aiup-*.tar.gz "$DIST_DIR"/aiup-*.zip; do
+    [ -f "$f" ] && assets+=("$f")
+  done
+  if gh release view "$TAG" >/dev/null 2>&1; then
+    gh release upload "$TAG" --clobber "${assets[@]}"
+  else
+    gh release create "$TAG" "${assets[@]}" \
+      --title "aiup $VERSION" \
+      --notes "Native Rust aiup v2 release $VERSION. Signed with Ed25519."
+  fi
+  echo "Published GitHub Release $TAG"
+fi

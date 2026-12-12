@@ -1,0 +1,64 @@
+[package]
+name = "aiup"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+build = "build.rs"
+
+[[bin]]
+name = "aiup"
+path = "src/main.rs"
+
+[lib]
+name = "aiup"
+path = "src/lib.rs"
+
+[dependencies]
+clap = { version = "4.5", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
+tokio = { version = "1.43", default-features = false, features = ["rt-multi-thread", "macros", "process", "time", "sync", "io-util", "signal", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["http2", "gzip", "json", "stream", "rustls-tls-webpki-roots-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
+crossterm = { version = "0.28", default-features = false, features = ["bracketed-paste", "events", "windows"] }
+nucleo-matcher = "0.3"
+regex-lite = "0.1"
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+tar = { version = "0.4", default-features = false }
+sha2 = "0.10"
+ed25519-dalek = { version = "2.1", default-features = false, features = ["fast"] }
+getrandom = "0.2"
+walkdir = "2.5"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+zip = { version = "2.2", default-features = false, features = ["deflate-flate2"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+sha2 = "0.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+overflow-checks = false

@@ -1,0 +1,572 @@
+//! Windows platform operations: elevation checks, process liveness, Win32 Job
+//! Objects, Toolhelp32 process enumeration, Recycle Bin, URL opening, HKCU
+//! PATH updates with `WM_SETTINGCHANGE`, PowerShell `-EncodedCommand` encoding,
+//! and Uninstall registry scanning.
+
+#![cfg(windows)]
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::{Error, ErrorKind};
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+};
+use windows_sys::Win32::UI::Shell::{
+    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
+    SHFileOperationW, ShellExecuteW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_SHOWNORMAL, SendMessageTimeoutW, WM_SETTINGCHANGE,
+};
+use winreg::enums::{
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, KEY_WRITE,
+    RegType,
+};
+use winreg::{RegKey, RegValue};
+
+use crate::error::Result;
+
+const STILL_ACTIVE: u32 = 259;
+const UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+
+/// Returns true if the current process has an elevated administrator token.
+pub fn is_elevated() -> bool {
+    // SAFETY: Queries the current process token for `TokenElevation` and closes the token handle.
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut returned_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast::<core::ffi::c_void>(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned_len,
+        );
+        let _ = CloseHandle(token);
+        ok != 0 && elevation.TokenIsElevated != 0
+    }
+}
+
+/// Returns true if `pid` refers to a running Windows process.
+pub fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: Opens a limited-query handle to `pid`, reads exit code, and closes the handle.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        let _ = CloseHandle(handle);
+        if ok == 0 {
+            return true;
+        }
+        exit_code == STILL_ACTIVE
+    }
+}
+
+/// RAII wrapper around a Win32 Job Object configured with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Dropping this guard closes the job
+/// handle and terminates all processes in the job tree.
+pub struct JobGuard(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: Win32 Job Object handles are process-global kernel handles that can
+// be transferred across threads and terminated/closed from any thread.
+unsafe impl Send for JobGuard {}
+// SAFETY: Win32 Job Object handles are safe to reference across threads.
+unsafe impl Sync for JobGuard {}
+
+impl JobGuard {
+    /// Immediately terminates every process assigned to this job object.
+    pub fn terminate(&self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is a valid Job Object handle owned by this guard.
+            unsafe {
+                let _ = TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is owned exclusively by this guard and closed once.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Creates a Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and
+/// assigns process `pid` to it.
+pub fn attach_job_object(pid: u32) -> Option<JobGuard> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: Creates an anonymous job object, configures extended limits, and
+    // assigns `pid`. All handles are closed on error paths.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+
+        let set_ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<core::ffi::c_void>(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if set_ok == 0 {
+            let _ = CloseHandle(job);
+            return None;
+        }
+
+        let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+        if proc_handle.is_null() {
+            let _ = CloseHandle(job);
+            return None;
+        }
+
+        let assigned = AssignProcessToJobObject(job, proc_handle);
+        let _ = CloseHandle(proc_handle);
+        if assigned == 0 {
+            // Clear kill-on-close before closing a job that failed assignment.
+            info.BasicLimitInformation.LimitFlags = 0;
+            let _ = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<core::ffi::c_void>(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            let _ = CloseHandle(job);
+            return None;
+        }
+
+        Some(JobGuard(job))
+    }
+}
+
+/// Enumerates running Windows process executable names via Toolhelp32 snapshot.
+pub fn running_process_names() -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+
+    // SAFETY: Creates a process snapshot, iterates `PROCESSENTRY32W`, and closes the snapshot.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return out;
+        }
+
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+        let mut ok = Process32FirstW(snap, &mut entry);
+        while ok != 0 {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if !name.is_empty() && seen.insert(name.to_ascii_lowercase()) {
+                out.push(name);
+            }
+            ok = Process32NextW(snap, &mut entry);
+        }
+
+        let _ = CloseHandle(snap);
+    }
+
+    out
+}
+
+/// Moves `path` to the Windows Recycle Bin using `SHFileOperationW` with
+/// `FO_DELETE` + `FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT`.
+pub fn move_to_trash(path: &Path) -> Result<()> {
+    if path.as_os_str().encode_wide().any(|unit| unit == 0) {
+        return Err(Error::new(ErrorKind::InvalidInput, "path contains a NUL character").into());
+    }
+    let abs = std::path::absolute(path)?;
+    let _ = fs::symlink_metadata(&abs)?;
+
+    if is_protected_windows_path(&abs) {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "refusing to move protected path to Recycle Bin: {}",
+                abs.display()
+            ),
+        )
+        .into());
+    }
+
+    // The shell API expects a standard drive path and a double-NUL-terminated list.
+    const BACKSLASH: u16 = b'\\' as u16;
+    const VERBATIM_PREFIX: [u16; 4] = [BACKSLASH, BACKSLASH, b'?' as u16, BACKSLASH];
+    let mut wide: Vec<u16> = abs
+        .as_os_str()
+        .encode_wide()
+        .map(|unit| if unit == b'/' as u16 { BACKSLASH } else { unit })
+        .collect();
+    if wide.starts_with(&VERBATIM_PREFIX) {
+        if let Some(&[drive, colon, separator]) = wide.get(4..7) {
+            if u8::try_from(drive).is_ok_and(|drive| drive.is_ascii_alphabetic())
+                && colon == b':' as u16
+                && separator == BACKSLASH
+            {
+                // Stripping the prefix could change the meaning of these components.
+                if wide[7..].split(|&unit| unit == BACKSLASH).any(|part| {
+                    part.last()
+                        .is_some_and(|&unit| unit == b'.' as u16 || unit == b' ' as u16)
+                }) {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "verbatim path contains a component ending in a dot or space",
+                    )
+                    .into());
+                }
+                drop(wide.drain(..4));
+            }
+        }
+    }
+    wide.push(0);
+    wide.push(0);
+
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: std::ptr::null_mut(),
+        wFunc: FO_DELETE,
+        pFrom: wide.as_ptr(),
+        pTo: std::ptr::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16,
+        fAnyOperationsAborted: 0,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: std::ptr::null(),
+    };
+
+    // SAFETY: `wide` holds a double-NUL-terminated path and stays alive across the call.
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc != 0 || op.fAnyOperationsAborted != 0 {
+        return Err(Error::new(
+            ErrorKind::Other,
+            format!(
+                "SHFileOperationW failed to move {} to Recycle Bin (code {})",
+                abs.display(),
+                rc
+            ),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Opens an `http://` or `https://` URL using `ShellExecuteW`.
+pub fn open_url(url: &str) -> Result<()> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "refusing to open non-http(s) URL",
+        )
+        .into());
+    }
+
+    if url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "refusing to open URL containing whitespace or control characters",
+        )
+        .into());
+    }
+
+    let verb = to_wide_nul("open");
+    let target = to_wide_nul(url);
+
+    // SAFETY: NUL-terminated UTF-16 strings remain alive for the duration of `ShellExecuteW`.
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = res as isize;
+    if code > 32 {
+        return Ok(());
+    }
+
+    Err(Error::other(format!("ShellExecuteW failed to open URL (code {code})")).into())
+}
+
+/// Updates `HKCU\Environment` `Path` via `winreg` and broadcasts
+/// `WM_SETTINGCHANGE` (`"Environment"`) via `SendMessageTimeoutW`.
+pub fn setup_path(dirs: &[PathBuf]) -> Result<Vec<String>> {
+    if dirs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let env_key = hkcu.open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)?;
+
+    let (current_raw, was_expand_sz) = match env_key.get_raw_value("Path") {
+        Ok(raw) => {
+            let expand = raw.vtype == RegType::REG_EXPAND_SZ;
+            let text = env_key.get_value::<String, _>("Path").unwrap_or_default();
+            (text, expand)
+        }
+        Err(_) => (String::new(), false),
+    };
+
+    let mut entries: Vec<String> = current_raw
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+
+    let mut seen: HashSet<String> = entries
+        .iter()
+        .map(|e| normalize_win_path_key(e))
+        .collect();
+
+    let mut changed = false;
+    for dir in dirs {
+        let s = dir.to_string_lossy().trim().to_string();
+        if s.is_empty() {
+            continue;
+        }
+        let key = normalize_win_path_key(&s);
+        if seen.insert(key) {
+            entries.push(s);
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return Ok(Vec::new());
+    }
+
+    let updated_value = entries.join(";");
+    if was_expand_sz || updated_value.contains('%') {
+        let mut bytes: Vec<u8> = Vec::with_capacity((updated_value.len() + 1) * 2);
+        for unit in updated_value.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        let reg_val = RegValue {
+            bytes,
+            vtype: RegType::REG_EXPAND_SZ,
+        };
+        env_key.set_raw_value("Path", &reg_val)?;
+    } else {
+        env_key.set_value("Path", &updated_value)?;
+    }
+
+    let param = to_wide_nul("Environment");
+    let mut result: usize = 0;
+    // SAFETY: Broadcasts `WM_SETTINGCHANGE` with a NUL-terminated UTF-16 `"Environment"` string.
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            param.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            5000,
+            &mut result,
+        );
+    }
+
+    Ok(vec![r"HKCU\Environment\Path".to_string()])
+}
+
+/// Encodes a PowerShell script as UTF-16LE Base64 suitable for `-EncodedCommand`.
+pub fn encode_powershell_command(script: &str) -> String {
+    let mut utf16le = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
+    base64_encode(&utf16le)
+}
+
+/// Reads `(DisplayName, DisplayVersion, InstallLocation)` entries from `HKCU`
+/// and `HKLM` (64-bit and 32-bit WOW64 views) Uninstall registry keys.
+pub fn read_uninstall_entries() -> Vec<(String, String, String)> {
+    let views = [
+        (HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_64KEY),
+        (HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_32KEY),
+        (HKEY_CURRENT_USER, KEY_READ),
+    ];
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    for (hive, flags) in views {
+        let root = RegKey::predef(hive);
+        let Ok(uninstall) = root.open_subkey_with_flags(UNINSTALL_SUBKEY, flags) else {
+            continue;
+        };
+        for sub_name in uninstall.enum_keys().flatten().take(5000) {
+            let Ok(sub) = uninstall.open_subkey_with_flags(&sub_name, flags) else {
+                continue;
+            };
+            let display_name = read_reg_string(&sub, "DisplayName");
+            if display_name.is_empty() {
+                continue;
+            }
+            if read_reg_dword(&sub, "SystemComponent").is_some_and(|v| v != 0) {
+                continue;
+            }
+            if !read_reg_string(&sub, "ParentKeyName").is_empty()
+                || !read_reg_string(&sub, "ReleaseType").is_empty()
+            {
+                continue;
+            }
+            let display_version = read_reg_string(&sub, "DisplayVersion");
+            let install_location = read_reg_string(&sub, "InstallLocation")
+                .trim_matches('"')
+                .trim()
+                .to_string();
+
+            let dedup_key = (
+                display_name.to_ascii_lowercase(),
+                display_version.to_ascii_lowercase(),
+                normalize_win_path_key(&install_location),
+            );
+            if seen.insert(dedup_key) {
+                out.push((display_name, display_version, install_location));
+            }
+        }
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    let mut out: Vec<u16> = s.encode_utf16().collect();
+    out.push(0);
+    out
+}
+
+fn normalize_win_path_key(s: &str) -> String {
+    let normalized = s.trim().replace('/', "\\").to_ascii_lowercase();
+    if let Some(unc_path) = normalized.strip_prefix(r"\\?\unc\") {
+        return format!(r"\\{}", unc_path.trim_end_matches('\\'));
+    }
+    normalized
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&normalized)
+        .trim_end_matches('\\')
+        .to_owned()
+}
+
+fn is_protected_windows_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let norm = normalize_win_path_key(&s);
+    // Drive root like "c:"
+    if norm.len() == 2 && norm.as_bytes()[1] == b':' {
+        return true;
+    }
+    for var in [
+        "USERPROFILE",
+        "SystemRoot",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            let vnorm = normalize_win_path_key(&val);
+            if !vnorm.is_empty()
+                && (norm == vnorm || vnorm.starts_with(&format!("{norm}\\")))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn read_reg_string(key: &RegKey, name: &str) -> String {
+    key.get_value::<String, _>(name)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn read_reg_dword(key: &RegKey, name: &str) -> Option<u32> {
+    key.get_value::<u32, _>(name).ok()
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut chunks = input.chunks_exact(3);
+    for chunk in &mut chunks {
+        let b0 = chunk[0];
+        let b1 = chunk[1];
+        let b2 = chunk[2];
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+        out.push(TABLE[(b2 & 0x3F) as usize] as char);
+    }
+    let rem = chunks.remainder();
+    match rem.len() {
+        1 => {
+            let b0 = rem[0];
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[((b0 & 0x03) << 4) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let b0 = rem[0];
+            let b1 = rem[1];
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            out.push(TABLE[((b1 & 0x0F) << 2) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}

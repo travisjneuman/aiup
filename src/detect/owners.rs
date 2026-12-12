@@ -1,0 +1,578 @@
+//! Resolves ownership from installation records, executable paths, and catalog identities.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::catalog::Catalog;
+use crate::engine::channels::entry_targets;
+use crate::model::{CatalogEntry, PackageRecord, PlatformKind};
+use crate::platform;
+use crate::providers::OWNER_ORDER;
+
+use super::scan::{Commands, DesktopApp, Executable, Sources};
+use super::{InventoryItem, PathShadow};
+
+const UNMANAGED: &str = "unmanaged";
+
+fn owner_rank(owner: &str) -> usize {
+    OWNER_ORDER.iter().position(|&manager| manager == owner)
+        .unwrap_or(if owner == UNMANAGED { OWNER_ORDER.len() + 1 } else { OWNER_ORDER.len() })
+}
+
+pub(super) fn path_key(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let path = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        if let Some(unc) = path.strip_prefix(r"\\?\unc\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        PathBuf::from(path.strip_prefix(r"\\?\").unwrap_or(&path))
+    }
+    #[cfg(not(windows))]
+    path.to_path_buf()
+}
+
+pub(super) fn command_key(command: &str) -> String {
+    #[cfg(windows)]
+    {
+        let command = command.to_ascii_lowercase();
+        let Some((stem, ext)) = command.rsplit_once('.') else { return command; };
+        let pathext = std::env::var("PATHEXT").unwrap_or_default();
+        let mut extensions = pathext.split(';').map(str::trim)
+            .filter_map(|part| part.strip_prefix('.')).filter(|part| !part.is_empty())
+            .peekable();
+        let recognized = if extensions.peek().is_none() {
+            matches!(ext, "exe" | "com" | "cmd" | "bat")
+        } else {
+            extensions.any(|part| part.eq_ignore_ascii_case(ext))
+        };
+        if recognized { stem.to_owned() } else { command }
+    }
+    #[cfg(not(windows))]
+    command.to_owned()
+}
+
+fn name_key(name: &str) -> String {
+    name.chars().filter(|ch| ch.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+fn package_key(owner: &str, name: &str) -> String {
+    let name = match owner {
+        "apt" => name.split(':').next().unwrap_or(name),
+        "scoop" | "pacman" | "aur" => name.rsplit('/').next().unwrap_or(name),
+        "flatpak" => name.strip_prefix("app/").unwrap_or(name).split('/').next().unwrap_or(name),
+        "snap" => name.split_whitespace().next().unwrap_or(name),
+        "nix" => name.split_once('#').map_or(name, |(_, attr)| attr),
+        "brew" => name.strip_prefix("homebrew/core/").unwrap_or(name),
+        "brew-cask" => name.strip_prefix("homebrew/cask/").unwrap_or(name),
+        _ => name,
+    };
+    name.to_ascii_lowercase()
+}
+
+fn same_owner(a: &str, b: &str) -> bool {
+    owner_family(a) == owner_family(b)
+}
+
+fn owner_family(owner: &str) -> &str {
+    if owner == "aur" { "pacman" } else { owner }
+}
+
+fn catalog_commands(entry: &CatalogEntry) -> impl Iterator<Item = &str> {
+    entry.commands.iter().map(String::as_str)
+        .chain(entry.commands.is_empty().then_some(entry.id.as_str()))
+}
+
+type IdentityIndex<K> = HashMap<K, Option<usize>>;
+
+fn index_identity<K: Eq + std::hash::Hash>(index: &mut IdentityIndex<K>, key: K, id: usize) {
+    index.entry(key).and_modify(|entry| {
+        if *entry != Some(id) {
+            *entry = None;
+        }
+    }).or_insert(Some(id));
+}
+
+struct CatalogClaims<'a> {
+    entries: &'a [CatalogEntry],
+    packages: IdentityIndex<(String, String)>,
+    commands: IdentityIndex<String>,
+    apps: IdentityIndex<String>,
+}
+
+impl<'a> CatalogClaims<'a> {
+    fn new(catalog: &'a Catalog, platform: PlatformKind) -> Self {
+        let mut index = Self {
+            entries: &catalog.entries, packages: HashMap::new(),
+            commands: HashMap::new(), apps: HashMap::new(),
+        };
+        for (id, entry) in catalog.entries.iter().enumerate() {
+            let targets = entry_targets(entry, platform);
+            if targets.is_empty() {
+                continue;
+            }
+            for target in targets {
+                let spec = package_key(&target.channel, &target.spec);
+                let key = (target.channel, spec);
+                index_identity(&mut index.packages, key, id);
+            }
+            for command in catalog_commands(entry) {
+                index_identity(&mut index.commands, command_key(command), id);
+            }
+            let label = entry.label.split(':').next().unwrap_or(&entry.label);
+            for name in [entry.id.as_str(), label].into_iter().chain(entry.aliases.iter().map(String::as_str)) {
+                index_identity(&mut index.apps, name_key(name), id);
+            }
+            if platform == PlatformKind::MacOs && matches!(entry.kind.as_str(), "app" | "brew-cask") {
+                if let Some(stem) = Path::new(&entry.macos_package).file_stem().and_then(|stem| stem.to_str()) {
+                    index_identity(&mut index.apps, name_key(stem), id);
+                }
+            }
+        }
+        index
+    }
+
+    fn package(&self, package: &PackageRecord) -> Option<usize> {
+        let name = package_key(&package.manager, &package.name);
+        let key = (package.manager.clone(), name.clone());
+        self.packages.get(&key).copied().flatten()
+            .or_else(|| {
+                let other = match package.manager.as_str() {
+                    "pacman" => "aur",
+                    "aur" => "pacman",
+                    _ => return None,
+                };
+                self.packages.get(&(other.to_owned(), name)).copied().flatten()
+            })
+            .or_else(|| {
+                let mut matches = package.commands.iter()
+                    .filter_map(|cmd| self.commands.get(&command_key(cmd)).copied().flatten());
+                let first = matches.next()?;
+                matches.all(|id| id == first).then_some(first)
+            })
+    }
+
+    fn app(&self, app: &DesktopApp) -> Option<usize> {
+        [app.identity.as_str(), app.name.as_str()]
+            .into_iter()
+            .chain(app.path.as_deref().and_then(Path::file_stem).and_then(|stem| stem.to_str()))
+            .find_map(|name| self.apps.get(&name_key(name)).copied().flatten())
+    }
+}
+
+struct PackageClaims<'a> {
+    by_path: HashMap<PathBuf, Vec<&'a PackageRecord>>,
+    by_command: HashMap<String, Vec<&'a PackageRecord>>,
+    app_names: HashMap<String, Vec<&'a PackageRecord>>,
+    by_catalog_owner: HashMap<usize, HashMap<&'a str, Vec<&'a PackageRecord>>>,
+}
+
+impl<'a> PackageClaims<'a> {
+    fn new(packages: &'a [PackageRecord], catalog: &CatalogClaims<'_>) -> Self {
+        let mut index = Self {
+            by_path: HashMap::new(), by_command: HashMap::new(), app_names: HashMap::new(),
+            by_catalog_owner: HashMap::new(),
+        };
+        for record in packages {
+            if let Some(path) = record.path.as_deref().filter(|path| path.is_absolute()) {
+                let raw_key = path_key(path);
+                if let Ok(resolved) = fs::canonicalize(path) {
+                    let resolved = path_key(&resolved);
+                    if resolved != raw_key {
+                        index.by_path.entry(resolved).or_default().push(record);
+                    }
+                }
+                index.by_path.entry(raw_key).or_default().push(record);
+            }
+            for command in &record.commands {
+                index.by_command.entry(command_key(command)).or_default().push(record);
+            }
+            index.app_names.entry(name_key(&record.name)).or_default().push(record);
+            if record.manager == "mas" && !record.description.is_empty() {
+                index.app_names.entry(name_key(&record.description)).or_default().push(record);
+            }
+            if record.manager == "winget" {
+                if let Some((_, name)) = record.name.split_once('.') {
+                    index.app_names.entry(name_key(name)).or_default().push(record);
+                }
+            }
+            if record.path.is_none() {
+                if let Some(id) = catalog.package(record) {
+                    index.by_catalog_owner.entry(id).or_default()
+                        .entry(owner_family(&record.manager)).or_default().push(record);
+                }
+            }
+        }
+        index
+    }
+
+    fn at_path(&self, path: &Path, exact: bool, command: Option<&str>) -> Option<&'a PackageRecord> {
+        let key = path_key(path);
+        let mut ancestors = key.ancestors();
+        let path_records = ancestors.next().and_then(|p| self.by_path.get(p));
+        if let Some(records) = path_records {
+            if let Some(record) = best_package(records.iter().copied()) {
+                return Some(record);
+            }
+        }
+        if exact {
+            return None;
+        }
+        // A shared prefix only identifies a package if the package also declares the command.
+        ancestors.filter_map(|p| self.by_path.get(p).map(|records| (p, records))).find_map(|(path, records)| {
+            best_package(records.iter().copied().filter(|record| {
+                command.is_some_and(|cmd| record.commands.iter().any(|name| command_key(name) == cmd))
+                    || is_brew_install_path(path, &record.manager)
+            }))
+        })
+    }
+
+    fn command(&self, cmd: &str, owner: &str) -> Option<&'a PackageRecord> {
+        let records = self.by_command.get(cmd)?;
+        best_package(records.iter().copied().filter(|record| same_owner(&record.manager, owner)))
+    }
+
+    fn catalog_command(&self, id: usize, owner: &str) -> Option<&'a PackageRecord> {
+        let records = self.by_catalog_owner.get(&id)?.get(owner_family(owner))?;
+        best_package(records.iter().copied())
+    }
+
+    fn executable(
+        &self,
+        copy: &Executable,
+        command: &str,
+        catalog_id: Option<usize>,
+        guessed: &'static str,
+    ) -> (&'a str, Option<&'a PackageRecord>) {
+        let package = self.at_path(&copy.path, false, Some(command))
+            .or_else(|| self.at_path(&copy.resolved, false, Some(command)))
+            .or_else(|| self.command(command, guessed))
+            .or_else(|| catalog_id.and_then(|id| self.catalog_command(id, guessed)));
+        let owner = package.map(|record| record.manager.as_str()).unwrap_or(guessed);
+        (owner, package)
+    }
+
+    fn app(&self, app: &DesktopApp, platform: PlatformKind) -> Option<&'a PackageRecord> {
+        let path = app.path.as_deref();
+        let exact = path.and_then(|p| self.at_path(p, true, None).or_else(|| {
+            self.at_path(&fs::canonicalize(p).ok()?, true, None)
+        }));
+        if exact.is_some() {
+            return exact;
+        }
+        let names = [app.identity.as_str(), app.name.as_str()].into_iter()
+            .chain(path.and_then(Path::file_stem).and_then(|stem| stem.to_str()));
+        for name in names {
+            let Some(records) = self.app_names.get(&name_key(name)) else { continue; };
+            let mut records = records.iter().copied().filter(|record| {
+                if let Some(owner) = app.owner {
+                    return record.manager == owner;
+                }
+                match platform {
+                    PlatformKind::MacOs if record.manager == "brew-cask" => {
+                        path.is_some_and(|path| path.starts_with("/Applications"))
+                            && record.path.as_ref().is_none_or(|p| p.extension().is_none_or(|ext| ext != "app"))
+                    }
+                    PlatformKind::Windows => {
+                        matches!(record.manager.as_str(), "winget" | "scoop" | "choco" | "appx")
+                            && (path.is_none() || record.path.is_none())
+                            && (app.version.is_empty() || record.version.is_empty() || app.version == record.version)
+                    }
+                    _ => false,
+                }
+            });
+            if let Some(first) = records.next() {
+                if records.all(|record| record.manager == first.manager && record.name == first.name) {
+                    return Some(first);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn is_brew_install_path(path: &Path, owner: &str) -> bool {
+    let name = match owner {
+        "brew" => "/Cellar/",
+        "brew-cask" => "/Caskroom/",
+        _ => return false,
+    };
+    path.to_string_lossy().split_once(name).is_some_and(|(_, tail)| tail.contains('/'))
+}
+
+fn best_package<'a>(records: impl Iterator<Item = &'a PackageRecord>) -> Option<&'a PackageRecord> {
+    records.min_by_key(|record| (owner_rank(&record.manager), !record.explicit, record.name.as_str()))
+}
+
+pub(super) fn linux_system_manager() -> Option<&'static str> {
+    [
+        ("/var/lib/pacman/local", "pacman"), ("/var/lib/dpkg/status", "apt"),
+        ("/etc/zypp", "zypper"), ("/usr/lib/sysimage/rpm", "dnf"), ("/var/lib/rpm", "dnf"),
+    ].into_iter().find_map(|(path, owner)| Path::new(path).exists().then_some(owner))
+}
+
+struct OwnerPaths<'a> {
+    sources: &'a Sources,
+    system: Option<&'static str>,
+}
+
+impl OwnerPaths<'_> {
+    fn guess(&self, cmd: &str, path: &Path) -> Option<&'static str> {
+        let key = path_key(path);
+        let matches_dir = |dir: Option<&Path>| dir.is_some_and(|p| key.starts_with(path_key(p)));
+        let normalized = key.to_string_lossy().replace('\\', "/");
+        let path_str = normalized.as_str();
+        let cargo_name = || if matches!(cmd, "rustup" | "cargo" | "rustc" | "rustdoc" | "rustfmt"
+            | "cargo-clippy" | "clippy-driver" | "cargo-fmt" | "rust-analyzer" | "rust-gdb" | "rust-lldb") {
+            "rustup"
+        } else {
+            "cargo"
+        };
+        let owner = if path_str.contains("/Caskroom/") {
+            "brew-cask"
+        } else if path_str.contains("/Cellar/") || path_str.starts_with("/opt/homebrew/")
+            || path_str.contains("/.linuxbrew/") {
+            "brew"
+        } else if path_str.starts_with("/nix/store/") || path_str.contains("/.nix-profile/") {
+            "nix"
+        } else if path_str.contains("/flatpak/") {
+            "flatpak"
+        } else if path_str.starts_with("/snap/") || path_str.starts_with("/var/lib/snapd/snap/") {
+            "snap"
+        } else if path_str.contains("/winget/") || path_str.contains("/microsoft/windowsapps/") {
+            "winget"
+        } else if path_str.contains("/scoop/") {
+            "scoop"
+        } else if path_str.contains("/chocolatey/") {
+            "choco"
+        } else if path_str.contains("/mise/") || path_str.contains("/.mise/") {
+            "mise"
+        } else if path_str.contains("/uv/tools/")
+            || (matches!(cmd, "uv" | "uvx") && path_str.contains("/.local/bin/"))
+        {
+            "uv"
+        } else if path_str.contains("/pipx/") || path_str.contains("/.local/pipx/") {
+            "pipx"
+        } else if matches_dir(self.sources.pnpm_home.as_deref()) || path_str.contains("/pnpm/")
+            || path_str.contains("/node_modules/.pnpm/") {
+            "pnpm"
+        } else if path_str.contains("/.bun/") || path_str.contains("/bun/install/global/") {
+            "bun"
+        } else if matches_dir(Some(&self.sources.npm_bin)) || path_str.contains("/node_modules/")
+            || path_str.contains("/appdata/roaming/npm/") {
+            "npm"
+        } else if path_str.contains("/.rustup/") {
+            "rustup"
+        } else if matches_dir(self.sources.cargo_bin.as_deref()) || path_str.contains("/.cargo/bin/") {
+            cargo_name()
+        } else if matches_dir(self.sources.go_bin.as_deref()) || path_str.contains("/go/bin/") {
+            "go"
+        } else if path_str.contains("/.gem/") || path_str.contains("/gems/") {
+            "gem"
+        } else if ["/.opencode/bin/", "/.deno/bin/", "/.local/share/claude/versions/", "/.hermes/"]
+            .iter().any(|prefix| path_str.contains(prefix)) {
+            "vendor"
+        } else {
+            return None;
+        };
+        Some(owner)
+    }
+
+    fn owner(&self, cmd: &str, executable: &Executable) -> &'static str {
+        // Snap and Flatpak launchers can resolve to shared executable stubs.
+        let launcher = self.guess(cmd, &executable.path);
+        launcher.filter(|owner| matches!(*owner, "snap" | "flatpak"))
+            .or_else(|| self.guess(cmd, &executable.resolved))
+            .or(launcher)
+            .or_else(|| {
+                ["/bin", "/sbin", "/usr/bin", "/usr/sbin"].iter()
+                    .any(|dir| executable.path.parent() == Some(Path::new(dir)))
+                    .then_some(self.system).flatten()
+            })
+            .unwrap_or(UNMANAGED)
+    }
+}
+
+struct Candidate {
+    item: InventoryItem,
+    active: bool,
+}
+
+struct Rows<'a> {
+    index: CatalogClaims<'a>,
+    catalog: BTreeMap<usize, Vec<Candidate>>,
+    extras: Vec<InventoryItem>,
+}
+
+impl Rows<'_> {
+    fn add(&mut self, id: Option<usize>, mut item: InventoryItem, active: bool) {
+        if let Some(id) = id {
+            let entry = &self.index.entries[id];
+            item.catalog_id = Some(entry.id.clone());
+            self.catalog.entry(id).or_default().push(Candidate { item, active });
+        } else {
+            self.extras.push(item);
+        }
+    }
+
+    fn finish(self) -> (Vec<InventoryItem>, Vec<PathShadow>) {
+        let mut items = self.extras;
+        let mut duplicates = Vec::new();
+        for (id, mut candidates) in self.catalog {
+            let entry = &self.index.entries[id];
+            candidates.sort_by(|a, b| {
+                (!a.active, !a.item.managed, owner_rank(&a.item.owner), a.item.version.is_empty(), &a.item.id)
+                    .cmp(&(!b.active, !b.item.managed, owner_rank(&b.item.owner), b.item.version.is_empty(), &b.item.id))
+            });
+            let mut channels: Vec<InventoryItem> = Vec::new();
+            for candidate in candidates {
+                let item = candidate.item;
+                if let Some(previous) = channels.iter_mut().find(|row| same_owner(&row.owner, &item.owner)) {
+                    if previous.version.is_empty() {
+                        previous.version = item.version;
+                    }
+                    if previous.path.is_none() {
+                        previous.path = item.path;
+                    }
+                    previous.managed |= item.managed;
+                } else {
+                    channels.push(item);
+                }
+            }
+            let mut managed = channels.iter().filter(|row| row.owner != UNMANAGED);
+            if let Some(winner) = managed.next() {
+                for alternate in managed {
+                    // The public finding type uses empty paths for package-only records.
+                    duplicates.push(PathShadow {
+                        command: entry.id.clone(),
+                        winner_path: winner.path.clone().unwrap_or_default(),
+                        winner_owner: winner.owner.clone(),
+                        shadowed_path: alternate.path.clone().unwrap_or_default(),
+                        shadowed_owner: alternate.owner.clone(),
+                    });
+                }
+            }
+            let Some(mut item) = channels.into_iter().next() else { continue; };
+            item.id.clone_from(&entry.id);
+            item.name.clone_from(&entry.label);
+            item.kind = "catalog".to_owned();
+            item.commands.extend(entry.commands.iter().cloned());
+            item.commands.sort();
+            item.commands.dedup();
+            items.push(item);
+        }
+        items.sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
+        items.dedup_by(|a, b| a.id == b.id && a.kind == b.kind);
+        (items, duplicates)
+    }
+}
+
+pub(super) fn merge(
+    catalog: &Catalog,
+    platform: PlatformKind,
+    sources: &Sources,
+    packages: &[PackageRecord],
+    commands: Commands,
+    apps: Vec<DesktopApp>,
+) -> (Vec<InventoryItem>, Vec<PathShadow>, Vec<PathShadow>) {
+    let heuristics = OwnerPaths { sources, system: (platform == PlatformKind::Linux).then(linux_system_manager).flatten() };
+    let mut rows = Rows {
+        index: CatalogClaims::new(catalog, platform), catalog: BTreeMap::new(), extras: Vec::new(),
+    };
+    let receipts = PackageClaims::new(packages, &rows.index);
+    for package in packages {
+        let id = rows.index.package(package);
+        rows.add(id, InventoryItem {
+            id: format!("pkg:{}:{}", package.manager, package.name), name: package.name.clone(),
+            kind: "package".to_owned(), owner: package.manager.clone(), version: package.version.clone(),
+            path: package.path.clone(), commands: package.commands.clone(), managed: true, catalog_id: None,
+        }, false);
+    }
+    let mut shadows = Vec::new();
+    let mut active_paths = HashMap::new();
+    for (cmd, copies) in commands {
+        let mut on_path = copies.iter().filter(|copy| copy.on_path);
+        let first = on_path.next();
+        // Only names with multiple PATH copies need the platform's lookup, including PATHEXT order.
+        let lookup = if on_path.next().is_some() { platform::which_all(&cmd) } else { Vec::new() };
+        let winner = lookup.first().map(PathBuf::as_path).or_else(|| first.map(|copy| copy.path.as_path()));
+        let winner = winner.map(path_key);
+        let mut seen = HashSet::new();
+        let mut path_copies = HashMap::new();
+        let command_id = rows.index.commands.get(&cmd).copied().flatten();
+        for copy in copies {
+            let key = path_key(&copy.path);
+            let resolved = path_key(&copy.resolved);
+            let guessed = heuristics.owner(&cmd, &copy);
+            let (owner, package) = receipts.executable(&copy, &cmd, command_id, guessed);
+            let active = winner.as_ref() == Some(&key);
+            if active {
+                active_paths.insert(cmd.clone(), (owner, package));
+            }
+            if !lookup.is_empty() && copy.on_path {
+                path_copies.insert(key, (copy.path.clone(), resolved.clone(), owner));
+            }
+            if !seen.insert((resolved, owner)) && !active {
+                continue;
+            }
+            let id = package.and_then(|package| rows.index.package(package)).or(command_id);
+            if id.is_some() || package.is_none() {
+                rows.add(id, InventoryItem {
+                    id: format!("detected:command:{cmd}:{}", copy.path.display()), name: cmd.clone(),
+                    kind: "detected".to_owned(), owner: owner.to_owned(),
+                    version: package.map(|p| p.version.clone()).unwrap_or_default(),
+                    path: Some(copy.path), commands: vec![cmd.clone()],
+                    managed: package.is_some() || (id.is_some() && owner != UNMANAGED), catalog_id: None,
+                }, active);
+            }
+        }
+        let Some((first, rest)) = lookup.split_first() else { continue; };
+        let Some((path, resolved, owner)) = path_copies.get(&path_key(first)) else { continue; };
+        let mut seen = HashSet::from([resolved]);
+        for (other_path, other_resolved, other_owner) in rest.iter()
+            .filter_map(|path| path_copies.get(&path_key(path)))
+        {
+            if seen.insert(other_resolved) && !same_owner(owner, other_owner) {
+                shadows.push(PathShadow {
+                    command: cmd.clone(),
+                    winner_path: path.clone(),
+                    winner_owner: (*owner).to_owned(),
+                    shadowed_path: other_path.clone(),
+                    shadowed_owner: (*other_owner).to_owned(),
+                });
+            }
+        }
+    }
+    for app in apps {
+        let exec = app.command.as_deref().map(Path::new);
+        let command = exec.and_then(Path::file_name).and_then(|cmd| cmd.to_str()).map(command_key);
+        let command_id = command.as_ref().and_then(|cmd| rows.index.commands.get(cmd)).copied().flatten();
+        let launcher = exec.filter(|_| app.owner.is_none()).zip(command.as_deref()).and_then(|(path, cmd)| {
+            if !path.is_absolute() {
+                return active_paths.get(cmd).copied();
+            }
+            let copy = Executable {
+                path: path.to_path_buf(), resolved: fs::canonicalize(path).ok()?, on_path: false,
+            };
+            Some(receipts.executable(&copy, cmd, command_id, heuristics.owner(cmd, &copy)))
+        });
+        let package = receipts.app(&app, platform).or_else(|| launcher.and_then(|(_, package)| package));
+        let id = package.and_then(|package| rows.index.package(package)).or_else(|| rows.index.app(&app))
+            .or_else(|| launcher.and(command_id));
+        if id.is_none() && package.is_some() {
+            continue;
+        }
+        let owner = package.map(|record| record.manager.as_str()).or(app.owner)
+            .or_else(|| launcher.map(|(owner, _)| owner)).unwrap_or(UNMANAGED);
+        rows.add(id, InventoryItem {
+            id: format!("detected:app:{}:{}:{}", app.identity,
+                app.path.as_deref().unwrap_or_else(|| Path::new("")).display(), app.version),
+            name: app.name, kind: "detected".to_owned(), owner: owner.to_owned(),
+            version: app.version, path: app.path, commands: command.into_iter().collect(),
+            managed: package.is_some() || (id.is_some() && owner != UNMANAGED), catalog_id: None,
+        }, false);
+    }
+    let (items, duplicates) = rows.finish();
+    (items, shadows, duplicates)
+}

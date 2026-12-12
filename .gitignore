@@ -15,6 +15,10 @@ __pycache__/
 # Private public-safety deny-list entries (host names, private project names).
 scripts/.public-safety-local.txt
 
+# Rust build and local release staging artifacts
+/target/
+/dist/
+
 # Local credentials
 .env*
 .dev.vars*

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026.12.12-01
+
+- New: `aiup v2` is now a single native Rust binary (~3.4 MB stripped) replacing the legacy Bash, Python, and `fzf` stack across macOS, Linux, and Windows.
+- New: built-in 120 FPS interactive catalog TUI (`ratatui` + `nucleo-matcher`) with zero external `fzf` dependency, plus a live multi-host `aiup fleet` TUI dashboard with per-host status and scrollable log drawer.
+- New: Fleet v2 NDJSON event stream (`--events-jsonl`, `--run-id`, `aiup attach <run_id> --from-seq N --wait`), detached remote runs that survive SSH disconnects, exponential auto-reconnect, Tailscale-last coordinator barrier, `aiup fleet --only`/`--exclude`, `aiup fleet status`, and `aiup fleet tail`.
+- New: in-process package and system readers (Homebrew JSON API + ETag cache, Cellar/Caskroom, XML + binary `Info.plist`, `/var/lib/pacman/local`, `/var/lib/dpkg/status`, `.crates2.json`, Go binary buildinfo, Windows Uninstall registry, and `libproc`/Toolhelp32 running-app checks).
+- New: automatic interactive-prompt and stall killer on non-interactive runs, `aiup doctor --fix` for PATH shadows, `aiup doctor --sudo-setup` for least-privilege `/etc/sudoers.d/aiup`, `aiup settings sudo upfront|prompt|never`, and Ed25519-signed single-file `aiup self-update`.
+
 ## 2026.12.11-01
 
 - New: `aiup` and `aiup fleet` now ask for `sudo` once up front in a local terminal and keep it alive in the background, instead of pausing mid-run for a hidden password prompt. Pass `--no-sudo` (or set `AIUP_NO_SUDO=1`) to skip sudo and put off privileged updates cleanly.
