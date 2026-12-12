@@ -10,6 +10,7 @@ use walkdir::WalkDir;
 use crate::error::{AiupError, Result};
 use crate::paths::Paths;
 use crate::platform::{self, proc::{RunOptions, run_command}};
+#[cfg(target_os = "macos")]
 use crate::redact::sanitize_and_redact;
 
 use super::EngineContext;
