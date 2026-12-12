@@ -1,9 +1,8 @@
 # TUI media provenance
 
-`docs/media/` is the canonical product-media source. `site/media/` holds
-byte-for-byte copies of the same eight files: the six TUI files below and the
-website video with its poster. `scripts/sync-public-docs` (without
-`--skip-media`) mirrors them when the bytes differ.
+[`site/media/`](../../site/media/) is the single home for the published
+screenshots, GIF, video, and posters. The GitHub README and the site both use
+those files. `docs/media/` holds the capture notes and manifests.
 
 ## Current set (2026-10-14)
 
@@ -108,25 +107,13 @@ are no stock or licensed sounds. Its README has the scene plan and settings.
 | `aiup-brag.mp4` | 3,973,235 | `4627bc63aca7178e75f377a2c0375008136c2d89cf6cedcb30e4c15f09f92ca9` |
 | `aiup-brag-poster.jpg` | 219,920 | `4e7c448b861e7e61a9bab07b550e5e288b86b381840d1fdcf573c4ec5e5953cc` |
 
-## Capturing again
+## Capture tooling
 
-[`scripts/capture-terminal-media`](../../scripts/capture-terminal-media) repeats
-the real Terminal method above. Run `scripts/capture-terminal-media --help` for
-the full details.
-
-1. `scripts/capture-terminal-media capture <dir>` opens a Terminal window with
-   the Homebrew profile at 100×30, runs `macos/aiup list` against the capture
-   fixture, sends the keys for each state, and saves one PNG per state into
-   `<dir>`. Use a folder outside `/tmp`, preferably outside the repo. The app you
-   run it from needs Accessibility, Automation, and Screen Recording permission.
-   Leave the keyboard and mouse alone until it finishes, or add `--confirm` to
-   check each state by eye before its shot.
-2. Look at the PNGs, then run `scripts/capture-terminal-media assemble <dir>`.
-   It writes the six files here and updates the hashes, sizes, GIF fields, and
-   date in `capture-manifest.json`. It writes nothing if the shots differ in
-   size or the GIF would be over 5 MiB.
-3. Update the Files table and the dates on this page.
-4. Run `scripts/sync-public-docs` to mirror these files into `site/media`.
+[`scripts/capture-terminal-media`](../../scripts/capture-terminal-media)
+records how the October set was produced with `macos/aiup list`. Its assembler
+writes to the old `docs/media/` asset location. A new capture of the Rust
+catalog needs a capture workflow that publishes to `site/media/` and updates
+the manifest and file table here.
 
 ## Previous set and `scripts/archive/capture-media`
 

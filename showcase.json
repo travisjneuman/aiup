@@ -1,58 +1,56 @@
 {
   "$schema": "https://raw.githubusercontent.com/travisjneuman/travisjneuman/main/showcase/schema/showcase-v1.json",
   "id": "aiup",
-  "name": "aiup",
-  "status": "active",
-  "statusNote": null,
-  "summary": "Local-first tool manager for macOS, with new Linux and Windows versions, and an fzf catalog for reviewing, installing, updating, and removing AI and developer tools.",
-  "visibility": "public",
   "links": {
     "live": "https://aiup.neuman.dev",
     "repo": "https://github.com/travisjneuman/aiup"
   },
+  "metrics": [
+    {
+      "asOf": "2026-12-12",
+      "key": "tools",
+      "label": "Catalog tools",
+      "provenance": {
+        "catalogCommand": "aiup catalog --json --platform all",
+        "exportSha256": "79d9f3b3f875f2489cd0421439ab94c55b5ca83ea3dbddd730754132b341bf07",
+        "manifestSha256": "443c1318762907d87211dc8131ca73e3e087f88343d2f6ac63808776b1324b07",
+        "population": "top-level tools: curated manifest entries",
+        "producer": "aiup catalog --sync-docs",
+        "runtimeVersion": "2026.12.12-01"
+      },
+      "round": "exact",
+      "source": "Curated manifest entries in the top-level tools array from aiup catalog --json --platform all. Refresh with aiup catalog --sync-docs.",
+      "value": "294"
+    },
+    {
+      "asOf": "2026-10-05",
+      "key": "platform",
+      "label": "macOS",
+      "round": "exact",
+      "source": "manual: README support baseline table",
+      "value": "14+"
+    },
+    {
+      "asOf": "2026-10-05",
+      "key": "background",
+      "label": "Daemons",
+      "round": "exact",
+      "source": "Manual review of macos/aiup and docs/notify.md: aiup installs no launchd agent or daemon; scheduling is left to the user.",
+      "value": "0"
+    }
+  ],
+  "name": "aiup",
   "stack": [
-    "Bash",
-    "Python",
-    "fzf",
+    "Rust",
+    "Ratatui",
     "Homebrew",
     "macOS",
     "Linux",
     "Windows"
   ],
-  "metrics": [
-    {
-      "value": "294",
-      "label": "Catalog tools",
-      "source": "local export: macos/aiup catalog --json; length of top-level tools (curated manifest entries). Refresh: scripts/sync-public-docs --skip-media",
-      "round": "exact",
-      "asOf": "2026-11-29",
-      "key": "tools",
-      "provenance": {
-        "producer": "scripts/sync-public-docs",
-        "catalogCommand": "macos/aiup catalog --json",
-        "population": "top-level tools: curated manifest entries",
-        "runtimeVersion": "2026.11.28-05",
-        "runtimeSha256": "6ababbbcb4f2050b1c482c98c6b51496e9f7752d3cacea4cfa5a6cccd3b8b392",
-        "manifestSha256": "aaa2d8a7611494c14b641481f8e5fe1783d1faba819508f5a981fce1993ed56a",
-        "exportSha256": "3cbf820a39453901b0fd47d6f476d7c6e41a5a9ae0c3c3dc1e8eb7927d873861"
-      }
-    },
-    {
-      "value": "14+",
-      "label": "macOS",
-      "source": "manual: README support baseline table",
-      "round": "exact",
-      "asOf": "2026-10-05",
-      "key": "platform"
-    },
-    {
-      "value": "0",
-      "label": "Daemons",
-      "source": "Manual review of macos/aiup and docs/notify.md: aiup installs no launchd agent or daemon; scheduling is left to the user.",
-      "round": "exact",
-      "asOf": "2026-10-05",
-      "key": "background"
-    }
-  ],
-  "updated": "2026-11-29"
+  "status": "active",
+  "statusNote": null,
+  "summary": "Local-first tool and fleet manager for macOS, Linux, and Windows. A single native Rust binary includes a terminal catalog for browsing and managing AI and developer tools.",
+  "updated": "2026-12-12",
+  "visibility": "public"
 }

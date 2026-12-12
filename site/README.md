@@ -1,6 +1,6 @@
 # aiup public site
 
-Up: [README](../README.md) · [docs](../docs/README.md). Not here: product screenshots and GIF capture ([docs/media/README.md](../docs/media/README.md)), logo and icon sources ([brand/README.md](brand/README.md)).
+Up: [README](../README.md) · [docs](../docs/README.md). See [media provenance](../docs/media/README.md) and [logo and icon sources](brand/README.md).
 
 Static files for **https://aiup.neuman.dev**. Cloudflare Pages serves this
 directory through the repository's existing GitHub-connected publication path.
@@ -18,24 +18,20 @@ The homepage is intentionally minimal and points to GitHub:
   count;
 - `styles.css` owns the dependency-free responsive stage without recreating a
   terminal frame around media that already contains sanitized Terminal chrome;
-- `catalog.json` remains generated from `macos/aiup`, with each tool's Linux and
-  Windows install targets from the runtime catalog export, for machine-readable
-  discovery and is not rendered on the homepage;
-- `media/` remains a byte-identical one-way mirror of `docs/media/`;
+- `catalog.json` contains the machine-readable aiup catalog, including Linux and
+  Windows install targets.
+- `media/` is the single source for the product media used by the site and the
+  GitHub README.
 - `brand/` contains the accepted canonical and derived brand suite;
 - `robots.txt`, `sitemap.xml`, `llms.txt`, `manifest.webmanifest`, `_headers`,
   `_redirects`, metadata, and JSON-LD preserve nonintrusive discovery,
   security, and routing behavior;
 - `404.html` provides the static noindex recovery page.
 
-`README.md` is where installation, product behavior, catalog scope, lifecycle,
-and safety are explained. `scripts/sync-public-docs`
-generates README/catalog documentation, `site/catalog.json`, the Catalog tools
-metric in `showcase.json`, site JSON-LD, social alt text and `llms.txt` from
-one local `macos/aiup` JSON export, plus one local runtime catalog export for
-Linux and Windows availability. Nothing it writes is visible on the page. It does not add
-a catalog table or marketing sections. The default also mirrors accepted media;
-`--skip-media` leaves all media untouched. No invocation regenerates images.
+The repository README covers installation and how aiup works. The native
+`aiup catalog --sync-docs` command refreshes `docs/catalog.md`,
+`site/catalog.json`, and the Catalog tools metric in `showcase.json` from the
+local catalog source.
 See [public catalog facts](../docs/public-catalog-facts.md).
 
 The page has no JavaScript. The GIF, reduced-motion picture source, video, and
@@ -53,23 +49,17 @@ complete WCAG conformance.
 From the repository root, after catalog source edits finish:
 
 ```bash
-scripts/sync-public-docs --skip-media
+aiup catalog --sync-docs
 ```
 
-This is a real write, not a check or dry run. Include its outputs in the same
-commit as the source change. Use `scripts/sync-public-docs` without the flag only
-when the accepted canonical media should also be copied to `site/media`.
+Include the generated files in the same commit as the source change.
 
 ## Validation
 
 The project validates changes by review. Please describe what you reviewed in your pull request.
 
-`scripts/check-site` uses Python's standard library. It validates the minimal
-visible contract, metadata and JSON-LD, the video's attributes, absence of
-JavaScript, local references, image dimensions, generated catalog data,
-canonical media mirrors,
-manifest/robots/sitemap/llms/404 behavior, security headers, and public-safety
-boundaries without adding dependencies.
+The legacy `scripts/check-site` uses Python's standard library. Its media
+checks were written for the old mirror between `docs/media/` and `site/media/`.
 
 For a bounded local preview, serve this existing directory from the canonical
 checkout and open it in a local browser preview. Stop the server afterward. Do

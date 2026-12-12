@@ -1,79 +1,96 @@
-#!/usr/bin/env bash
-set -u
-set -o pipefail
+#!/bin/sh
+# Install the native aiup binary for macOS or Linux.
 
-AIUP_INSTALL_PATH="${AIUP_INSTALL_PATH:-$HOME/.local/bin/aiup}"
-AIUP_INSTALL_PROFILE="${AIUP_INSTALL_PROFILE:-$HOME/.zprofile}"
-AIUP_LAUNCHER_URL="${AIUP_LAUNCHER_URL:-https://raw.githubusercontent.com/travisjneuman/aiup/main/macos/aiup-launcher}"
-AIUP_INSTALL_MAX_BYTES=1048576
+# Read the whole function before running it, including when piped to sh.
+install_aiup() (
+  umask 077
 
-die() {
-  printf 'aiup installer: %s\n' "$*" >&2
-  exit 1
-}
+  die() {
+    printf 'aiup installer: %s\n' "$*" >&2
+    exit 1
+  }
 
-validate_launcher() {
-  local launcher_path="$1"
-  local byte_count
-  [ -s "$launcher_path" ] || die "downloaded launcher was empty"
-  byte_count="$(wc -c < "$launcher_path" | tr -d ' ')"
-  [ "$byte_count" -le "$AIUP_INSTALL_MAX_BYTES" ] || die "downloaded launcher exceeded the size limit"
-  head -n 1 "$launcher_path" | grep -q '^#!/usr/bin/env bash$' || die "downloaded launcher had an unexpected shebang"
-  grep -Fq 'AIUP_UPSTREAM_URL=' "$launcher_path" || die "downloaded file was missing the launcher upstream marker"
-  grep -Fq 'AIUP_CURRENT_POINTER=' "$launcher_path" || die "downloaded file was missing the pair-activation marker"
-  grep -Fq 'AIUP_RELEASE_URL=' "$launcher_path" || die "downloaded file was missing the release-pointer marker"
-  grep -Fq 'validate_runtime()' "$launcher_path" || die "downloaded file was missing launcher validation"
-  grep -Fq 'exec bash "$active_runtime" "$@"' "$launcher_path" || die "downloaded file was missing the launcher entry point"
-  bash -n "$launcher_path" || die "downloaded launcher failed Bash syntax validation"
-}
+  [ "$#" -eq 0 ] || die 'this installer takes no arguments'
+  os=$(uname -s) || die 'could not detect the operating system'
+  case "$os" in
+    Darwin) platform=apple-darwin ;;
+    Linux) platform=unknown-linux-gnu ;;
+    *) die "unsupported operating system: $os" ;;
+  esac
 
-persist_path() {
-  local install_dir="$1"
-  local path_line
-  local escaped_dir
-  mkdir -p "$(dirname "$AIUP_INSTALL_PROFILE")" || die "could not create the profile directory"
-  touch "$AIUP_INSTALL_PROFILE" || die "could not create $AIUP_INSTALL_PROFILE"
-  if grep -Fq '# >>> aiup PATH >>>' "$AIUP_INSTALL_PROFILE"; then
-    return 0
-  fi
-  if [ "$install_dir" = "$HOME/.local/bin" ]; then
-    path_line='export PATH="$HOME/.local/bin:$PATH"'
+  machine=$(uname -m) || die 'could not detect the CPU architecture'
+  case "$machine" in
+    arm64|aarch64) arch=aarch64 ;;
+    x86_64|amd64) arch=x86_64 ;;
+    *) die "unsupported CPU architecture: $machine" ;;
+  esac
+
+  archive="aiup-$arch-$platform.tar.gz"
+  base=${AIUP_RELEASE_BASE:-https://github.com/travisjneuman/aiup/releases/latest/download}
+  base=${base%/}
+  bin=${AIUP_LOCAL_BIN:-$HOME/.local/bin}
+  case "$bin" in
+    /*) ;;
+    *) bin="$PWD/$bin" ;;
+  esac
+
+  stage=$(mktemp -d "${TMPDIR:-/tmp}/aiup-install.XXXXXXXX") || die 'could not create a staging directory'
+  incoming=''
+  cleanup() {
+    if [ -n "$incoming" ]; then rm -f "$incoming"; fi
+    rm -rf "$stage"
+  }
+  trap cleanup 0
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  for asset in SHA256SUMS "$archive"; do
+    curl -q -fsSL --proto '=https' --tlsv1.2 --proto-redir '=https' --globoff \
+      -o "$stage/$asset" -- "$base/$asset" || die "could not download $asset"
+  done
+
+  expected=$(LC_ALL=C awk -v archive="$archive" '
+    {
+      sub(/\r$/, "")
+      name = $2
+      sub(/^\*/, "", name)
+      if (name == archive) {
+        count++
+        if (NF == 2 && length($1) == 64 && $1 !~ /[^0-9a-fA-F]/) hash = tolower($1)
+      }
+    }
+    END {
+      if (count != 1 || hash == "") exit 1
+      print hash
+    }
+  ' "$stage/SHA256SUMS") || die "SHA256SUMS must contain one valid checksum for $archive"
+
+  if [ "$os" = Linux ] && command -v sha256sum >/dev/null 2>&1; then
+    digest=$(sha256sum < "$stage/$archive") || die "could not hash $archive"
   else
-    case "$install_dir" in
-      *$'\n'*|*$'\r'*) die "install directories containing newlines are unsupported" ;;
-    esac
-    escaped_dir="$(printf '%s' "$install_dir" | sed 's/\\/\\\\/g; s/"/\\"/g; s/`/\\`/g; s/\$/\\$/g')"
-    path_line="export PATH=\"$escaped_dir:\$PATH\""
+    digest=$(shasum -a 256 < "$stage/$archive") || die "could not hash $archive"
   fi
-  printf '\n# >>> aiup PATH >>>\n%s\n# <<< aiup PATH <<<\n' "$path_line" >> "$AIUP_INSTALL_PROFILE" || \
-    die "could not persist the aiup PATH block"
-}
+  [ "${digest%% *}" = "$expected" ] || die "SHA-256 mismatch for $archive"
 
-command -v bash >/dev/null 2>&1 || die "bash is required"
-command -v curl >/dev/null 2>&1 || die "curl is required"
-command -v mktemp >/dev/null 2>&1 || die "mktemp is required"
+  mkdir -p "$bin" || die "could not create $bin"
+  [ ! -d "$bin/aiup" ] || die "$bin/aiup is a directory"
+  # Stage the executable beside its destination so mv can rename it atomically.
+  incoming=$(mktemp "$bin/.aiup-install.XXXXXXXX") || die 'could not stage the new executable'
+  tar -xOzf "$stage/$archive" aiup > "$incoming" || die "could not extract aiup from $archive"
+  [ -s "$incoming" ] || die "aiup is empty in $archive"
+  chmod 755 "$incoming" || die 'could not set executable permissions'
+  mv -f "$incoming" "$bin/aiup" || die 'could not install aiup'
+  incoming=''
 
-install_dir="$(dirname "$AIUP_INSTALL_PATH")"
-mkdir -p "$install_dir" || die "could not create $install_dir"
-tmp_launcher="$(mktemp "$install_dir/.aiup-install.XXXXXX")" || die "could not create a temporary launcher"
-cleanup() {
-  rm -f "$tmp_launcher"
-}
-trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+  printf 'Installed aiup in %s\n' "$bin"
+  "$bin/aiup" version || die 'could not read the installed version'
+  if [ "${AIUP_NO_MODIFY_PATH:-}" != 1 ]; then
+    case ":${PATH:-}:" in
+      *":$bin:"*) ;;
+      *) "$bin/aiup" setup-path "$bin" || die "could not add $bin to PATH" ;;
+    esac
+  fi
+)
 
-if ! curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --retry-max-time 40 --connect-timeout 10 \
-  --max-time 30 --max-filesize "$AIUP_INSTALL_MAX_BYTES" \
-  "$AIUP_LAUNCHER_URL" -o "$tmp_launcher"; then
-  die "could not download the aiup launcher"
-fi
-validate_launcher "$tmp_launcher"
-chmod 700 "$tmp_launcher" || die "could not set launcher permissions"
-mv -f "$tmp_launcher" "$AIUP_INSTALL_PATH" || die "could not activate the aiup launcher"
-trap - EXIT HUP INT TERM
-
-persist_path "$install_dir"
-printf 'Installed aiup launcher at %s\n' "$AIUP_INSTALL_PATH"
-printf 'Open a new shell or run: export PATH="%s:$PATH"\n' "$install_dir"
+install_aiup "$@"

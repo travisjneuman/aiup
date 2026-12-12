@@ -3,13 +3,13 @@
 </p>
 
 <p align="center">
-  <strong>A macOS TUI to scan, update, install, remove, and browse reviewed AI and developer tools.</strong><br/>
-  Inventory stays on your Mac. The public launcher runs the latest published release and keeps working offline.<br/>
-  Linux and Windows versions are new. So far they have run on Arch Linux, Windows 11 and Windows Server 2022.
+  <strong>Manage AI and developer tools on one computer or across your fleet.</strong><br/>
+  aiup v2 is a single native Rust binary for macOS, Linux, and Windows. A stripped build is about 3.4 MB.<br/>
+  The interactive catalog is built in, and your inventory stays on your computer.
 </p>
 
 <p align="center">
-  <img alt="macOS" src="https://img.shields.io/badge/macOS-catalog-4EF0C4?style=for-the-badge&logo=apple&logoColor=E8E9FF&labelColor=0B0C23" />
+  <img alt="macOS, Linux, and Windows" src="https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20Windows-4EF0C4?style=for-the-badge&labelColor=0B0C23" />
   <img alt="inventory stays local" src="https://img.shields.io/badge/inventory-stays%20local-5CE1FF?style=for-the-badge&labelColor=111" />
   <img alt="MIT" src="https://img.shields.io/badge/license-MIT-d67bff?style=for-the-badge&labelColor=111" />
 </p>
@@ -36,25 +36,40 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/aiup-list-poster.png?v=20261014-04" />
-    <img src="docs/media/aiup-list.gif?v=20261014-04" alt="Responsive aiup catalog in a macOS Terminal frame: overview, Gemini update state, expanded Homebrew recommendations, Raycast switch context, a cancelled safety confirmation, and the final overview" width="1020" height="618" />
+    <source media="(prefers-reduced-motion: reduce)" srcset="site/media/aiup-list-poster.png?v=20261014-04" />
+    <img src="site/media/aiup-list.gif?v=20261014-04" alt="October 2026 aiup catalog in macOS Terminal with a Gemini search, Homebrew recommendations, and a Raycast adoption prompt" width="1020" height="618" />
   </picture>
 </p>
 
-<p align="center"><em>⏎ install or expand &nbsp;·&nbsp; ⌃D uninstall &nbsp;·&nbsp; ⌃O docs &nbsp;·&nbsp; esc done</em></p>
+<p align="center"><em>Catalog recorded on macOS in October 2026, before the Rust cutover.</em></p>
 
 **Contents:** [One minute](#-one-minute) · [Ground rules](#-ground-rules) · [Keys](#-keys) · [Already installed](#-already-installed-just-not-via-homebrew) · [Catalog](#-whats-in-the-catalog) · [What aiup needs](#-what-aiup-needs) · [Status](#-status) · [Everyday commands](#everyday-commands) · [AppCleaner](#apps-removed-with-appcleaner) · [Documentation map](#documentation-map) · [License](#-license)
 
 ## ⚡ One minute
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/travisjneuman/aiup/main/macos/install-aiup | bash
+Run the installer for your OS. It downloads the matching binary archive from GitHub Releases and checks its SHA-256 checksum.
+
+macOS
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/travisjneuman/aiup/main/macos/install-aiup | sh
 export PATH="$HOME/.local/bin:$PATH"
-aiup only fzf
-aiup list
 ```
 
-On Linux or Windows (new, so far run on Arch Linux, Windows 11 and Windows Server 2022), use the [Linux](linux/README.md) or [Windows](windows/README.md) installer instead.
+Linux
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/travisjneuman/aiup/main/linux/install-aiup | sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Windows PowerShell
+
+```powershell
+irm https://raw.githubusercontent.com/travisjneuman/aiup/main/windows/install-aiup.ps1 | iex
+```
+
+Open a new terminal on Windows to pick up the PATH change. Run `aiup list` to open the catalog or `aiup check` to see pending updates. For a manual install, extract `aiup` or `aiup.exe` from the archive for your OS and CPU into a directory on your PATH. [GitHub Releases](https://github.com/travisjneuman/aiup/releases)
 
 | You type | What happens |
 |---|---|
@@ -62,13 +77,14 @@ On Linux or Windows (new, so far run on Arch Linux, Windows 11 and Windows Serve
 | `aiup list` | 🎛️ Full-screen catalog |
 | `aiup check` | List pending system and tool updates. Pass tool names to check just those tools |
 | `aiup notify` | Check, then show a macOS notification when updates are ready ([schedule it yourself](docs/notify.md)) |
-| `aiup fleet` | Run `aiup` on this computer and every computer in your fleet list at the same time, over SSH ([fleet](docs/fleet.md)) |
+| `aiup fleet` | Run updates across your fleet and follow each computer in a live dashboard |
 | `aiup explain remotion` | Show detection, manager, location, and next action |
 | `aiup history` | Recent update results; optionally filter by tool |
 | `aiup logs remotion` | Read just that tool’s output from its latest saved run, in a pager |
 | `aiup only grok` | 📦 Install or update one tool |
 | `aiup remove grok` | 🗑️ Remove one managed tool; its settings and sessions are named first and moved to Trash |
-| `aiup doctor` | 🩺 Conflicts and setup warnings; `--details` retains full detection detail |
+| `aiup doctor` | 🩺 Check for conflicts and setup warnings |
+| `aiup self-update` | Download and install the latest signed aiup release |
 
 On macOS, a plain `aiup` includes Apple software updates, Homebrew packages outside the catalog, and App Store updates when `mas` is installed and you're signed in. Major macOS upgrades are listed for you to install in System Settings. On Linux and Windows, aiup runs the available system managers' full upgrades first, then handles installed catalog tools and package lanes. The Linux firmware lane is on by default. Windows Update installation requires an already elevated session.
 
@@ -120,7 +136,7 @@ aiup check --json                  # results as JSON for your own scripts
 
 Preferences are local in `~/.local/share/aiup/preferences.json` on macOS. Exclusions and holds apply to individual update jobs, including with `--force`. On Linux and Windows, full system upgrades follow the package manager's own rules for holds and exclusions. aiup holds expire after the indicated local calendar date. A held missing prerequisite stops dependent work. Named groups leave absent members alone by default. `--dry-run` prevents preference writes. `retry` may reinstall a failed absent tool. Use `--no-install retry` to prevent that.
 
-Search ranks exact names, aliases, name prefixes, then descriptions. Multiple words must all match the name, package, description or category name, so `voice` lists every dictation and speech tool and `sandbox` finds the sandboxes. Status text does not create hits. Headings hide while you search, so each hit ends with the name of its category. Clear the query to return to category browsing.
+The built-in catalog uses Ratatui for the terminal interface and `nucleo-matcher` for fuzzy search. The Rust binary embeds the catalog and its platform install targets at build time.
 
 Media work is split four ways. **Creative apps** (`media`) holds Remotion and the editors and recorders: Blender, OBS, GIMP, Krita and the rest. **Voice and dictation** (`voice`) holds dictation apps, meeting note takers, Whisper and Parakeet transcription, and text-to-speech. **Image and video AI** (`image-gen`) holds Comfy Desktop, Draw Things, LTX Desktop and mflux. **Media tools** (`media-tools`) holds ffmpeg, ImageMagick, yt-dlp and the other converters. The Creative apps category also recognizes five installed apps with **manual update** guidance: Final Cut Pro, Motion, Pixelmator Pro, Darkroom, and Luminar AI. Those remain inspect-only, are excluded from managed counts, and never enter automated updates. `--view managed` hides manual rows; `--view detected` retains them in the inventory. Catalog availability does not install apps, download models, or confer vendor licenses. See the [category and maintenance review](docs/media-and-maintenance-2026-09-04.md) and [media expansion review](docs/media-expansion-2026-09-04.md).
 
@@ -130,13 +146,15 @@ Npm packages are not reinstalled when fresh provider metadata exactly matches a 
 
 `aiup check [tools…]` checks versions without updating software or changing shell profiles. Each tool is compared with the source it installs from: Homebrew's metadata (refreshed when older than 15 minutes) or the vendor's release channel, npm or PyPI, all fetched in one concurrent pass. Availability may use the same short-lived cache as the catalog; add `--refresh` for fresh provider reads. Unsupported or failed checks are **unverified**, not current. Each tool with an update gets a "What's new" line: the release title and first lines from the project's GitHub release, with a link. Release notes are fetched once per version without a GitHub login and cached; `AIUP_RELEASE_NOTES=0` skips them. `aiup explain <tool>` shows the installation manager and why an update is available, skipped, or unverified. Checks may update aiup’s local metadata cache, but never install tools. See the [maintenance and performance review](docs/maintenance-and-performance-2026-09-04.md) for scope and evidence.
 
-### 🔄 How releases reach your Mac
+### 🔄 How aiup updates itself
 
-The installed command runs the latest published release. Each run makes one small request for the release pointer (`macos/release` on `main`), which names the exact commit whose runtime and catalog form the release. Files addressed by commit never change, so the runtime and catalog always match, and work landing on `main` between releases never reaches your Mac. When the release is unchanged, aiup starts immediately with no download. A new release is downloaded, validated, staged as one pair, and activated by atomically switching a single `current-generation` pointer. The former release is deleted once it is more than a day old (an open picker may still use it); `previous-generation` only records which release it was. If GitHub is unreachable or a new download fails validation, aiup says so and runs the last validated release. Only a first run with nothing installed yet needs network access.
+Run `aiup self-update --check` to look for a newer release. `aiup self-update` verifies the Ed25519 signature on `SHA256SUMS`, checks the download against it, and replaces the installed binary. You can open the installed catalog offline. Package managers and release checks use the network as needed.
 
-Linux and Windows follow the same pointer. Their launcher downloads the files listed in `runtime/FILES` at that commit and checks each size and SHA-256 before it switches over ([Linux](linux/README.md#how-aiup-updates-itself), [Windows](windows/README.md#how-aiup-updates-itself)).
+### Several computers
 
-Repository contributors can opt into an offline local checkout for one invocation by deliberately setting `AIUP_SOURCE_PATH` to that checkout's `macos/aiup` file. No checkout path is guessed or probed by default.
+`aiup fleet` runs on the computers in your fleet list and connects to remote hosts over SSH. Its live dashboard shows progress and logs per computer. Use `--only` or `--exclude` to choose where a run goes. `aiup fleet status` shows the latest state. `aiup fleet tail HOST` shows the end of that computer's saved log.
+
+Fleet v2 streams line-delimited JSON (NDJSON) events. Remote runs are detached so they can continue if SSH drops. Fleet reconnects and resumes the stream where it left off. It runs Tailscale updates last so the connections stay up for the rest of the work. See the [fleet guide](docs/fleet.md).
 
 Normal package updates are unattended: Homebrew package confirmations are accepted automatically, and version checks cannot wait for terminal input. The initial Homebrew bootstrap is the exception and runs its official installer interactively for confirmation and any administrator authentication. A Homebrew tap already installed on the Mac is treated as prior user approval and trusted automatically; a missing tap required by a selected tool prompts before it is added and trusted. Explicit uninstall and on-disk app-switch confirmations also require your approval.
 
@@ -157,14 +175,14 @@ Screenpipe backups (my storage policy as of September 29, 2026): official-DMG up
 <td width="50%">
 
 ### 🔍 Removed tools stay removed
-A plain `aiup` leaves removed optional catalog tools out. It restores required infrastructure such as fzf on macOS. System package upgrades can add new dependencies.
+A plain `aiup` leaves removed optional catalog tools out. System package upgrades can add new dependencies.
 
 </td>
 <td width="50%">
 
 ### Administrator access
 
-On macOS, Apple software updates use sudo. On Linux, system package updates and firmware may use sudo. Approved recipes can request sudo on either system. sudo asks for its own password in a terminal. Without a terminal aiup uses `sudo -n`. On Windows, aiup runs at the level you started it with.
+In an interactive macOS or Linux update run, aiup asks for sudo up front when needed and keeps the session active while it works. Pass `--no-sudo` to skip privileged work. Remote runs use `sudo -n`. `aiup doctor --sudo-setup` prints a sudoers snippet for unattended system updates. `aiup doctor --fix` prints steps to resolve commands that shadow each other on PATH. On Windows, start an elevated terminal for updates that need Administrator access.
 
 </td>
 </tr>
@@ -189,75 +207,46 @@ PATH, app bundles, and package inventory are never uploaded. Runtime and package
 The managed catalog is curated around reviewed install/update/remove contracts. The picker also discovers four kinds of software that are not yet managed: app bundles, global npm packages, uv tools, and user-facing PATH binaries. Those rows are clearly marked detected-only, counted by source, and kept separate from Homebrew's installed inventory. aiup has not verified an updater/remover contract for them yet, so it will not guess how to update them. Project-local dependencies, temporary `npx` downloads, and agent skills are not global installed tools. Remotion is managed as `@remotion/cli`; individual video projects still need their own matching Remotion dependencies.
 
 <p align="center">
-  <img src="docs/media/aiup-list-collapsed.png" width="46%" alt="aiup overview in a 100 by 30 Terminal with color-coded collapsed categories, installed counts and a category preview" />
-  <img src="docs/media/aiup-list-homebrew.png" width="46%" alt="Responsive Homebrew hierarchy with Raycast selected and its switch-to-Homebrew action, safety boundary, and relevant keys visible" />
+  <img src="site/media/aiup-list-collapsed.png" width="46%" alt="aiup overview in a 100 by 30 Terminal with collapsed categories and installed counts" />
+  <img src="site/media/aiup-list-homebrew.png" width="46%" alt="Homebrew list with Raycast selected and a switch-to-Homebrew action" />
 </p>
 
 <p align="center">
-  <img src="docs/media/aiup-list-search.png" alt="Left-anchored Gemini search in aiup with installed state, update action, dependencies, and contextual preview controls" width="1020" height="618" />
+  <img src="site/media/aiup-list-search.png" alt="aiup search result for Gemini with its installed version and update action" width="1020" height="618" />
 </p>
 
 ## 🎛️ Keys
 
 | Key | Action |
 |---|---|
-| <kbd>enter</kbd> | Expand a category, install/update a tool, or **switch an on-disk app to Homebrew** |
-| <kbd>tab</kbd> / <kbd>space</kbd> | Check / uncheck |
-| <kbd>ctrl</kbd>+<kbd>e</kbd> | Toggle this category |
+| <kbd>enter</kbd> | Toggle a category or act on the focused or selected tools |
+| <kbd>tab</kbd> | Select or deselect a tool |
 | <kbd>←</kbd> / <kbd>→</kbd> | Collapse / expand this category |
-| <kbd>pgup</kbd> / <kbd>pgdn</kbd> | Jump to the previous / next category |
-| <kbd>ctrl</kbd>+<kbd>g</kbd> | Open a searchable category-jump palette |
-| <kbd>alt</kbd>+<kbd>e</kbd> / <kbd>alt</kbd>+<kbd>c</kbd> | Expand / collapse all |
-| <kbd>ctrl</kbd>+<kbd>r</kbd> | Update the focused item or only the checked verified items |
-| <kbd>ctrl</kbd>+<kbd>d</kbd> | Uninstall managed items; preview cleanup for detected apps |
-| <kbd>ctrl</kbd>+<kbd>o</kbd> | Open GitHub, the product site, or a Google search for detected software |
-| <kbd>ctrl</kbd>+<kbd>/</kbd> | Toggle the preview pane |
-| <kbd>?</kbd> | Show every key in the preview pane; moving the cursor returns to the item |
-| <kbd>esc</kbd> | Leave |
+| <kbd>pgup</kbd> / <kbd>pgdn</kbd> | Move ten rows at a time |
+| <kbd>ctrl</kbd>+<kbd>g</kbd> | Jump to a category |
+| <kbd>ctrl</kbd>+<kbd>v</kbd> | Cycle through list views |
+| <kbd>ctrl</kbd>+<kbd>s</kbd> | Switch between label and ID sorting |
+| <kbd>ctrl</kbd>+<kbd>r</kbd> | Update the focused or selected installed tools |
+| <kbd>ctrl</kbd>+<kbd>d</kbd> | Remove the focused or selected managed tools |
+| <kbd>ctrl</kbd>+<kbd>o</kbd> | Open the focused tool's docs |
+| <kbd>?</kbd> | Show the key guide |
+| <kbd>esc</kbd> | Clear the search or close the catalog |
 
-Type to search for contiguous text (case-insensitive) across the entire catalog, including rows inside collapsed categories; clearing the query restores the compact collapsed overview. The picker remembers its last query and category locally, so reopening it resumes navigation without changing the default collapsed overview. Detected is always the last category. It lists software found on this Mac from every source: apps, npm, uv, and PATH. aiup does not manage updates for these rows, and the list covers more than the Applications folder. Its header shows the total plus app/npm/uv/PATH subtotals. Use `aiup list --category detected` (or another category id) when the full catalog is too large. Detected rows show their source, version, path, and web-search link in the preview. App-bundle rows also support an AppCleaner-style cleanup preview; `aiup cleanup <detected-app-id>` lists exact candidates without changing anything, and `--apply` moves confirmed candidates to Trash.
-
-Updates is the first category. It appears immediately as checking or from a valid installed-version-keyed cache, then refreshes as the existing two provider workers finish. Verified newer items show `installed → available` while provider failures, timeouts, malformed responses, and unfinished checks remain explicitly unverified. Enter or <kbd>ctrl</kbd>+<kbd>r</kbd> updates one row; check several rows and use <kbd>ctrl</kbd>+<kbd>r</kbd> to update only those verified items. `Update all verified items · N` confirms the exact names, revalidates each live item, and runs supported updates sequentially. Cached availability identifies candidates but never authorizes a mutation.
-
-Use `--view installed` for a compact maintenance view, `--view managed` to hide local detections/Homebrew extras, `--view detected` for only software found on this Mac, or `--view available` for Homebrew's available packages. Use `--sort label` when scanning a category alphabetically; the default `--sort id` preserves manifest order. `aiup inventory` uses a five-minute source-aware cache; add `--refresh` after installing or removing software outside aiup.
-
-For Homebrew extras outside the managed catalog, use `aiup list --category homebrew/available` or `aiup list --view available`. The overview intentionally does not load thousands of Homebrew rows: it says “not loaded” so you never see a misleading zero. The full view is generated from the Homebrew taps already on the Mac, places `font-*` casks under `Homebrew > fonts`, and delegates dependency resolution back to Homebrew; managed catalog items remain in their normal categories.
-
-Categories start collapsed, and each has its own color bar. Every row starts with a state mark:
-
-| Mark | Meaning |
-|---|---|
-| <code>●</code> green | Installed, and aiup manages it |
-| <code>◐</code> amber | On disk, installed some other way |
-| <code>○</code> gray | Not installed |
-| <code>◇</code> | Detected software aiup doesn't manage |
-| <code>◆</code> amber | An app you update by hand (manual update) |
-
-Installed rows are bright and the rest are dimmed, so what you have stands out. A tool that is winding down shows its stage (`maintenance`, `sunset` or `archived`) in amber, and installing a sunset tool from the list asks first.
+Type to search across categories. The overview starts with collapsed categories and shows the Updates category as checks come in. Use `aiup list --view installed` for installed software, `--view detected` for local detections, or `--category ID` to open one category. On macOS, `aiup list --category homebrew/available` opens the Homebrew extras.
 
 ## 🍺 Already installed, just not via Homebrew?
 
-Homebrew takes over the app you already have instead of installing a second copy.
+Run `aiup owners` to find out which installer manages an app or command. Use `aiup channel TOOL` to see the install channels aiup supports for that tool.
 
 <p align="center">
-  <img src="docs/media/aiup-list-adopt.png" alt="Green-on-black macOS Terminal confirmation for Raycast adoption, stating the no-zap boundary and awaiting a yes or no answer" width="1020" height="618" />
+  <img src="site/media/aiup-list-adopt.png" alt="macOS Terminal prompt asking whether to let Homebrew manage Raycast" width="1020" height="618" />
 </p>
 
-| State | Meaning |
-|---|---|
-| <code>●</code> **installed** | Homebrew owns it |
-| <code>◐</code> **on disk** | The app or command is already here some other way |
-| <code>○</code> **absent** | Not found (recommended list only) |
-
-Press <kbd>enter</kbd> on an **on disk** app to let Homebrew manage it.
-
-- aiup does **not pass `--zap`** or directly delete `~/Library` during this action
-- Homebrew and vendor installer behavior can still be app-specific
-- If the versions already match, Homebrew **adopts** the existing `.app` (no re-download)
-- If they don't, aiup asks Homebrew to replace the app bundle without `--zap`
-- Command-line tools already on PATH get a Homebrew copy **alongside**; the original is not deleted
+The screenshot shows the adoption prompt in the October 2026 macOS picker.
 
 ## 📚 What's in the catalog
+
+The table is a dated snapshot. See the [catalog](docs/catalog.md) for the current list.
 
 <!-- CATALOG:START -->
 _**2026.11.28-05** · **294** tools in the main catalog, 233 with a Linux install target and 209 with a Windows one. Generated from `macos/aiup` and the runtime catalog export._
@@ -291,7 +280,7 @@ _**2026.11.28-05** · **294** tools in the main catalog, 233 with a Linux instal
 
 Full list → **[docs/catalog.md](docs/catalog.md)** · Homebrew → **[docs/homebrew.md](docs/homebrew.md)**
 
-These totals count curated manifest entries. They don't include software installed on a Mac, detected-only apps, or Homebrew recommendations. Contributors refresh this table, public catalog files, website counts, and `showcase.json` together with `scripts/sync-public-docs --skip-media`. See [public catalog facts](docs/public-catalog-facts.md).
+These totals count curated manifest entries. They exclude local inventory and Homebrew recommendations. Contributors refresh the public catalog files and the Catalog tools metric in `showcase.json` with `aiup catalog --sync-docs`. See [public catalog facts](docs/public-catalog-facts.md).
 
 Research notes → **[2026-10-14 catalog review](docs/catalog-review-2026-10-14.md)** · **[catalog research](docs/catalog-research.md)** · **[dated 83-entry accuracy audit](docs/catalog-accuracy-2026-08-25.md)** · TUI review → **[layout and navigation](docs/tui-research.md)**
 
@@ -299,26 +288,24 @@ Research notes → **[2026-10-14 catalog review](docs/catalog-review-2026-10-14.
 
 | Need | Why |
 |---|---|
-| macOS 14+ | Current support baseline, matching Homebrew's supported macOS installation requirements |
-| Bash 3+ · Python 3 · curl | Prerequisites checked at startup; aiup cannot bootstrap its own shell, Python runtime, or downloader |
-| [fzf](https://github.com/junegunn/fzf) | Required full-screen catalog; aiup installs and updates the Homebrew formula |
-| Homebrew + Xcode Command Line Tools | Bootstrapped when fzf or a brew-managed item is requested; the official installer may require administrator authentication |
-| Node / uv | Installed on demand only when a selected tool needs them |
+| macOS 14+ | Apple silicon and Intel release builds |
+| Linux with glibc 2.31+ | ARM64 and x86-64 release builds |
+| Windows x64 | Native Windows release build |
+| Platform package managers | aiup calls the manager for the updates you run, such as Homebrew on macOS |
+| SSH | Fleet needs SSH access to each remote computer |
 
-On macOS, run `command -v bash curl python3` before installing. See the [installation contract](docs/install.md) for PATH persistence, online/offline behavior, local development, and uninstall steps.
-
-On Linux and Windows, aiup needs Python 3.9+ and fzf 0.73.0+ for the picker (a plain table otherwise). The [Linux](linux/README.md) and [Windows](windows/README.md) guides cover the rest.
+The native binary and its catalog require no Bash, Python, or `fzf`. Individual tools can have their own dependencies.
 
 ## 🗺️ Status
 
-The current macOS tool, public repository, minimal site, and six-state media are complete for this dated scope. aiup is not a finished cross-platform or tagged 1.0 product; Safari, physical-device, screen-reader, assistive-technology, and other formal release-acceptance lanes remain separate future work. See **[scope, completion, and next work](docs/status.md)**.
+Release `2026.12.12-01` is the cutover to native Rust on all three platforms. The site media shows the October 2026 macOS catalog. See **[current status](docs/status.md)** and the [release history](CHANGELOG.md).
 
 | Area | Status |
 |---|---|
-| 🍎 macOS | Current daily-use implementation (`macos/aiup`) |
-| 🌐 Site | Live; desktop browser review passed, true 375px review remains unverified |
-| 🐧 Linux | New, so far run on Arch Linux; other distros are untried ([install guide](linux/README.md)) |
-| 🪟 Windows | New, so far run on Windows 11 and Windows Server 2022 ([install guide](windows/README.md)) |
+| 🍎 macOS | macOS 14+, Apple silicon and Intel |
+| 🌐 Site | [aiup.neuman.dev](https://aiup.neuman.dev) |
+| 🐧 Linux | ARM64 and x86-64 |
+| 🪟 Windows | x64 |
 
 ## Everyday commands
 

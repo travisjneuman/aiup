@@ -10,7 +10,6 @@ __pycache__/
 .aiup-launcher-test.*
 # The website video is published from the repo, so it is kept despite
 # global media ignores.
-!docs/media/aiup-brag.mp4
 !site/media/aiup-brag.mp4
 # Private public-safety deny-list entries (host names, private project names).
 scripts/.public-safety-local.txt
