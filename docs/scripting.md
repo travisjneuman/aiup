@@ -1,196 +1,191 @@
-# Scripting and moving to another Mac | aiup
+# Scripting and moving to another computer | aiup
 
-How to use aiup from your own scripts: JSON output, exit status, and the export file that moves your setup to another Mac.
+How to use aiup from your own scripts across macOS, Linux, and Windows: JSON output, exit status, and portable export/import files.
 
 ## Exit status
 
 | Status | Meaning |
 | --- | --- |
-| 0 | Done. For `aiup check`, the check ran (updates may or may not be ready). |
-| 1 | Something failed: a tool's update, a check that could not run, or a refused action. |
-| 2 | A mistyped command, option or missing argument. aiup prints one line, such as `aiup: unknown command 'chek'. Run aiup help.` |
-| 130 | Stopped with Ctrl-C. Finished tools are recorded; the rest are pending for `aiup resume`. |
+| 0 | Done. For `aiup check`, the check completed (updates may or may not be ready). |
+| 1 | Something failed: a tool update, a check that could not run, or a refused action. |
+| 2 | Invalid command, option, or missing argument. aiup prints one error line. |
+| 130 | Stopped with Ctrl-C. Finished tools are recorded; the rest stay pending for `aiup resume`. |
 
 ## JSON output
 
-`--json` works with update runs (`aiup`, `aiup full`, `aiup core`, `aiup only`, `aiup resume`, `aiup retry`, `aiup group run`) and with `aiup check` and `aiup group check`. On Linux and Windows it also works with `aiup plan`, `aiup system` and `aiup coverage --new`. The results go to stdout as one JSON document. Progress, notes and any prompt go to stderr, so a pipe gets only the JSON.
+`--json` works across macOS, Linux, and Windows with:
+
+- Update runs: `aiup`, `aiup update`, `aiup full`, `aiup core`, `aiup only`, `aiup npm-update`, `aiup resume`, `aiup retry`, `aiup group run`
+- Read-only checks and plans: `aiup check`, `aiup group check`, `aiup plan`
+- System lane: `aiup system`
+- Inventory and catalog exports: `aiup inventory`, `aiup catalog`
+
+The JSON document goes to stdout. Progress, notes, and prompts go to stderr so a pipe receives only JSON. Other commands (including `aiup coverage`) reject `--json` with exit status 2.
 
 ```bash
 aiup check --json > check.json
 aiup only wrangler --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["counts"])'
 ```
 
-Other commands refuse `--json` with exit status 2.
-
-### `aiup check --json` (schema `aiup-check-v1`)
+### `aiup check --json` (`aiup-check-v1`) and `aiup plan --json` (`aiup-plan-v1`)
 
 ```json
 {
   "schema": "aiup-check-v1",
   "mode": "check",
+  "platform": "macos",
   "duration": 4,
   "interrupted": false,
-  "counts": {"update": 2, "current": 40, "unverified": 1},
+  "checked": true,
+  "counts": {"available": 1, "unchanged": 40, "unverified": 1},
   "tools": [
-    {"tool": "wrangler", "result": "update", "installed": "4.42.0", "latest": "4.43.1", "note": "", "warning": false}
-  ]
+    {
+      "tool": "wrangler",
+      "channel": "npm",
+      "result": "available",
+      "installed": "4.42.0",
+      "latest": "4.43.1",
+      "note": "",
+      "warning": false,
+      "release_notes": "https://github.com/cloudflare/workers-sdk/releases",
+      "hint": null
+    }
+  ],
+  "system_updates": []
 }
 ```
 
-`result` is one of `update`, `current`, `self-updated` (the app updated itself), `unverified` (no read-only source could confirm it; a normal run still updates it), `deferred` (a recipe still needs approval), `skipped` (held, excluded or managed elsewhere) and `absent`.
+`result` is one of `available`, `planned` (in `plan` mode), `unchanged`, `unverified` (no read-only source could confirm it), or `skipped` (held, excluded, or not installed when named explicitly). `plan` uses schema `aiup-plan-v1` and `"mode": "plan"`.
 
-### Update runs (schema `aiup-run-v1`)
+### Update runs (`aiup-run-v1`)
 
 ```json
 {
   "schema": "aiup-run-v1",
   "mode": "update",
+  "platform": "macos",
   "duration": 182,
   "interrupted": false,
-  "counts": {"updated": 3, "unchanged": 39},
-  "log": "/Users/you/.local/share/aiup/logs/update-20261013-090000.AbC123",
+  "counts": {"updated": 1, "unchanged": 39},
+  "log": "/Users/you/.local/share/aiup/logs/update-20261212-090000.abc123.log",
   "tools": [
-    {"tool": "wrangler", "result": "updated", "before": "4.42.0", "after": "4.43.1", "note": "", "warning": false, "duration": 21}
-  ]
+    {
+      "tool": "wrangler",
+      "channel": "npm",
+      "result": "updated",
+      "before": "4.42.0",
+      "after": "4.43.1",
+      "note": "",
+      "warning": false,
+      "duration": 21
+    }
+  ],
+  "since_last_run": null,
+  "system_updates": [],
+  "reboot": null,
+  "freed_bytes": 0,
+  "exit_code": 0,
+  "note": ""
 }
 ```
 
-`result` is one of `updated`, `installed`, `unchanged`, `downgraded`, `failed`, `deferred` (an open app, or an npm release that needs your OK), `cancelled`, `pending` (not reached), `skipped`, `cleaned`, `self-updated`, `unverified` and `planned` (with `--dry-run`). `warning` is true when the tool's log has a warning worth a look; `aiup attention` explains it. The numbers above are examples.
+`result` is one of `updated`, `installed`, `removed`, `unchanged`, `downgraded`, `failed`, `deferred` (for example an open app, missing sudo/elevation, or an npm release that needs provenance confirmation), `cancelled`, `pending`, `skipped`, `cleaned`, `self-updated`, `unverified`, or `planned` (with `--dry-run`). `warning` is true when provider output contained a warning worth reviewing.
 
-### Linux and Windows
+The saved run record beside each update log (`<log>.json`) uses the same structure.
 
-aiup on Linux and Windows uses the same check and run schemas. It adds these fields to both.
+### User recipes
 
-- `platform` at the top level: `linux` or `windows`.
-- `channel` on each tool: the install channel aiup used or checked there, such as `apt`, `winget` or `npm`. It's an empty string when there isn't one.
-
-The run record saved beside each update log (`<log>.json`) carries both fields too. A step that needs sudo or Windows approval and couldn't get it is `deferred`, with a note that says what to do.
-
-#### User recipes
-
-A recipe you wrote yourself ([recipes](recipes.md)) shows up with the item ID `usr:<ID>`, such as `usr:pihole`, and the channel `recipe`, in run and check JSON alike. A new or changed recipe that still needs approval is `deferred` in a run, `aiup check` and `aiup plan`, with the note `New or changed recipe: approve it with aiup recipe approve ID in a terminal.` A recipe without a `latest` command is `unverified` in `aiup check`.
+A recipe you approved ([recipes](recipes.md)) uses the item ID `usr:<ID>` (such as `usr:pihole`) and channel `recipe` in run, check, and plan JSON. A recipe without a `latest` command reports `unverified` in `aiup check`.
 
 ```json
 {"tool": "usr:pihole", "channel": "recipe", "result": "updated", "before": "6.1", "after": "6.2", "note": "", "warning": false, "duration": 40}
 ```
 
-#### New since the last run
+### New since the last run
 
-After a plain `aiup` run, aiup compares what it sees installed (catalog tools, `pkg:<manager>:<name>` packages and `det:<source>:<key>` detected items) with what the last plain run saw. When something new turned up it prints one line, such as `3 new since the last run: aiup coverage --new`, and says nothing when nothing is new. With `--json` the line becomes a field:
-
-```json
-"since_last_run": {"first": false, "new": ["pkg:npm:serve"], "gone": []}
-```
-
-`first` is true on the first run that saves a snapshot; `new` and `gone` are empty then. The field is left out of named runs (`aiup only`, `aiup resume`, `aiup retry`, groups), dry runs and runs stopped with Ctrl-C. The snapshot is `inventory-seen.json` in aiup's state folder, readable only by you. It holds item ids and the time it was saved, and it never leaves your computer.
-
-#### `aiup coverage --new --json` (schema `aiup-coverage-new-v1`)
+After a plain `aiup` run, aiup compares what is installed (catalog tools, `pkg:<manager>:<name>` packages, and `det:<kind>:<name>` detected items) with the snapshot saved by the last plain run (`inventory-seen.json` in the state directory). In run JSON, this appears under `since_last_run`:
 
 ```json
-{
+"since_last_run": {
   "schema": "aiup-coverage-new-v1",
   "platform": "linux",
   "first": false,
-  "since": 1795852800,
-  "saved": false,
-  "new": [
-    {"id": "pkg:npm:serve", "name": "serve", "action": "lane", "suggestion": "turn on the npm lane: aiup settings extras npm auto", "command": "aiup settings extras npm auto"}
-  ],
-  "gone": [{"id": "det:path:oldtool"}]
+  "since": "2026-12-01T12:00:00Z",
+  "saved": "2026-12-12T12:00:00Z",
+  "new": [{"id": "pkg:npm:serve", "source": "npm", "label": "serve", "population": "packages", "version": "14.2.4"}],
+  "gone": []
 }
 ```
 
-It compares with the snapshot the last plain run saved and leaves that snapshot alone. With no snapshot yet, `first` is true, it saves one, and `saved` says whether that worked. `since` is the snapshot's time in seconds since 1970, or null. `action` is one of `none` (a plain run already updates it), `lane` (turn on that package manager's lane), `system` (`aiup system` updates it), `recipe` (add a recipe with `aiup recipe add ID`) or `catalog` (ask for a catalog entry on the issue page). `command` is the command or link to use, or an empty string.
+Run `aiup coverage --new` for a plain-text summary of items added since the last plain run. (`aiup coverage` is plain text only and does not accept `--json`.)
 
-#### Pending system updates in checks and plans
+### Pending system updates in checks and plans
 
-On Linux and Windows, a plain `aiup check` and `aiup plan` list pending system updates using each manager's read-only source. Listings can depend on the manager's cached metadata or be unavailable in the current session.
+A plain `aiup check` and `aiup plan` also inspect pending system updates using each manager's read-only source:
 
 | Manager | Read with |
 | --- | --- |
-| pacman | `checkupdates` from pacman-contrib, which syncs into a private copy of the databases. aiup never runs `pacman -Sy` on its own. Without pacman-contrib it says the list can't be read. AUR packages aren't in it. |
-| apt | `apt list --upgradable`, from the package lists as the last `apt-get update` left them |
-| dnf | `dnf -C check-update`, from the cached metadata (exit 100 means updates) |
-| zypper | `zypper --no-refresh list-updates`, from the cached metadata |
-| Windows Update | The built-in Windows Update Agent lists pending software updates by title |
+| macOS `softwareupdate` | `/usr/sbin/softwareupdate --list` (and `mas outdated` when `mas` is enabled) |
+| pacman | `checkupdates` from `pacman-contrib` (never runs `pacman -Sy` on its own) |
+| apt | `apt list --upgradable` from existing local package lists |
+| dnf | `dnf -C check-update` from cached metadata |
+| zypper | `zypper --no-refresh list-updates` from cached metadata |
+| Windows Update | Built-in Windows Update Agent listing pending updates |
 
-With `--json` they go in `system_updates`, one entry per manager. Checks use `aiup-check-v1`. Plans use `aiup-plan-v1` and add a `checked` flag for the tool check.
+In JSON, these entries appear in `system_updates`. Named checks (`aiup check TOOL`) omit `system_updates`.
 
-```json
-"system_updates": [
-  {"manager": "pacman", "channel": "pacman", "listed": true, "count": 1, "updates": [{"name": "linux", "installed": "6.17.8.arch1-1", "latest": "6.17.9.arch1-1"}], "note": "Checked against the mirrors with checkupdates in the last 15 minutes."}
-]
-```
+### System runs, reboots, and service restarts
 
-`listed` is false when the list could not be read, and `note` says why. Unavailable version fields are empty strings. Named checks omit `system_updates`. Update runs in `report` mode can also include the field.
+A plain run handles available system managers first (`system:MANAGER`). `aiup resume` and `aiup retry` include eligible saved system rows alongside tool work. Use `aiup system [--yes]` for just the system update lane. With the default `auto` setting or with `--yes`, `aiup system` runs without prompting; with `ask` or `report`, it asks once in a terminal. Without a terminal, `sudo` runs as `sudo -n`.
 
-#### System runs, reboots and service restarts
-
-A plain run handles available system managers first, with rows named `system:MANAGER`. Resume and retry pick eligible saved system rows along with saved tool work. Use `aiup system` for just the system managers. With the default `auto` setting or with `--yes`, that command skips the confirmation. With `ask` or `report`, it otherwise asks once and needs a terminal. Without a terminal, sudo runs as `sudo -n`.
-
-When a system or firmware upgrade runs and aiup has a reboot signal to read, it prints one of these lines:
-
-- `Reboot needed: ` and a short reason
-- `No reboot needed.`
-- `Could not tell if a reboot is needed: ` and what is missing
-
-Services that need a restart follow on one line, `Services to restart: ...`. aiup never reboots or restarts anything. It reads:
+When a system or firmware upgrade runs and a reboot signal is available, aiup reports it in the table output and in the `reboot` field of run JSON (`needed`, `reason`, and `services`). aiup never reboots computers or restarts services.
 
 | System | Signals |
 | --- | --- |
-| Debian, Ubuntu | `/var/run/reboot-required` and its `.pkgs` list, then `needrestart -b -r l` (list only) when installed. needrestart runs as you, so it can miss services other users run. Plain Debian without needrestart can't tell. |
-| Arch | The running kernel (`uname -r`) has no `/usr/lib/modules/<release>` folder any more |
-| Fedora | `dnf needs-restarting -r` (exit 1 with "Reboot is required") and `-s` for services. It comes with dnf-plugins-core. |
-| openSUSE | `/run/reboot-needed` and `zypper needs-rebooting` (exit 102) |
-| Linux firmware | fwupd device and update history states for firmware waiting to apply at the next boot |
-| Windows Update | The installer result and the Windows Update Agent's restart status |
+| macOS | `softwareupdate` restart indicators |
+| Debian, Ubuntu | `/var/run/reboot-required` and its `.pkgs` list, plus `needrestart -b -r l` when installed |
+| Arch | The running kernel (`uname -r`) no longer has `/usr/lib/modules/<release>` |
+| Fedora | `dnf needs-restarting -r` and `-s` (from `dnf-plugins-core`) |
+| openSUSE | `/run/reboot-needed` and `zypper needs-rebooting` |
+| Linux firmware | `fwupd` updates waiting for next boot |
+| Windows Update | Windows Update Agent restart status |
 
-The lines go to stderr. JSON from a plain run or `aiup system` includes a `reboot` field. It is null when no applicable reboot status was collected.
-
-```json
-"reboot": {"needed": true, "reason": "the running kernel 6.17.8-arch1-1 is no longer installed", "services": []}
-```
-
-`needed` is true, false, or null when aiup could not tell.
-
-When `aiup system --json` stops before it runs anything (no system package manager here, no terminal to ask in, or you answered no), stdout still gets one small run document, so a pipe always gets JSON. It has an empty `tools` list, empty `counts`, `reboot` null, and two fields only this case has: `exit_code` (the exit status aiup ends with) and `note` (the same short reason printed on stderr):
+In `ask` or `report` mode, `aiup system --json` requires `--yes` to apply updates. Without confirmation, it returns an `aiup-run-v1` document with an empty tool list.
 
 ```json
-{"schema": "aiup-run-v1", "mode": "update", "platform": "linux", "duration": 0, "interrupted": false, "counts": {}, "tools": [], "exit_code": 1, "note": "aiup system needs a terminal; run aiup in a terminal.", "reboot": null}
+{"schema": "aiup-run-v1", "mode": "system", "platform": "linux", "duration": 0, "interrupted": false, "counts": {}, "log": null, "tools": [], "since_last_run": null, "system_updates": [], "reboot": null, "freed_bytes": 0, "exit_code": 1, "note": "aiup system --json needs --yes"}
 ```
 
 ## Notifications
 
-`aiup notify` prints one summary line and shows a macOS notification when updates are ready. See [notify.md](notify.md) for cron and launchd examples.
+`aiup notify` prints one summary line and shows a desktop notification on macOS, Linux, or Windows when updates are ready. See [notify.md](notify.md) for scheduling examples.
 
 ## Apple software and App Store updates (macOS)
 
-A plain run checks Apple software updates through `softwareupdate` and installs eligible updates by default. `aiup check` and `aiup plan` show them as `sw:` items. The ID contains the URL-encoded update label. Check and run JSON carry them in the tool rows. Major macOS upgrades stay listed for you to install in System Settings. When an installed update calls for a restart, aiup prints `Reboot needed to finish macOS updates.` Restart the Mac when you're ready.
+A plain macOS run checks Apple software updates through `softwareupdate` and installs eligible updates by default (`sw:` IDs). Major macOS upgrades stay listed for you to install in System Settings.
 
-Install `mas` with `brew install mas` and sign in to the App Store app to update its apps. The lane defaults to `auto`. Use `aiup settings mas report` to list updates or `aiup settings mas off` to skip them. App IDs look like `mas:APPID`. Linux and Windows ignore these IDs when importing preferences from a Mac.
+Install `mas` with `brew install mas` and sign in to the Mac App Store to update App Store apps (`mas:APPID`). The lane defaults to `auto`; use `aiup settings mas report` to list updates or `aiup settings mas off` to skip them. Linux and Windows ignore `mas:` IDs when importing preferences exported from macOS.
 
 ## Export and import
 
 ```bash
-aiup export my-mac.json      # save this Mac's setup (never overwrites an existing file)
-aiup export                  # or print it to stdout
-aiup import my-mac.json --dry-run   # on the other Mac: show what it would add
-aiup import my-mac.json             # show it, ask once, then install
+aiup export my-setup.json            # save setup to a new file (never overwrites)
+aiup export                          # print export JSON to stdout
+aiup import my-setup.json --dry-run  # preview what would be merged and installed
+aiup import my-setup.json            # preview, confirm once, then apply
 ```
 
 The export file (schema `aiup-export-v1`) holds:
 
-- `tools`: the catalog tools installed here
-- `homebrew.formulae`: the Homebrew formulae you installed yourself (from `brew leaves --installed-on-request`, so dependencies are left out), apart from the ones the catalog already covers
-- `homebrew.casks`: the Homebrew apps installed here that the catalog does not cover
-- `preferences`: your exclusions, holds, named groups and cleanup setting
+- `tools`: installed portable catalog tools
+- `packages`: installed extra packages grouped by package manager
+- `homebrew.formulae` and `homebrew.casks`: Homebrew extras outside the catalog (when present)
+- `preferences`: exclusions, holds, named groups, extras settings, and update settings (`cleanup`, `system`, `mas`, `aur`, `recipes`, `sudo`)
 
-It has no paths, host names or account details. The file is written readable only by you.
+Local recipes (`usr:`), file paths, hostnames, and account credentials are never included. Export files are created with private permissions (`0600` on Unix) and never overwrite an existing file.
 
-`aiup import` changes nothing until you answer yes:
+`aiup import` changes nothing until you confirm in a terminal (or preview with `--dry-run`):
 
-1. It lists the tools, Homebrew formulae and apps that are missing on this Mac, any third-party Homebrew taps they come from, and the preferences it will add.
-2. Tools already here are left as they are. A tool excluded in the file or on this Mac is not installed. IDs this version of aiup does not know are listed and skipped.
-3. After you confirm, it adds the preferences (exclusions are added, the later of two hold dates wins, a group with the same name is replaced, the cleanup setting is taken from the file when the exporting Mac had chosen one), installs the Homebrew formulae and apps, then installs the catalog tools the same way `aiup only` does, with the usual report.
-
-It needs a terminal for the question. An import file must be under 1 MiB.
+1. It reads the export file (must be under 1 MiB and schema `aiup-export-v1`), filters out platform-inapplicable IDs (such as `mas:` or `bc:` on non-macOS systems), and previews missing tools to install.
+2. Already-installed tools stay untouched, and excluded tools are skipped.
+3. After you confirm, it merges preferences (adding exclusions, keeping the later hold date, updating groups and settings) and installs missing tools through their configured providers.

@@ -1,6 +1,8 @@
 # TUI research review
 
-The catalog now has three different list sizes:
+> **Historical note:** This document records the earlier macOS `fzf` picker design and the October 2026 layout pass. aiup v2 ships a built-in native Rust TUI (Ratatui + `nucleo-matcher`) with no `fzf` dependency, no `homebrew/available` lazy catalog, and no `di:app:` or `~/Library` cleanup prompts. See [README.md](../README.md#-keys) for current v2 keys and behavior.
+
+The catalog had three different list sizes in the earlier macOS picker:
 
 1. the curated managed catalog (small enough for an overview);
 2. local detections (specific to each Mac); and
@@ -20,7 +22,7 @@ These should not be presented as one undifferentiated scroll. The current TUI ke
 | Need to find one item | fzf's query searches the entire catalog, including rows inside collapsed categories; the focused Homebrew view is generated from the user's local taps. |
 | Unknown local software | A final `detected` category shows app, npm, uv, and PATH evidence as detected-only rows with source, version, location, and source subtotals. |
 | Need context without leaving the list | The preview pane shows official docs for managed entries and source/version/path plus a Google search for detections. `ctrl-/` toggles the preview. |
-| Risk of an accidental mutation | Detected rows never enter an update action because aiup has no verified owner/updater contract. Detected app rows expose an exact-path cleanup preview and require `--apply` plus confirmation to move candidates to Trash. |
+| Risk of an accidental mutation | Detected rows never enter an update action because aiup has no verified owner/updater contract. |
 | Need to know what Enter will do | Rows show a state mark, an `on disk` note, and lifecycle tags such as `sunset`; the preview's `action` line names what Enter does and shows dependency readiness. |
 
 ## Implemented improvements
@@ -40,7 +42,7 @@ These should not be presented as one undifferentiated scroll. The current TUI ke
 ### Explainable maintenance
 
 - The preview's `action` line distinguishes `update`, `install`, `switch to Homebrew` and detected-only rows; lifecycle warnings show on the row itself.
-- Previews show dependency closure and whether each prerequisite is ready or missing. Detected previews show a Google search URL and, for app bundles, the cleanup command.
+- Previews showed dependency closure and whether each prerequisite was ready or missing.
 - Update runs summarize completed, removed, skipped, detected-only, failed, and cancelled work.
 
 ## List layout (2026-10-14)

@@ -5,14 +5,14 @@
 
 #![cfg(windows)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Error, ErrorKind};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
@@ -26,8 +26,9 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
@@ -45,6 +46,7 @@ use winreg::{RegKey, RegValue};
 use crate::error::Result;
 
 const STILL_ACTIVE: u32 = 259;
+const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
 const UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 
 /// Returns true if the current process has an elevated administrator token.
@@ -69,30 +71,88 @@ pub fn is_elevated() -> bool {
     }
 }
 
-/// Returns true if `pid` refers to a running Windows process.
+/// Returns true if `pid` refers to a running Windows process accessible to this user.
 pub fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    // SAFETY: Opens a limited-query handle to `pid`, reads exit code, and closes the handle.
+    // SAFETY: Opens a handle to `pid`, checks termination state, and closes it.
+    // `ERROR_ACCESS_DENIED` typically indicates a protected/SYSTEM process (such as
+    // a recycled service PID) rather than our user-owned process.
     unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
+        if !handle.is_null() {
+            let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+            let _ = CloseHandle(handle);
+            return alive;
+        }
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
-            return GetLastError() == ERROR_ACCESS_DENIED;
+            return false;
         }
         let mut exit_code: u32 = 0;
         let ok = GetExitCodeProcess(handle, &mut exit_code);
         let _ = CloseHandle(handle);
-        if ok == 0 {
-            return true;
-        }
-        exit_code == STILL_ACTIVE
+        ok != 0 && exit_code == STILL_ACTIVE
     }
+}
+
+/// Returns the OS-recorded process creation time in milliseconds since the Unix
+/// epoch, or `None` when `pid` is not running or inaccessible.
+pub fn process_started_ms(pid: u32) -> Option<u64> {
+    if !pid_alive(pid) {
+        return None;
+    }
+    let ticks = process_creation_ticks(pid)?;
+    ticks
+        .checked_sub(WINDOWS_TO_UNIX_EPOCH_100NS)
+        .map(|delta| delta / 10_000)
+}
+
+pub(super) fn process_creation_ticks(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: Opens a limited-query handle, reads creation FILETIME, and closes the handle.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let ticks = handle_creation_ticks(handle);
+        let _ = CloseHandle(handle);
+        ticks
+    }
+}
+
+unsafe fn handle_creation_ticks(handle: HANDLE) -> Option<u64> {
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut user = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    Some(((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64))
 }
 
 /// RAII wrapper around a Win32 Job Object configured with
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Dropping this guard closes the job
-/// handle and terminates all processes in the job tree.
+/// handle and terminates all processes in the job tree unless [`JobGuard::disarm`]
+/// was called after normal child exit.
 pub struct JobGuard(windows_sys::Win32::Foundation::HANDLE);
 
 // SAFETY: Win32 Job Object handles are process-global kernel handles that can
@@ -111,6 +171,30 @@ impl JobGuard {
             }
         }
     }
+
+    /// Clears `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and closes the job handle so
+    /// legitimate background installer helpers spawned by a normally-exiting
+    /// child are not terminated when this guard is dropped.
+    pub fn disarm(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is owned exclusively by this guard. Clearing
+            // `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` before `CloseHandle` leaves
+            // surviving job members alive on normal exit.
+            unsafe {
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+                let _ = SetInformationJobObject(
+                    self.0,
+                    JobObjectExtendedLimitInformation,
+                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION)
+                        .cast::<core::ffi::c_void>(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
 }
 
 impl Drop for JobGuard {
@@ -122,6 +206,85 @@ impl Drop for JobGuard {
             }
             self.0 = std::ptr::null_mut();
         }
+    }
+}
+
+/// Best-effort fallback that terminates `root_pid` and any descendant processes
+/// using Toolhelp32 while checking process creation times to avoid hitting
+/// recycled PIDs.
+pub(super) fn terminate_process_tree(root_pid: u32, root_creation: Option<u64>) {
+    let self_pid = std::process::id();
+    if root_pid == 0 || root_pid == self_pid {
+        return;
+    }
+
+    let mut by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+    // SAFETY: Creates a Toolhelp32 process snapshot, iterates entries, and closes it.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return;
+        }
+
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+        let mut ok = Process32FirstW(snap, &mut entry);
+        while ok != 0 {
+            let pid = entry.th32ProcessID;
+            let ppid = entry.th32ParentProcessID;
+            if pid != 0 && pid != self_pid && ppid != 0 {
+                by_parent.entry(ppid).or_default().push(pid);
+            }
+            ok = Process32NextW(snap, &mut entry);
+        }
+        let _ = CloseHandle(snap);
+    }
+
+    let mut descendants = Vec::new();
+    let mut visited = HashSet::new();
+    let mut stack = vec![root_pid];
+    visited.insert(root_pid);
+
+    while let Some(parent) = stack.pop() {
+        if let Some(children) = by_parent.remove(&parent) {
+            for child_pid in children {
+                if visited.insert(child_pid) {
+                    descendants.push(child_pid);
+                    stack.push(child_pid);
+                }
+            }
+        }
+    }
+
+    // Terminate descendants first, then the root process if it still matches.
+    for pid in descendants {
+        terminate_verified_pid(pid, root_creation, false);
+    }
+    terminate_verified_pid(root_pid, root_creation, true);
+}
+
+fn terminate_verified_pid(pid: u32, root_creation: Option<u64>, exact_root: bool) {
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    // SAFETY: Opens the target process, verifies creation time against `root_creation`,
+    // terminates it when verified, and closes the handle.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, pid);
+        if handle.is_null() {
+            return;
+        }
+        let allowed = match (root_creation, handle_creation_ticks(handle)) {
+            (Some(expected), Some(actual)) if exact_root => actual == expected,
+            (Some(expected), Some(actual)) => actual >= expected,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        if allowed {
+            let _ = TerminateProcess(handle, 1);
+        }
+        let _ = CloseHandle(handle);
     }
 }
 
@@ -346,10 +509,11 @@ pub fn setup_path(dirs: &[PathBuf]) -> Result<Vec<String>> {
     let (current_raw, was_expand_sz) = match env_key.get_raw_value("Path") {
         Ok(raw) => {
             let expand = raw.vtype == RegType::REG_EXPAND_SZ;
-            let text = env_key.get_value::<String, _>("Path").unwrap_or_default();
+            let text = env_key.get_value::<String, _>("Path")?;
             (text, expand)
         }
-        Err(_) => (String::new(), false),
+        Err(err) if err.kind() == ErrorKind::NotFound => (String::new(), false),
+        Err(err) => return Err(err.into()),
     };
 
     let mut entries: Vec<String> = current_raw
@@ -367,7 +531,7 @@ pub fn setup_path(dirs: &[PathBuf]) -> Result<Vec<String>> {
     let mut changed = false;
     for dir in dirs {
         let s = dir.to_string_lossy().trim().to_string();
-        if s.is_empty() {
+        if s.is_empty() || s.chars().any(|ch| matches!(ch, '\n' | '\r' | '\0' | ';')) {
             continue;
         }
         let key = normalize_win_path_key(&s);

@@ -15,9 +15,12 @@ use std::os::unix::process::CommandExt;
 use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::Result;
+use crate::timeutil;
 
 const TARGET_NOFILE: libc::rlim_t = 4096;
 const PATH_BLOCK_START: &str = "# >>> aiup PATH >>>";
@@ -64,7 +67,8 @@ pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-/// Checks whether `pid` currently exists without sending a fatal signal.
+/// Checks whether `pid` currently exists, is not a zombie, and is owned/accessible
+/// by this user without sending a fatal signal.
 pub fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -75,18 +79,67 @@ pub fn pid_alive(pid: u32) -> bool {
     if raw_pid <= 0 {
         return false;
     }
-    // SAFETY: `kill(pid, 0)` only checks existence/permissions.
-    let rc = unsafe { libc::kill(raw_pid, 0) };
-    if rc == 0 {
-        return true;
+    // SAFETY: `kill(pid, 0)` only checks process existence and signal permission.
+    // `EPERM` means the PID belongs to another user (such as a recycled system PID),
+    // so treat it as not our live process.
+    if unsafe { libc::kill(raw_pid, 0) } != 0 {
+        return false;
     }
-    Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    !process_info(raw_pid).is_some_and(|info| info.zombie)
+}
+
+/// Returns the OS-recorded process start time in milliseconds since the Unix
+/// epoch, or `None` when `pid` is not running, inaccessible, or unsupported.
+pub fn process_started_ms(pid: u32) -> Option<u64> {
+    if !pid_alive(pid) {
+        return None;
+    }
+    let raw_pid = libc::pid_t::try_from(pid).ok()?;
+    let info = process_info(raw_pid)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        Some(
+            info.start
+                .0
+                .saturating_mul(1000)
+                .saturating_add(info.start.1 / 1000),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let boot_secs = linux_boot_time_secs()?;
+        // SAFETY: `sysconf(_SC_CLK_TCK)` is thread-safe and has no preconditions.
+        let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if clk_tck <= 0 {
+            return None;
+        }
+        let ticks_ms = (info.start.0 as u128).saturating_mul(1000) / (clk_tck as u128);
+        boot_secs
+            .saturating_mul(1000)
+            .checked_add(u64::try_from(ticks_ms).ok()?)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = info;
+        None
+    }
 }
 
 type ProcessStart = (u64, u64);
 
+struct ProcessInfo {
+    parent: libc::pid_t,
+    pgid: libc::pid_t,
+    start: ProcessStart,
+    zombie: bool,
+}
+
 pub(super) struct UnixProcessTree {
     root: libc::pid_t,
+    root_start: Option<ProcessStart>,
     use_group: bool,
     descendants: HashMap<libc::pid_t, ProcessStart>,
 }
@@ -99,15 +152,17 @@ impl UnixProcessTree {
         }
         // SAFETY: `getpgrp` has no preconditions.
         let use_group = is_pgroup_leader && root != unsafe { libc::getpgrp() };
+        let root_start = process_info(root).map(|info| info.start);
         Some(Self {
             root,
+            root_start,
             use_group,
             descendants: HashMap::new(),
         })
     }
 
     pub(super) fn collect_descendants(&mut self, root_unreaped: bool) {
-        if self.use_group || (!root_unreaped && self.descendants.is_empty()) {
+        if !root_unreaped && self.descendants.is_empty() {
             return;
         }
         let mut pending: Vec<_> = root_unreaped.then_some(self.root).into_iter().collect();
@@ -116,12 +171,19 @@ impl UnixProcessTree {
             if pid <= 1 || pid == self.root || pid as u32 == std::process::id() {
                 continue;
             }
-            if let Some((parent, start)) = process_info(pid) {
-                // Previously seen descendants may have been reparented after SIGTERM.
-                if self.descendants.get(&pid) == Some(&start) {
+            if let Some(info) = process_info(pid) {
+                // Previously seen descendants may have been reparented after SIGTERM,
+                // and processes in our child's group may have been reparented before walk.
+                if self.descendants.get(&pid) == Some(&info.start) {
+                    pending.push(pid);
+                } else if self.use_group && root_unreaped && info.pgid == self.root {
+                    self.descendants.insert(pid, info.start);
                     pending.push(pid);
                 }
-                by_parent.entry(parent).or_default().push((pid, start));
+                by_parent
+                    .entry(info.parent)
+                    .or_default()
+                    .push((pid, info.start));
             }
         }
         while let Some(parent) = pending.pop() {
@@ -135,21 +197,49 @@ impl UnixProcessTree {
     }
 
     pub(super) fn signal(&self, signal: libc::c_int, root_unreaped: bool) {
-        if self.use_group {
-            // SAFETY: This group is separate from our own and its ID is greater than 1.
-            let _ = unsafe { libc::killpg(self.root, signal) };
-        }
         if root_unreaped {
-            // SAFETY: The child PID is still owned by the caller and is greater than 1.
-            let _ = unsafe { libc::kill(self.root, signal) };
+            let root_matches = match self.root_start {
+                Some(expected) => {
+                    process_info(self.root).is_some_and(|info| info.start == expected)
+                }
+                None => true,
+            };
+            if root_matches {
+                if self.use_group {
+                    // SAFETY: This group is separate from our own, its leader is unreaped,
+                    // and its ID is greater than 1.
+                    let _ = unsafe { libc::killpg(self.root, signal) };
+                }
+                // SAFETY: The child PID is still owned by the caller and is greater than 1.
+                let _ = unsafe { libc::kill(self.root, signal) };
+            }
         }
         for (&pid, &start) in &self.descendants {
-            if process_info(pid).is_some_and(|(_, current_start)| current_start == start) {
-                // SAFETY: This positive PID matched a captured descendant.
-                let _ = unsafe { libc::kill(pid, signal) };
+            if let Some(info) = process_info(pid) {
+                if info.start == start
+                    && !info.zombie
+                    && !(self.use_group && root_unreaped && info.pgid == self.root)
+                {
+                    // SAFETY: This positive PID matched a captured live descendant.
+                    let _ = unsafe { libc::kill(pid, signal) };
+                }
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_boot_time_secs() -> Option<u64> {
+    static BTIME: OnceLock<Option<u64>> = OnceLock::new();
+    *BTIME.get_or_init(|| {
+        let content = fs::read_to_string("/proc/stat").ok()?;
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("btime ") {
+                return rest.trim().parse::<u64>().ok();
+            }
+        }
+        None
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -161,20 +251,27 @@ fn process_ids() -> impl Iterator<Item = libc::pid_t> {
 }
 
 #[cfg(target_os = "linux")]
-fn process_info(pid: libc::pid_t) -> Option<(libc::pid_t, ProcessStart)> {
+fn process_info(pid: libc::pid_t) -> Option<ProcessInfo> {
     let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
     // The process name can contain spaces, ')' and non-UTF-8 bytes.
     let name_end = stat.iter().rposition(|&byte| byte == b')')?;
     let mut fields = std::str::from_utf8(&stat[name_end + 1..])
         .ok()?
         .split_ascii_whitespace();
-    let parent = fields.nth(1)?.parse().ok()?; // Field 4: PPID.
-    let start = fields.nth(17)?.parse().ok()?; // Field 22: start time.
-    Some((parent, (start, 0)))
+    let state = fields.next()?; // Field 3: process state.
+    let parent = fields.next()?.parse().ok()?; // Field 4: PPID.
+    let pgid = fields.next()?.parse().ok()?; // Field 5: PGRP.
+    let start = fields.nth(16)?.parse().ok()?; // Field 22: start time in clock ticks.
+    Some(ProcessInfo {
+        parent,
+        pgid,
+        start: (start, 0),
+        zombie: matches!(state, "Z" | "X" | "x"),
+    })
 }
 
 #[cfg(target_os = "macos")]
-fn process_info(pid: libc::pid_t) -> Option<(libc::pid_t, ProcessStart)> {
+fn process_info(pid: libc::pid_t) -> Option<ProcessInfo> {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     // SAFETY: The buffer has exactly the size of the requested BSD info structure.
@@ -187,7 +284,13 @@ fn process_info(pid: libc::pid_t) -> Option<(libc::pid_t, ProcessStart)> {
     // SAFETY: A full-size response initializes the BSD info structure.
     let info = unsafe { info.assume_init() };
     let parent = libc::pid_t::try_from(info.pbi_ppid).ok()?;
-    Some((parent, (info.pbi_start_tvsec, info.pbi_start_tvusec)))
+    let pgid = libc::pid_t::try_from(info.pbi_pgid).ok()?;
+    Some(ProcessInfo {
+        parent,
+        pgid,
+        start: (info.pbi_start_tvsec, info.pbi_start_tvusec),
+        zombie: info.pbi_status == libc::SZOMB,
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -196,7 +299,7 @@ fn process_ids() -> std::iter::Empty<libc::pid_t> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn process_info(_pid: libc::pid_t) -> Option<(libc::pid_t, ProcessStart)> {
+fn process_info(_pid: libc::pid_t) -> Option<ProcessInfo> {
     None
 }
 
@@ -378,7 +481,7 @@ fn extract_app_bundle_path(exe_path: &Path) -> Option<PathBuf> {
 pub fn move_to_trash(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     let abs = absolute_no_follow(path)?;
-    let home = home_dir()?;
+    let home = crate::paths::home_dir()?;
 
     if abs == Path::new("/") || abs == home {
         return Err(Error::new(
@@ -599,7 +702,13 @@ fn spawn_detached(program: &Path, args: &[&str]) -> Result<()> {
             Ok(())
         });
     }
-    let _child = cmd.spawn()?;
+    let mut child = cmd.spawn()?;
+    // Reap the detached opener in a tiny helper thread so it does not linger as a zombie.
+    let _ = std::thread::Builder::new()
+        .name("aiup-reap".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
     Ok(())
 }
 
@@ -726,9 +835,20 @@ impl Drop for SudoKeepalive {
     }
 }
 
-/// Updates user shell rc files (`~/.zshrc`, `~/.bashrc`, `~/.profile`, or
-/// `~/.config/fish/conf.d/aiup.fish`) with an idempotent `# >>> aiup PATH >>>` block.
-/// Returns the list of modified file paths.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum BlockPlacement {
+    Top,
+    Bottom,
+}
+
+/// Updates user shell rc/profile files (`~/.zshenv`, `~/.zprofile`, `~/.zshrc`,
+/// `~/.bashrc`, `~/.bash_profile`, `~/.profile`, or `~/.config/fish/conf.d/aiup.fish`)
+/// with an idempotent `# >>> aiup PATH >>>` block.
+///
+/// Inserts the block at the top of `~/.bashrc` so non-interactive SSH bash
+/// invocations apply PATH before distro early-return guards, updates `~/.zshenv`
+/// for non-interactive SSH zsh invocations, and keeps `~/.zprofile` in parity on
+/// macOS. Returns the list of modified file paths.
 pub fn setup_path(dirs: &[PathBuf]) -> Result<Vec<String>> {
     let mut clean_dirs: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
@@ -737,7 +857,7 @@ pub fn setup_path(dirs: &[PathBuf]) -> Result<Vec<String>> {
             .as_os_str()
             .as_bytes()
             .iter()
-            .any(|&byte| matches!(byte, b'\n' | b'\r' | b'\0'))
+            .any(|&byte| matches!(byte, b'\n' | b'\r' | b'\0' | b':'))
         {
             continue;
         }
@@ -750,52 +870,68 @@ pub fn setup_path(dirs: &[PathBuf]) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
 
-    let home = home_dir()?;
+    let home = crate::paths::home_dir()?;
     let shell = std::env::var("SHELL").unwrap_or_default();
+    let shell_name = Path::new(&shell)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&shell);
     let mut updated = Vec::new();
 
-    let mut posix_targets: Vec<PathBuf> = Vec::new();
+    let mut posix_targets: Vec<(PathBuf, BlockPlacement)> = Vec::new();
+    let zshenv = home.join(".zshenv");
+    let zprofile = home.join(".zprofile");
     let zshrc = home.join(".zshrc");
     let bashrc = home.join(".bashrc");
+    let bash_profile = home.join(".bash_profile");
     let profile = home.join(".profile");
 
-    if shell.contains("zsh") || zshrc.exists() || cfg!(target_os = "macos") {
-        posix_targets.push(zshrc);
-    }
-    if shell.contains("bash") || bashrc.exists() {
-        posix_targets.push(bashrc);
-    }
-    if posix_targets.is_empty() || (!shell.contains("zsh") && !shell.contains("bash") && profile.exists()) {
-        posix_targets.push(profile);
+    let want_zsh = shell_name == "zsh"
+        || cfg!(target_os = "macos")
+        || zshrc.exists()
+        || zprofile.exists()
+        || zshenv.exists();
+    if want_zsh {
+        posix_targets.push((zshenv, BlockPlacement::Bottom));
+        if cfg!(target_os = "macos") || zprofile.exists() {
+            posix_targets.push((zprofile, BlockPlacement::Bottom));
+        }
+        if shell_name == "zsh" || zshrc.exists() {
+            posix_targets.push((zshrc, BlockPlacement::Bottom));
+        }
     }
 
-    let escaped_posix: Vec<String> = clean_dirs.iter().map(|d| escape_double_quoted(d)).collect();
-    let posix_block = format!(
-        "{PATH_BLOCK_START}\nexport PATH=\"{}:$PATH\"\n{PATH_BLOCK_END}",
-        escaped_posix.join(":")
-    );
+    let want_bash = shell_name == "bash" || bashrc.exists() || bash_profile.exists();
+    if want_bash {
+        // Place at the top of `.bashrc` so non-interactive SSH shells update PATH
+        // before distro guards like `case $- in *i*) ;; *) return;; esac`.
+        posix_targets.push((bashrc, BlockPlacement::Top));
+        if bash_profile.exists() || (cfg!(target_os = "macos") && shell_name == "bash") {
+            posix_targets.push((bash_profile, BlockPlacement::Bottom));
+        }
+    }
 
-    for target in posix_targets {
-        if upsert_path_block(&target, &posix_block)? {
+    let want_profile = !cfg!(target_os = "macos")
+        || posix_targets.is_empty()
+        || matches!(shell_name, "sh" | "dash" | "ksh")
+        || (!want_zsh && !want_bash && profile.exists());
+    if want_profile {
+        posix_targets.push((profile, BlockPlacement::Bottom));
+    }
+
+    for (target, placement) in posix_targets {
+        if upsert_posix_path_block(&target, &clean_dirs, placement)? {
             updated.push(target.to_string_lossy().into_owned());
         }
     }
 
     let fish_dir = home.join(".config").join("fish");
-    if shell.contains("fish") || fish_dir.is_dir() {
+    if shell_name == "fish" || fish_dir.is_dir() {
         let fish_conf = fish_dir.join("conf.d").join("aiup.fish");
         if let Some(parent) = fish_conf.parent() {
             fs::create_dir_all(parent)?;
         }
-        let fish_args: Vec<String> = clean_dirs
-            .iter()
-            .map(|d| format!("\"{}\"", escape_double_quoted(d)))
-            .collect();
-        let fish_block = format!(
-            "{PATH_BLOCK_START}\nfish_add_path -p {}\n{PATH_BLOCK_END}",
-            fish_args.join(" ")
-        );
-        if upsert_path_block(&fish_conf, &fish_block)? {
+        if upsert_fish_path_block(&fish_conf, &clean_dirs)? {
             updated.push(fish_conf.to_string_lossy().into_owned());
         }
     }
@@ -803,26 +939,35 @@ pub fn setup_path(dirs: &[PathBuf]) -> Result<Vec<String>> {
     Ok(updated)
 }
 
-/// Prepends `/opt/homebrew/bin`, `/opt/homebrew/sbin`, `/usr/local/bin`, and
-/// `~/.local/bin` to the process `PATH` if missing.
+/// Prepends existing fallback Homebrew/user directories to the process `PATH`
+/// if missing.
 ///
 /// Must be called during single-threaded startup before spawning tasks.
 pub fn ensure_user_paths_in_env() {
-    let mut desired: Vec<PathBuf> = vec![
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/opt/homebrew/sbin"),
-        PathBuf::from("/usr/local/bin"),
-    ];
-    if let Ok(home) = home_dir() {
+    let mut desired: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        desired.push(PathBuf::from("/opt/homebrew/bin"));
+        desired.push(PathBuf::from("/opt/homebrew/sbin"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        desired.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
+        desired.push(PathBuf::from("/home/linuxbrew/.linuxbrew/sbin"));
+    }
+    desired.push(PathBuf::from("/usr/local/bin"));
+    if let Ok(home) = crate::paths::home_dir() {
         desired.push(home.join(".local").join("bin"));
     }
 
     let current_os = std::env::var_os("PATH").unwrap_or_default();
-    let existing: Vec<PathBuf> = std::env::split_paths(&current_os).collect();
+    let existing: Vec<PathBuf> = std::env::split_paths(&current_os)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
 
     let mut to_prepend: Vec<PathBuf> = Vec::new();
     for dir in desired {
-        if !existing.iter().any(|p| p == &dir) {
+        if dir.is_dir() && !existing.iter().any(|p| p == &dir) {
             to_prepend.push(dir);
         }
     }
@@ -843,13 +988,6 @@ pub fn ensure_user_paths_in_env() {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
-
-fn home_dir() -> Result<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| Error::new(ErrorKind::NotFound, "HOME environment variable is not set").into())
-}
 
 fn absolute_no_follow(path: &Path) -> Result<PathBuf> {
     let abs = if path.is_absolute() {
@@ -957,14 +1095,153 @@ fn escape_double_quoted(s: &str) -> String {
     out
 }
 
-fn upsert_path_block(path: &Path, block: &str) -> Result<bool> {
-    let existing = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.into()),
-    };
+fn escape_fish_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '"' | '\\' | '$') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
 
+fn unescape_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                if matches!(next, '"' | '\\' | '$' | '`') {
+                    out.push(next);
+                } else {
+                    out.push('\\');
+                    out.push(next);
+                }
+            } else {
+                out.push('\\');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn merge_dirs(existing_dirs: Vec<String>, new_dirs: &[String]) -> Vec<String> {
+    let mut merged = Vec::new();
+    let mut seen = HashSet::new();
+    for dir in existing_dirs.into_iter().chain(new_dirs.iter().cloned()) {
+        if !dir.is_empty()
+            && !dir
+                .bytes()
+                .any(|byte| matches!(byte, b'\n' | b'\r' | b'\0' | b':'))
+            && seen.insert(dir.clone())
+        {
+            merged.push(dir);
+        }
+    }
+    merged
+}
+
+fn extract_posix_block_dirs(block_lines: &[&str]) -> Vec<String> {
+    let mut legacy_dirs = Vec::new();
+    let mut case_dirs = Vec::new();
+    for &raw in block_lines {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("*) export PATH=\"") {
+            if let Some(body) = rest
+                .strip_suffix("${PATH:+:$PATH}\" ;;")
+                .or_else(|| rest.strip_suffix(":$PATH\" ;;"))
+            {
+                let unescaped = unescape_double_quoted(body);
+                if !unescaped.is_empty() {
+                    case_dirs.push(unescaped);
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("export PATH=\"") {
+            if let Some(body) = rest
+                .strip_suffix(":$PATH\"")
+                .or_else(|| rest.strip_suffix("${PATH:+:$PATH}\""))
+            {
+                for part in body.split(':') {
+                    let unescaped = unescape_double_quoted(part);
+                    if !unescaped.is_empty() {
+                        legacy_dirs.push(unescaped);
+                    }
+                }
+            }
+        }
+    }
+    // `format_posix_path_block` emits `case` blocks in reverse order so the
+    // first logical directory ends up earliest in PATH; reverse back to keep
+    // repeated `setup_path` calls idempotent.
+    case_dirs.reverse();
+    legacy_dirs.extend(case_dirs);
+    legacy_dirs
+}
+
+fn format_posix_path_block(dirs: &[String]) -> String {
+    let mut lines = Vec::with_capacity(dirs.len() * 4 + 2);
+    lines.push(PATH_BLOCK_START.to_string());
+    // Emit in reverse order so the earliest directory ends up first in PATH.
+    for dir in dirs.iter().rev() {
+        let escaped = escape_double_quoted(dir);
+        lines.push("case \":${PATH:-}:\" in".to_string());
+        lines.push(format!("  *:\"{escaped}\":*) ;;"));
+        lines.push(format!("  *) export PATH=\"{escaped}${{PATH:+:$PATH}}\" ;;"));
+        lines.push("esac".to_string());
+    }
+    lines.push(PATH_BLOCK_END.to_string());
+    lines.join("\n")
+}
+
+fn extract_fish_block_dirs(block_lines: &[&str]) -> Vec<String> {
+    let mut dirs = Vec::new();
+    for &raw in block_lines {
+        let trimmed = raw.trim();
+        let Some(rest) = trimmed.strip_prefix("fish_add_path -p ") else {
+            continue;
+        };
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            if ch != '"' {
+                continue;
+            }
+            let mut buf = String::new();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        buf.push(next);
+                    }
+                } else if c == '"' {
+                    break;
+                } else {
+                    buf.push(c);
+                }
+            }
+            if !buf.is_empty() {
+                dirs.push(buf);
+            }
+        }
+    }
+    dirs
+}
+
+fn format_fish_path_block(dirs: &[String]) -> String {
+    let fish_args: Vec<String> = dirs
+        .iter()
+        .map(|d| format!("\"{}\"", escape_fish_double_quoted(d)))
+        .collect();
+    format!(
+        "{PATH_BLOCK_START}\nfish_add_path -p {}\n{PATH_BLOCK_END}",
+        fish_args.join(" ")
+    )
+}
+
+fn split_existing_block(existing: &str) -> Result<(Vec<&str>, Vec<&str>)> {
     let mut kept: Vec<&str> = Vec::new();
+    let mut block_lines: Vec<&str> = Vec::new();
     let mut in_block = false;
     for line in existing.lines() {
         if line == PATH_BLOCK_START {
@@ -975,7 +1252,9 @@ fn upsert_path_block(path: &Path, block: &str) -> Result<bool> {
             in_block = false;
             continue;
         }
-        if !in_block {
+        if in_block {
+            block_lines.push(line);
+        } else {
             kept.push(line);
         }
     }
@@ -986,27 +1265,104 @@ fn upsert_path_block(path: &Path, block: &str) -> Result<bool> {
         )
         .into());
     }
-    while kept.last().is_some_and(|l| l.is_empty()) {
-        kept.pop();
-    }
+    Ok((kept, block_lines))
+}
 
+fn upsert_posix_path_block(
+    path: &Path,
+    new_dirs: &[String],
+    placement: BlockPlacement,
+) -> Result<bool> {
+    let existing = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let (kept, old_block_lines) = split_existing_block(&existing)?;
+    let existing_dirs = extract_posix_block_dirs(&old_block_lines);
+    let merged = merge_dirs(existing_dirs, new_dirs);
+    let block = format_posix_path_block(&merged);
+    write_upserted_block(path, &existing, kept, &block, placement)
+}
+
+fn upsert_fish_path_block(path: &Path, new_dirs: &[String]) -> Result<bool> {
+    let existing = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let (kept, old_block_lines) = split_existing_block(&existing)?;
+    let existing_dirs = extract_fish_block_dirs(&old_block_lines);
+    let merged = merge_dirs(existing_dirs, new_dirs);
+    let block = format_fish_path_block(&merged);
+    write_upserted_block(path, &existing, kept, &block, BlockPlacement::Bottom)
+}
+
+fn write_upserted_block(
+    path: &Path,
+    existing: &str,
+    mut kept: Vec<&str>,
+    block: &str,
+    placement: BlockPlacement,
+) -> Result<bool> {
     let mut new_text = String::new();
-    if !kept.is_empty() {
-        new_text.push_str(&kept.join("\n"));
-        new_text.push_str("\n\n");
+    match placement {
+        BlockPlacement::Bottom => {
+            while kept.last().is_some_and(|l| l.is_empty()) {
+                kept.pop();
+            }
+            if !kept.is_empty() {
+                new_text.push_str(&kept.join("\n"));
+                new_text.push_str("\n\n");
+            }
+            new_text.push_str(block);
+            new_text.push('\n');
+        }
+        BlockPlacement::Top => {
+            let shebang = kept
+                .first()
+                .copied()
+                .filter(|line| line.starts_with("#!"));
+            let start_idx = usize::from(shebang.is_some());
+            let mut rest = &kept[start_idx..];
+            while rest.first().is_some_and(|l| l.is_empty()) {
+                rest = &rest[1..];
+            }
+            while rest.last().is_some_and(|l| l.is_empty()) {
+                rest = &rest[..rest.len() - 1];
+            }
+            if let Some(line) = shebang {
+                new_text.push_str(line);
+                new_text.push_str("\n\n");
+            }
+            new_text.push_str(block);
+            if !rest.is_empty() {
+                new_text.push_str("\n\n");
+                new_text.push_str(&rest.join("\n"));
+            }
+            new_text.push('\n');
+        }
     }
-    new_text.push_str(block);
-    new_text.push('\n');
 
     if new_text == existing {
         return Ok(false);
     }
 
-    // Resolve symlinks on existing files so dotfile managers keep their link intact.
-    let target = if path.exists() {
-        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-    } else {
-        path.to_path_buf()
+    // Resolve symlinks on existing files so dotfile managers keep their link intact,
+    // and refuse to clobber dangling symlinks.
+    let target = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path).map_err(|err| {
+            Error::new(
+                err.kind(),
+                format!(
+                    "refusing to overwrite dangling symlink {}: {err}",
+                    path.display()
+                ),
+            )
+        })?,
+        Ok(_) => path.to_path_buf(),
+        Err(err) if err.kind() == ErrorKind::NotFound => path.to_path_buf(),
+        Err(err) => return Err(err.into()),
     };
     let mode = fs::metadata(&target)
         .map(|m| m.permissions().mode() & 0o7777)
@@ -1016,18 +1372,31 @@ fn upsert_path_block(path: &Path, block: &str) -> Result<bool> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("rc");
-    let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    let tmp_path = parent.join(format!(".{file_name}.aiup.{pid}.{nanos}.tmp"));
 
-    let mut tmp_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&tmp_path)?;
+    let mut created: Option<(PathBuf, fs::File)> = None;
+    for _ in 0..16 {
+        let candidate = parent.join(format!(".{file_name}.aiup.{}.tmp", timeutil::random_hex(8)));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let (tmp_path, mut tmp_file) = created.ok_or_else(|| {
+        Error::new(
+            ErrorKind::AlreadyExists,
+            format!("could not allocate temporary file next to {}", target.display()),
+        )
+    })?;
+
     if let Err(e) = tmp_file
         .write_all(new_text.as_bytes())
         .and_then(|()| tmp_file.sync_all())

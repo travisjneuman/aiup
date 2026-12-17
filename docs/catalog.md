@@ -1,4 +1,4 @@
-# Catalog (2026.12.12-01)
+# Catalog (2026.12.17-01)
 
 Generated from `aiup catalog --markdown`.
 
@@ -13,7 +13,7 @@ Runtimes and installers other tools need
 | `brew` | Homebrew: required for formulae, casks, and Node/npm on this system (not removable) | vendor |  |
 | `npm` | Node/npm via Homebrew (infrastructure; update-only, not removable) | pacman | winget |
 | `uv` | Astral uv/uvx: Python toolchain (also installs the uv-tool items) | script | script |
-| `fzf` | fzf fuzzy finder: required interactive catalog | pacman | winget |
+| `fzf` | fzf: command-line fuzzy finder | pacman | winget |
 | `deno` | Deno runtime | script | winget |
 | `bun` | Bun JavaScript runtime, bundler, test runner, and package manager | script | script |
 | `pnpm` | pnpm fast, disk-efficient JavaScript package manager (official npm package) | script | winget |
@@ -448,7 +448,79 @@ Development, search, data, and deployment utilities
 | `tmux` | tmux: terminal multiplexer | pacman |  |
 | `supabase` | Supabase CLI: local Postgres development and deploys | npm | scoop |
 | `vercel` | Vercel CLI: deploy and manage Vercel projects | npm | npm |
-| `android-cli` | Android CLI: Google tool for Android development with agents (android) | vendor | winget |
+| `android-cli` | Android CLI: Google tool for Android development with agents (android) | aur | winget |
 | `zellij` | Zellij: terminal workspace and multiplexer | pacman | winget |
 | `tailscale` | Tailscale: private WireGuard network between your computers | pacman | vendor |
+
+## 🍺 Other packages (`homebrew`)
+
+Homebrew extras outside the managed catalog, plus a short recommended list
+
+| Child | What |
+|---|---|
+| `casks` | GUI apps Homebrew already installed on your Mac |
+| `fonts` | Font casks from Homebrew |
+| `formulae` | CLI formulae Homebrew already installed on your Mac |
+| `libraries` | Libraries Homebrew already installed on your Mac |
+| `recommended` | Optional packages listed below. These suggestions are separate from the managed tools. |
+| `available` | Formulae and non-font casks available from your installed Homebrew taps |
+
+Recommended extras:
+
+| Type | Id | Label |
+|---|---|---|
+| cask | `raycast` | Raycast launcher |
+| cask | `obsidian` | Obsidian notes |
+| cask | `docker` | Docker Desktop |
+| cask | `linear` | Linear issue tracker |
+| cask | `notion` | Notion |
+| cask | `copilot-cli` | GitHub Copilot CLI (Homebrew cask) |
+| cask | `cursor-cli` | Cursor Agent CLI cask |
+| cask | `claude-code` | Claude Code cask |
+| cask | `warp-agent-cli` | Warp Agent CLI cask |
+| cask | `coderabbit` | CodeRabbit AI review |
+| cask | `auto-claude` | Auto Claude |
+| cask | `monet` | Monet: mission control for coding agents |
+| cask | `ollamac` | Ollamac local chat |
+| cask | `notesollama` | NotesOllama |
+| cask | `tableplus` | TablePlus database GUI |
+| cask | `postman` | Postman API client |
+| cask | `insomnia` | Insomnia API client |
+| cask | `1password` | 1Password |
+| cask | `secretive` | Secretive SSH keys |
+| cask | `stats` | Stats menu-bar monitors |
+| cask | `iina` | IINA media player |
+| cask | `neovide` | Neovide (Neovim GUI) |
+| cask | `fork` | Fork git client |
+| cask | `sublime-merge` | Sublime Merge |
+| cask | `figma` | Figma |
+| cask | `brave-browser` | Brave Browser |
+| cask | `firefox` | Firefox |
+| cask | `utm` | UTM virtual machines |
+| formula | `jq` | jq JSON processor |
+| formula | `neovim` | Neovim |
+| formula | `go` | Go language |
+| formula | `cmake` | CMake |
+| formula | `ninja` | Ninja build |
+| formula | `tree` | tree directory listing |
+| formula | `watch` | watch repeating command |
+| formula | `wget` | wget |
+| formula | `curl` | curl |
+| formula | `ripgrep` | ripgrep (rg) |
+| formula | `fd` | fd file finder |
+| formula | `starship` | Starship prompt |
+| formula | `eza` | eza (ls) |
+| formula | `bat` | bat (cat) |
+| formula | `git-delta` | delta git pager |
+| formula | `gh` | Homebrew formula gh |
+| formula | `git` | git |
+| formula | `lazygit` | lazygit |
+| formula | `helix` | Helix editor |
+| formula | `direnv` | direnv |
+| formula | `just` | just command runner |
+| formula | `yarn` | yarn |
+| formula | `podman` | Podman |
+| formula | `kubectl` | kubectl |
+| formula | `helm` | Helm |
+| formula | `terraform` | Terraform |
 

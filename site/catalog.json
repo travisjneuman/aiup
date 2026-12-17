@@ -1,6 +1,6 @@
 {
   "name": "aiup",
-  "version": "2026.12.12-01",
+  "version": "2026.12.17-01",
   "categories": [
     {
       "id": "infra",
@@ -150,7 +150,7 @@
           "kind": "brew-formula",
           "lifecycle": "active",
           "docs": "https://github.com/junegunn/fzf",
-          "label": "fzf fuzzy finder: required interactive catalog",
+          "label": "fzf: command-line fuzzy finder",
           "platforms": {
             "macos": {
               "kind": "brew-formula",
@@ -508,14 +508,14 @@
         {
           "id": "copilot",
           "category": "coding-agents",
-          "kind": "special",
+          "kind": "aiup-npm",
           "lifecycle": "active",
           "docs": "https://github.com/github/copilot-cli",
           "label": "GitHub Copilot CLI: @github/copilot",
           "platforms": {
             "macos": {
-              "kind": "special",
-              "target": ""
+              "kind": "aiup-npm",
+              "target": "@github/copilot"
             },
             "linux": [
               {
@@ -554,14 +554,14 @@
         {
           "id": "codex",
           "category": "coding-agents",
-          "kind": "special",
+          "kind": "aiup-npm",
           "lifecycle": "active",
           "docs": "https://github.com/openai/codex",
           "label": "OpenAI Codex CLI: @openai/codex",
           "platforms": {
             "macos": {
-              "kind": "special",
-              "target": ""
+              "kind": "aiup-npm",
+              "target": "@openai/codex"
             },
             "linux": [
               {
@@ -674,14 +674,14 @@
         {
           "id": "gemini",
           "category": "coding-agents",
-          "kind": "special",
+          "kind": "aiup-npm",
           "lifecycle": "sunset",
           "docs": "https://github.com/google-gemini/gemini-cli",
           "label": "Google Gemini CLI: enterprise and API key accounts only; personal accounts moved to Antigravity CLI",
           "platforms": {
             "macos": {
-              "kind": "special",
-              "target": ""
+              "kind": "aiup-npm",
+              "target": "@google/gemini-cli"
             },
             "linux": [
               {
@@ -764,14 +764,14 @@
         {
           "id": "qwen",
           "category": "coding-agents",
-          "kind": "special",
+          "kind": "aiup-npm",
           "lifecycle": "active",
           "docs": "https://github.com/QwenLM/qwen-code",
           "label": "Qwen Code: @qwen-code/qwen-code",
           "platforms": {
             "macos": {
-              "kind": "special",
-              "target": ""
+              "kind": "aiup-npm",
+              "target": "@qwen-code/qwen-code"
             },
             "linux": [
               {
@@ -1318,14 +1318,14 @@
         {
           "id": "pi",
           "category": "community-agents",
-          "kind": "special",
+          "kind": "aiup-npm",
           "lifecycle": "active",
           "docs": "https://github.com/earendil-works/pi",
           "label": "Pi coding agent: @earendil-works/pi-coding-agent",
           "platforms": {
             "macos": {
-              "kind": "special",
-              "target": ""
+              "kind": "aiup-npm",
+              "target": "@earendil-works/pi-coding-agent"
             },
             "linux": [
               {
@@ -1364,14 +1364,14 @@
         {
           "id": "kilo",
           "category": "community-agents",
-          "kind": "special",
+          "kind": "aiup-npm",
           "lifecycle": "active",
           "docs": "https://github.com/Kilo-Org/kilocode",
           "label": "Kilo Code CLI: @kilocode/cli",
           "platforms": {
             "macos": {
-              "kind": "special",
-              "target": ""
+              "kind": "aiup-npm",
+              "target": "@kilocode/cli"
             },
             "linux": [
               {
@@ -9149,12 +9149,12 @@
             },
             "linux": [
               {
-                "channel": "vendor",
-                "package": "android update"
-              },
-              {
                 "channel": "aur",
                 "package": "android-cli"
+              },
+              {
+                "channel": "vendor",
+                "package": "android update"
               }
             ],
             "windows": [
@@ -9244,10 +9244,52 @@
       ]
     },
     {
-      "id": "packages",
+      "id": "homebrew",
       "name": "Other packages",
+      "emoji": "🍺",
+      "blurb": "Homebrew extras outside the managed catalog, plus a short recommended list",
+      "tools": []
+    },
+    {
+      "id": "homebrew/casks",
+      "name": "Apps",
       "emoji": "📦",
-      "blurb": "Packages your package managers installed outside the managed catalog",
+      "blurb": "GUI apps Homebrew already installed on your Mac",
+      "tools": []
+    },
+    {
+      "id": "homebrew/fonts",
+      "name": "Fonts",
+      "emoji": "🔤",
+      "blurb": "Font casks from Homebrew",
+      "tools": []
+    },
+    {
+      "id": "homebrew/formulae",
+      "name": "Commands",
+      "emoji": "🛠️",
+      "blurb": "CLI formulae Homebrew already installed on your Mac",
+      "tools": []
+    },
+    {
+      "id": "homebrew/libraries",
+      "name": "Support libraries",
+      "emoji": "📚",
+      "blurb": "Libraries Homebrew already installed on your Mac",
+      "tools": []
+    },
+    {
+      "id": "homebrew/recommended",
+      "name": "Suggestions",
+      "emoji": "⭐",
+      "blurb": "Optional packages listed below. These suggestions are separate from the managed tools.",
+      "tools": []
+    },
+    {
+      "id": "homebrew/available",
+      "name": "More packages",
+      "emoji": "🗂️",
+      "blurb": "Formulae and non-font casks available from your installed Homebrew taps",
       "tools": []
     }
   ],
@@ -9394,7 +9436,7 @@
       "kind": "brew-formula",
       "lifecycle": "active",
       "docs": "https://github.com/junegunn/fzf",
-      "label": "fzf fuzzy finder: required interactive catalog",
+      "label": "fzf: command-line fuzzy finder",
       "platforms": {
         "macos": {
           "kind": "brew-formula",
@@ -10105,14 +10147,14 @@
     {
       "id": "copilot",
       "category": "coding-agents",
-      "kind": "special",
+      "kind": "aiup-npm",
       "lifecycle": "active",
       "docs": "https://github.com/github/copilot-cli",
       "label": "GitHub Copilot CLI: @github/copilot",
       "platforms": {
         "macos": {
-          "kind": "special",
-          "target": ""
+          "kind": "aiup-npm",
+          "target": "@github/copilot"
         },
         "linux": [
           {
@@ -10151,14 +10193,14 @@
     {
       "id": "codex",
       "category": "coding-agents",
-      "kind": "special",
+      "kind": "aiup-npm",
       "lifecycle": "active",
       "docs": "https://github.com/openai/codex",
       "label": "OpenAI Codex CLI: @openai/codex",
       "platforms": {
         "macos": {
-          "kind": "special",
-          "target": ""
+          "kind": "aiup-npm",
+          "target": "@openai/codex"
         },
         "linux": [
           {
@@ -10271,14 +10313,14 @@
     {
       "id": "gemini",
       "category": "coding-agents",
-      "kind": "special",
+      "kind": "aiup-npm",
       "lifecycle": "sunset",
       "docs": "https://github.com/google-gemini/gemini-cli",
       "label": "Google Gemini CLI: enterprise and API key accounts only; personal accounts moved to Antigravity CLI",
       "platforms": {
         "macos": {
-          "kind": "special",
-          "target": ""
+          "kind": "aiup-npm",
+          "target": "@google/gemini-cli"
         },
         "linux": [
           {
@@ -10305,14 +10347,14 @@
     {
       "id": "pi",
       "category": "community-agents",
-      "kind": "special",
+      "kind": "aiup-npm",
       "lifecycle": "active",
       "docs": "https://github.com/earendil-works/pi",
       "label": "Pi coding agent: @earendil-works/pi-coding-agent",
       "platforms": {
         "macos": {
-          "kind": "special",
-          "target": ""
+          "kind": "aiup-npm",
+          "target": "@earendil-works/pi-coding-agent"
         },
         "linux": [
           {
@@ -10351,14 +10393,14 @@
     {
       "id": "kilo",
       "category": "community-agents",
-      "kind": "special",
+      "kind": "aiup-npm",
       "lifecycle": "active",
       "docs": "https://github.com/Kilo-Org/kilocode",
       "label": "Kilo Code CLI: @kilocode/cli",
       "platforms": {
         "macos": {
-          "kind": "special",
-          "target": ""
+          "kind": "aiup-npm",
+          "target": "@kilocode/cli"
         },
         "linux": [
           {
@@ -10608,14 +10650,14 @@
     {
       "id": "qwen",
       "category": "coding-agents",
-      "kind": "special",
+      "kind": "aiup-npm",
       "lifecycle": "active",
       "docs": "https://github.com/QwenLM/qwen-code",
       "label": "Qwen Code: @qwen-code/qwen-code",
       "platforms": {
         "macos": {
-          "kind": "special",
-          "target": ""
+          "kind": "aiup-npm",
+          "target": "@qwen-code/qwen-code"
         },
         "linux": [
           {
@@ -17173,12 +17215,12 @@
         },
         "linux": [
           {
-            "channel": "vendor",
-            "package": "android update"
-          },
-          {
             "channel": "aur",
             "package": "android-cli"
+          },
+          {
+            "channel": "vendor",
+            "package": "android update"
           }
         ],
         "windows": [
@@ -18318,7 +18360,278 @@
       }
     }
   ],
-  "recommended": [],
+  "recommended": [
+    {
+      "kind": "cask",
+      "id": "raycast",
+      "label": "Raycast launcher"
+    },
+    {
+      "kind": "cask",
+      "id": "obsidian",
+      "label": "Obsidian notes"
+    },
+    {
+      "kind": "cask",
+      "id": "docker",
+      "label": "Docker Desktop"
+    },
+    {
+      "kind": "cask",
+      "id": "linear",
+      "label": "Linear issue tracker"
+    },
+    {
+      "kind": "cask",
+      "id": "notion",
+      "label": "Notion"
+    },
+    {
+      "kind": "cask",
+      "id": "copilot-cli",
+      "label": "GitHub Copilot CLI (Homebrew cask)"
+    },
+    {
+      "kind": "cask",
+      "id": "cursor-cli",
+      "label": "Cursor Agent CLI cask"
+    },
+    {
+      "kind": "cask",
+      "id": "claude-code",
+      "label": "Claude Code cask"
+    },
+    {
+      "kind": "cask",
+      "id": "warp-agent-cli",
+      "label": "Warp Agent CLI cask"
+    },
+    {
+      "kind": "cask",
+      "id": "coderabbit",
+      "label": "CodeRabbit AI review"
+    },
+    {
+      "kind": "cask",
+      "id": "auto-claude",
+      "label": "Auto Claude"
+    },
+    {
+      "kind": "cask",
+      "id": "monet",
+      "label": "Monet: mission control for coding agents"
+    },
+    {
+      "kind": "cask",
+      "id": "ollamac",
+      "label": "Ollamac local chat"
+    },
+    {
+      "kind": "cask",
+      "id": "notesollama",
+      "label": "NotesOllama"
+    },
+    {
+      "kind": "cask",
+      "id": "tableplus",
+      "label": "TablePlus database GUI"
+    },
+    {
+      "kind": "cask",
+      "id": "postman",
+      "label": "Postman API client"
+    },
+    {
+      "kind": "cask",
+      "id": "insomnia",
+      "label": "Insomnia API client"
+    },
+    {
+      "kind": "cask",
+      "id": "1password",
+      "label": "1Password"
+    },
+    {
+      "kind": "cask",
+      "id": "secretive",
+      "label": "Secretive SSH keys"
+    },
+    {
+      "kind": "cask",
+      "id": "stats",
+      "label": "Stats menu-bar monitors"
+    },
+    {
+      "kind": "cask",
+      "id": "iina",
+      "label": "IINA media player"
+    },
+    {
+      "kind": "cask",
+      "id": "neovide",
+      "label": "Neovide (Neovim GUI)"
+    },
+    {
+      "kind": "cask",
+      "id": "fork",
+      "label": "Fork git client"
+    },
+    {
+      "kind": "cask",
+      "id": "sublime-merge",
+      "label": "Sublime Merge"
+    },
+    {
+      "kind": "cask",
+      "id": "figma",
+      "label": "Figma"
+    },
+    {
+      "kind": "cask",
+      "id": "brave-browser",
+      "label": "Brave Browser"
+    },
+    {
+      "kind": "cask",
+      "id": "firefox",
+      "label": "Firefox"
+    },
+    {
+      "kind": "cask",
+      "id": "utm",
+      "label": "UTM virtual machines"
+    },
+    {
+      "kind": "formula",
+      "id": "jq",
+      "label": "jq JSON processor"
+    },
+    {
+      "kind": "formula",
+      "id": "neovim",
+      "label": "Neovim"
+    },
+    {
+      "kind": "formula",
+      "id": "go",
+      "label": "Go language"
+    },
+    {
+      "kind": "formula",
+      "id": "cmake",
+      "label": "CMake"
+    },
+    {
+      "kind": "formula",
+      "id": "ninja",
+      "label": "Ninja build"
+    },
+    {
+      "kind": "formula",
+      "id": "tree",
+      "label": "tree directory listing"
+    },
+    {
+      "kind": "formula",
+      "id": "watch",
+      "label": "watch repeating command"
+    },
+    {
+      "kind": "formula",
+      "id": "wget",
+      "label": "wget"
+    },
+    {
+      "kind": "formula",
+      "id": "curl",
+      "label": "curl"
+    },
+    {
+      "kind": "formula",
+      "id": "ripgrep",
+      "label": "ripgrep (rg)"
+    },
+    {
+      "kind": "formula",
+      "id": "fd",
+      "label": "fd file finder"
+    },
+    {
+      "kind": "formula",
+      "id": "starship",
+      "label": "Starship prompt"
+    },
+    {
+      "kind": "formula",
+      "id": "eza",
+      "label": "eza (ls)"
+    },
+    {
+      "kind": "formula",
+      "id": "bat",
+      "label": "bat (cat)"
+    },
+    {
+      "kind": "formula",
+      "id": "git-delta",
+      "label": "delta git pager"
+    },
+    {
+      "kind": "formula",
+      "id": "gh",
+      "label": "Homebrew formula gh"
+    },
+    {
+      "kind": "formula",
+      "id": "git",
+      "label": "git"
+    },
+    {
+      "kind": "formula",
+      "id": "lazygit",
+      "label": "lazygit"
+    },
+    {
+      "kind": "formula",
+      "id": "helix",
+      "label": "Helix editor"
+    },
+    {
+      "kind": "formula",
+      "id": "direnv",
+      "label": "direnv"
+    },
+    {
+      "kind": "formula",
+      "id": "just",
+      "label": "just command runner"
+    },
+    {
+      "kind": "formula",
+      "id": "yarn",
+      "label": "yarn"
+    },
+    {
+      "kind": "formula",
+      "id": "podman",
+      "label": "Podman"
+    },
+    {
+      "kind": "formula",
+      "id": "kubectl",
+      "label": "kubectl"
+    },
+    {
+      "kind": "formula",
+      "id": "helm",
+      "label": "Helm"
+    },
+    {
+      "kind": "formula",
+      "id": "terraform",
+      "label": "Terraform"
+    }
+  ],
   "platformCounts": {
     "linux": 233,
     "windows": 209

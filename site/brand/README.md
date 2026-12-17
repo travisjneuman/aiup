@@ -17,7 +17,7 @@ The canonical scalable sources are in `source/`:
 The two social cards, `derived/og.png` (1200 × 630) and
 `derived/github-social-preview.png` (1280 × 640), come from
 `scripts/build-social-cards`. It puts the lockup and the line "Your tool stack.
-One list." next to the real collapsed list screenshot from `docs/media`. The
+One list." next to the real collapsed list screenshot from `site/media`. The
 cards have no tool count, so they stay accurate as the catalog grows. Run it
 after new screenshots, then update the two entries in `brand-manifest.json`.
 The old SVG card sources are kept in `source/archive/` and are no longer used.

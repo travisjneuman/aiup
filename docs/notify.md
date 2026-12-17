@@ -1,6 +1,6 @@
 # Update notifications | aiup
 
-`aiup notify` checks for updates and shows a macOS notification when some are ready. It installs nothing. aiup never schedules it for you: if you want it to run on its own, add a cron job or a launchd agent yourself, using one of the examples below.
+`aiup notify` checks for updates and shows a desktop notification on macOS, Linux, or Windows when updates are ready. It installs nothing. aiup installs no background daemon or scheduled job: if you want periodic notifications, add a schedule yourself using one of the examples below.
 
 ## What it does
 
@@ -9,20 +9,21 @@ aiup notify            # check, notify if the list of ready updates changed
 aiup notify --always   # check, notify whenever updates are ready
 ```
 
-1. It runs the same read-only check as `aiup check`.
-2. It prints one line, for example:
-   `aiup: 3 updates ready: codex 0.48.0 -> 0.49.0, gemini 0.11.2 -> 0.11.3, wrangler 4.42.0 -> 4.43.1. Run aiup to install them.`
-   or `aiup: everything is up to date.`
-3. When updates are ready, it shows a notification titled "aiup" ("3 updates ready", then the first three names).
-4. It remembers which updates it told you about (`~/.local/share/aiup/notify-last.txt`). The next run notifies again only when that list changes, so a daily job does not repeat the same notification. `--always` skips that and notifies every time.
+1. It runs the same read-only check as `aiup check` (without looking up release notes).
+2. It prints one summary line, such as:
+   `aiup: 3 updates ready. codex, gemini, wrangler. Run aiup to install updates.`
+   or `Everything is up to date.` (or `No verified updates are ready.` if checks had warnings).
+3. When updates are ready, it shows a desktop notification:
+   - **macOS:** via `osascript` (uses Script Editor notification permissions)
+   - **Linux:** via `notify-send`, falling back to `gdbus` (`org.freedesktop.Notifications`)
+   - **Windows:** via a Windows PowerShell toast notification
+4. It remembers the last notified update set in `notify-last.txt` (`~/.local/share/aiup/notify-last.txt` on macOS, `${XDG_STATE_HOME:-~/.local/state}/aiup/notify-last.txt` on Linux, `%LOCALAPPDATA%\aiup\state\notify-last.txt` on Windows). The next run notifies again only when the list changes. `--always` notifies every time updates are ready.
 
-Exit status: 0 after a check (with or without updates), 1 when the check could not run, 2 for a mistyped option.
+Exit status is 0 after a check (with or without updates), 1 when the check could not run, 2 for invalid arguments, and 130 after Ctrl-C.
 
-Scheduled jobs start with a short `PATH`. `aiup notify` adds `~/.local/bin`, `/usr/local/bin`, `/usr/local/sbin`, `/opt/homebrew/bin` and `/opt/homebrew/sbin` (the ones that exist) before it checks, so it finds the same tools your shell does.
+## macOS: run every morning with launchd
 
-## Run it every morning with launchd (recommended)
-
-A launchd agent runs inside your login session, so its notifications show up reliably. Save this as `~/Library/LaunchAgents/com.example.aiup-notify.plist`, with your user name in the two paths:
+A `launchd` user agent runs inside your login session, so notifications show up reliably and run after wake if the Mac was asleep at 9:00. Save this as `~/Library/LaunchAgents/com.example.aiup-notify.plist`, replacing `YOUR-NAME` with your macOS username:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -57,36 +58,66 @@ Load it once:
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.example.aiup-notify.plist
 ```
 
-If the Mac is asleep at 9:00, launchd runs it when the Mac wakes. To stop it:
+To stop and remove it:
 
 ```bash
 launchctl bootout "gui/$(id -u)/com.example.aiup-notify"
+rm -f ~/Library/LaunchAgents/com.example.aiup-notify.plist
 ```
 
-Then delete the plist file.
+If nothing appears the first time, open **System Settings > Notifications > Script Editor** and allow notifications.
 
-## Run it with cron
+## macOS or Linux: run with cron
 
-`crontab -e`, then add a line like this one (every day at 9:00):
+Run `crontab -e` and add a line (for example, daily at 9:00):
 
+```cron
+0 9 * * * $HOME/.local/bin/aiup notify >> $HOME/.local/share/aiup-notify.log 2>&1
 ```
-0 9 * * * $HOME/.local/bin/aiup notify >> $HOME/Library/Logs/aiup-notify.log 2>&1
+
+On macOS, `cron` does not run while the Mac sleeps and desktop notifications from `cron` may not display; `launchd` is more reliable there.
+
+## Linux: run with a systemd user timer
+
+Create `~/.config/systemd/user/aiup-notify.service`:
+
+```ini
+[Unit]
+Description=Check for aiup updates
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/aiup notify
 ```
 
-cron does not run while the Mac sleeps, and on recent macOS versions a notification from a cron job may not appear. The log line is always written, so you can check it there. launchd avoids both problems.
+Create `~/.config/systemd/user/aiup-notify.timer`:
 
-## The first notification
+```ini
+[Unit]
+Description=Daily aiup update check
 
-macOS shows notifications from `aiup notify` through Script Editor's notification permission. The first time, macOS may ask whether to allow them, or put them straight into Notification Center. If nothing appears, open System Settings > Notifications > Script Editor and allow notifications.
+[Timer]
+OnCalendar=daily
+Persistent=true
 
-## What it costs
+[Install]
+WantedBy=timers.target
+```
 
-A check is the same as `aiup check`: one small request per installed tool to the source it installs from, and a Homebrew metadata refresh when it is older than 15 minutes. Answers are cached, so a second run soon after is quick. `aiup notify` does not look up release notes; `aiup check` and `aiup plan` do that when you want to read them.
+Enable it:
+
+```bash
+systemctl --user enable --now aiup-notify.timer
+```
+
+## Windows: run with Task Scheduler
+
+Create a basic task in Task Scheduler that runs `%LOCALAPPDATA%\Programs\aiup\bin\aiup.exe` with the argument `notify` on your preferred schedule, configured to run only when you are logged on so toast notifications can appear.
 
 ## Using the output in your own scripts
 
-For a script that needs every detail, use `aiup check --json` instead. It prints the full results as JSON on stdout (schema `aiup-check-v1`):
+For structured output, use `aiup check --json` (schema `aiup-check-v1`):
 
 ```bash
-aiup check --json | python3 -c 'import json,sys; print([t["tool"] for t in json.load(sys.stdin)["tools"] if t["result"] == "update"])'
+aiup check --json | python3 -c 'import json,sys; print([t["tool"] for t in json.load(sys.stdin)["tools"] if t["result"] == "available"])'
 ```

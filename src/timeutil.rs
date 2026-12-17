@@ -13,7 +13,7 @@ pub fn unix_secs() -> u64 {
 pub fn unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
 
@@ -90,20 +90,68 @@ pub fn today_utc_ymd() -> String {
 
 #[cfg(unix)]
 pub fn today_local_ymd() -> String {
-    let t = unix_secs() as libc::time_t;
+    let Ok(t) = libc::time_t::try_from(unix_secs()) else {
+        return today_utc_ymd();
+    };
     let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: `localtime_r` reads `t` and initializes `tm` when returning non-null.
     let ptr = unsafe { libc::localtime_r(&t, tm.as_mut_ptr()) };
     if ptr.is_null() {
         return today_utc_ymd();
     }
     let tm = unsafe { tm.assume_init() };
-    let year = tm.tm_year + 1900;
-    let month = tm.tm_mon + 1;
-    let day = tm.tm_mday;
+    let Some(year) = tm.tm_year.checked_add(1900).filter(|&y| (0..=9999).contains(&y)) else {
+        return today_utc_ymd();
+    };
+    let Ok(month) = u8::try_from(tm.tm_mon + 1) else {
+        return today_utc_ymd();
+    };
+    let Ok(day) = u8::try_from(tm.tm_mday) else {
+        return today_utc_ymd();
+    };
+    let max_d = days_in_month(year, month);
+    if max_d == 0 || day == 0 || day > max_d {
+        return today_utc_ymd();
+    }
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn today_local_ymd() -> String {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTimeWin {
+        w_year: u16,
+        w_month: u16,
+        w_day_of_week: u16,
+        w_day: u16,
+        w_hour: u16,
+        w_minute: u16,
+        w_second: u16,
+        w_milliseconds: u16,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+    }
+
+    let mut st = SystemTimeWin::default();
+    // SAFETY: `GetLocalTime` populates `st` with the local Win32 `SYSTEMTIME`.
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    let year = i32::from(st.w_year);
+    let month = u8::try_from(st.w_month).unwrap_or(0);
+    let day = u8::try_from(st.w_day).unwrap_or(0);
+    let max_d = days_in_month(year, month);
+    if !(0..=9999).contains(&year) || max_d == 0 || day == 0 || day > max_d {
+        return today_utc_ymd();
+    }
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn today_local_ymd() -> String {
     today_utc_ymd()
 }

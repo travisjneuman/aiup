@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026.12.17-01
+
+- The uv installer can follow Astral's redirect to `releases.astral.sh` on Linux and Windows. Planning an update no longer downloads the installer.
+- On Windows, aiup gives Tailscale time to restart after an update and reads the version again. It runs the updater only once.
+- If Windows blocks winget with error 1920, aiup reports the problem once in a bulk check. Packages it could not read stay marked as unknown.
+- Fleet keeps update logs separate from read-only commands and reports when a detached worker stops before sending its result.
+- Homebrew cleanup previews missing apps. You can remove a single stale cask receipt after aiup checks the recorded destinations and bundle IDs. Homebrew cleanup leaves personal files alone.
+- Package managers share inventory reads. The catalog makes hidden selections visible before you act, and the fleet dashboard spends less time redrawing idle hosts.
+- The installers verify signed release checksums before replacing aiup. The installation guides and website now cover the native binary on macOS, Linux, and Windows.
+
 ## 2026.12.12-01
 
 - New: `aiup v2` is now a single native Rust binary (~3.4 MB stripped) replacing the legacy Bash, Python, and `fzf` stack across macOS, Linux, and Windows.

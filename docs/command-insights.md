@@ -19,7 +19,7 @@ aiup reads local package metadata, app bundles, installer receipts, resolved exe
 | `vp` | Vite+ development toolchain | Follow the owning Vite+ installation. [Vite+](https://viteplus.dev/). |
 | `yai` | AI terminal assistant | Its embedded module identity identifies the project; no automatic updater is assumed. [Yai repository](https://github.com/ekkinox/yai). |
 | `agent` resolving into Grok | Alternate Grok entrypoint | Update Grok itself. This is not a separate tool. |
-| `aiup` | The updater launcher | Maintain aiup itself. |
+| `aiup` | The aiup native binary | Update with `aiup self-update`. |
 
 “Not reported” means a trustworthy version was not available. “Helper,” “receipt,” and “app” distinguish evidence that is not a standalone executable version. Unknown identities remain inspect-only. Custom installations may differ from the reviewed examples.
 

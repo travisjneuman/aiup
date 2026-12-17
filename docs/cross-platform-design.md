@@ -1,6 +1,8 @@
 # Cross-platform runtime design (Linux and Windows) | aiup
 
-Status, 2026-11-03: the Linux and Windows runtime described here is implemented in this repository and ships in the next release. First runs on real Linux and Windows machines are in progress.
+> **Historical design record:** This document is the November 2026 build spec for the retired Python v1 Linux and Windows runtime (`runtime/`). aiup has since moved to a single native Rust binary in `src/` shared across macOS, Linux, and Windows, with a built-in Ratatui + `nucleo-matcher` TUI and Ed25519-signed GitHub Releases. The original text below is preserved as project history. See [docs/status.md](status.md) and [README.md](../README.md) for current behavior.
+
+Status at the time of writing (2026-11-03): the Python Linux and Windows runtime described below was implemented in `runtime/` before the Rust v2 cutover.
 
 This is the build spec for one new aiup runtime for Linux and Windows. It is written in Python 3 (standard library only, Python 3.9 or newer), drives fzf for the TUI the way `macos/aiup` does, and reads one shared catalog with per-platform install targets. macOS keeps its Bash runtime. The new runtime has a `darwin` platform module so it could run on macOS later, but no macOS switch is planned.
 

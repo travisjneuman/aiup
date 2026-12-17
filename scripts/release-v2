@@ -1,21 +1,16 @@
 #!/usr/bin/env bash
 # Build, sign (Ed25519), and publish aiup v2 multi-arch release binaries locally.
-# Zero GitHub Actions: builds on the local host (plus an optional Windows SSH
-# build host via AIUP_WINDOWS_BUILD_HOST / AIUP_WINDOWS_BUILD_DIR).
+# Zero GitHub Actions: builds on the local host plus a Windows SSH build host
+# via AIUP_WINDOWS_BUILD_HOST and AIUP_WINDOWS_BUILD_DIR.
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-
-VERSION="$(awk -F': ' '/^# aiup-runtime-version: /{print $2; exit}' macos/catalog/manifest.tsv)"
-if [ -z "$VERSION" ]; then
-  echo "release-v2: could not read aiup-runtime-version from macos/catalog/manifest.tsv" >&2
-  exit 1
-fi
+# Packaging reads the checkout's target tree even with a global Cargo config.
+export CARGO_TARGET_DIR="$ROOT/target"
 
 KEY_PATH="${AIUP_SIGNING_KEY:-$HOME/.local/share/aiup-release/ed25519.pem}"
-DIST_DIR="$ROOT/dist/$VERSION"
 PUBLISH=0
 SKIP_BUILD=0
 
@@ -31,87 +26,497 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-mkdir -p "$DIST_DIR"
-
-pack_unix() {
-  local target="$1"
-  local bin="$ROOT/target/$target/release/aiup"
-  if [ ! -f "$bin" ]; then
-    echo "release-v2: missing built binary $bin" >&2
+read_version_header() {
+  local file="$1"
+  local value
+  value="$(awk '
+    /^# aiup-runtime-version:/ {
+      count++
+      v = $0
+      sub(/^# aiup-runtime-version:/, "", v)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+      val = v
+    }
+    END {
+      if (count != 1 || val == "") exit 1
+      print val
+    }
+  ' "$file")" || {
+    echo "release-v2: expected one non-empty '# aiup-runtime-version:' header in $file" >&2
+    exit 1
+  }
+  if [ "${#value}" -gt 64 ] || ! [[ "$value" =~ ^[0-9][A-Za-z0-9.+-]*$ ]]; then
+    echo "release-v2: invalid aiup-runtime-version '$value' in $file" >&2
     exit 1
   fi
-  local archive="$DIST_DIR/aiup-${target}.tar.gz"
-  COPYFILE_DISABLE=1 tar -czf "$archive" -C "$(dirname "$bin")" aiup
-  echo "packed $(basename "$archive") ($(du -h "$archive" | awk '{print $1}'))"
+  printf '%s\n' "$value"
 }
 
-if [ "$SKIP_BUILD" -eq 0 ]; then
-  echo "Building aiup $VERSION for aarch64-apple-darwin..."
-  cargo build --release --target aarch64-apple-darwin
-  pack_unix aarch64-apple-darwin
+read_embedded_pubkey_hex() {
+  awk '
+    /^[[:space:]]*pub[[:space:]]+const[[:space:]]+ED25519_PUBLIC_KEY_HEX[[:space:]]*:[[:space:]]*&str[[:space:]]*=/ {
+      count++
+      line = $0
+      sub(/^[^"]*"/, "", line)
+      sub(/".*$/, "", line)
+      val = tolower(line)
+    }
+    END {
+      if (count != 1 || length(val) != 64 || val ~ /[^0-9a-f]/ || val ~ /^0+$/) exit 1
+      print val
+    }
+  ' src/engine/selfupdate.rs
+}
 
-  echo "Building aiup $VERSION for x86_64-apple-darwin..."
-  cargo build --release --target x86_64-apple-darwin
-  pack_unix x86_64-apple-darwin
-
-  if command -v cargo-zigbuild >/dev/null 2>&1 && command -v zig >/dev/null 2>&1; then
-    echo "Building aiup $VERSION for x86_64-unknown-linux-gnu (glibc 2.31)..."
-    cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.31
-    pack_unix x86_64-unknown-linux-gnu
-
-    echo "Building aiup $VERSION for aarch64-unknown-linux-gnu (glibc 2.31)..."
-    cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31
-    pack_unix aarch64-unknown-linux-gnu
+hash_files() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$@"
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$@"
   else
-    echo "release-v2: zig / cargo-zigbuild not found; skipping Linux cross-builds" >&2
+    echo "release-v2: shasum or sha256sum is required" >&2
+    exit 1
   fi
+}
 
-  if [ -n "${AIUP_WINDOWS_BUILD_HOST:-}" ] && [ -n "${AIUP_WINDOWS_BUILD_DIR:-}" ]; then
-    echo "Building aiup $VERSION for x86_64-pc-windows-msvc on remote Windows build host..."
-    ssh -o BatchMode=yes "$AIUP_WINDOWS_BUILD_HOST" \
-      "powershell -NoProfile -Command \"Set-Location '$AIUP_WINDOWS_BUILD_DIR'; cargo build --release; Compress-Archive -Path 'target\\release\\aiup.exe' -DestinationPath 'target\\release\\aiup-x86_64-pc-windows-msvc.zip' -Force\""
-    scp -q "${AIUP_WINDOWS_BUILD_HOST}:${AIUP_WINDOWS_BUILD_DIR}/target/release/aiup-x86_64-pc-windows-msvc.zip" \
-      "$DIST_DIR/aiup-x86_64-pc-windows-msvc.zip"
-    echo "packed aiup-x86_64-pc-windows-msvc.zip ($(du -h "$DIST_DIR/aiup-x86_64-pc-windows-msvc.zip" | awk '{print $1}'))"
+write_u32_be() {
+  local n="$1" b0 b1 b2 b3
+  printf -v b0 '%03o' $(( (n >> 24) & 255 ))
+  printf -v b1 '%03o' $(( (n >> 16) & 255 ))
+  printf -v b2 '%03o' $(( (n >> 8) & 255 ))
+  printf -v b3 '%03o' $(( n & 255 ))
+  printf '%b' "\\0${b0}\\0${b1}\\0${b2}\\0${b3}"
+}
+
+write_ssh_string() {
+  local s="$1"
+  local len
+  len="$(LC_ALL=C printf '%s' "$s" | wc -c | tr -d '[:space:]')"
+  write_u32_be "$len"
+  printf '%s' "$s"
+}
+
+write_ssh_file_string() {
+  local path="$1"
+  local len
+  len="$(wc -c < "$path" | tr -d '[:space:]')"
+  write_u32_be "$len"
+  cat "$path"
+}
+
+VERSION="$(read_version_header macos/catalog/manifest.tsv)"
+PLATFORMS_VERSION="$(read_version_header catalog/platforms.tsv)"
+if [ "$VERSION" != "$PLATFORMS_VERSION" ]; then
+  echo "release-v2: version mismatch between macos/catalog/manifest.tsv ($VERSION) and catalog/platforms.tsv ($PLATFORMS_VERSION)" >&2
+  exit 1
+fi
+
+command -v openssl >/dev/null 2>&1 || {
+  echo "release-v2: OpenSSL 3 is required for Ed25519 signing" >&2
+  exit 1
+}
+case "$(openssl version 2>/dev/null || true)" in
+  OpenSSL\ [3-9].*|OpenSSL\ [1-9][0-9].*)
+    if ! openssl pkeyutl -help </dev/null 2>&1 | grep -F -- -rawin >/dev/null; then
+      echo "release-v2: OpenSSL 3 with 'pkeyutl -rawin' is required for Ed25519 signing" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "release-v2: OpenSSL 3 is required for Ed25519 signing" >&2
+    exit 1
+    ;;
+esac
+command -v ssh-keygen >/dev/null 2>&1 || {
+  echo "release-v2: ssh-keygen is required to verify SHA256SUMS.sshsig" >&2
+  exit 1
+}
+# ssh-keygen prints usage and exits nonzero even when it supports verification.
+if ! (ssh-keygen '-?' </dev/null 2>&1 || :) | grep -F -- '-Y verify' >/dev/null; then
+  echo "release-v2: OpenSSH ssh-keygen with '-Y verify' is required to verify SHA256SUMS.sshsig" >&2
+  exit 1
+fi
+
+EMBEDDED_PUBKEY_HEX="$(read_embedded_pubkey_hex)" || {
+  echo "release-v2: could not read valid ED25519_PUBLIC_KEY_HEX from src/engine/selfupdate.rs" >&2
+  exit 1
+}
+
+if [ ! -f "$KEY_PATH" ]; then
+  echo "release-v2: signing key not found at $KEY_PATH" >&2
+  exit 1
+fi
+
+ED25519_SPKI_PREFIX="302a300506032b6570032100"
+KEY_SPKI_DER_HEX="$(openssl pkey -in "$KEY_PATH" -pubout -outform DER | od -An -tx1 -v | tr -d ' \n\r\t' | tr 'A-F' 'a-f')"
+if [ "${#KEY_SPKI_DER_HEX}" -ne 88 ] || [ "${KEY_SPKI_DER_HEX#"$ED25519_SPKI_PREFIX"}" = "$KEY_SPKI_DER_HEX" ]; then
+  echo "release-v2: signing key at $KEY_PATH is not a valid Ed25519 key" >&2
+  exit 1
+fi
+KEY_PUBKEY_HEX="${KEY_SPKI_DER_HEX#"$ED25519_SPKI_PREFIX"}"
+if [ "$KEY_PUBKEY_HEX" != "$EMBEDDED_PUBKEY_HEX" ]; then
+  echo "release-v2: signing identity does not match the embedded verifier" >&2
+  exit 1
+fi
+
+LOCAL_HEAD="$(git rev-parse --verify HEAD)"
+if [ "${#LOCAL_HEAD}" -ne 40 ] || ! [[ "$LOCAL_HEAD" =~ ^[0-9a-f]+$ ]]; then
+  echo "release-v2: could not resolve git HEAD commit" >&2
+  exit 1
+fi
+if [ -n "$(git status --porcelain)" ]; then
+  echo "release-v2: working tree is not clean; commit changes before building or publishing a release" >&2
+  exit 1
+fi
+
+TAG="v${VERSION}"
+if [ "$PUBLISH" -eq 1 ]; then
+  if [ "$SKIP_BUILD" -eq 1 ]; then
+    echo "release-v2: publication requires a fresh build" >&2
+    exit 1
+  fi
+  if [ "$(git rev-parse --verify '@{upstream}')" != "$LOCAL_HEAD" ]; then
+    echo "release-v2: push the release commit before publishing" >&2
+    exit 1
+  fi
+  if existing_tag_commit="$(git rev-parse --verify "refs/tags/${TAG}^{commit}" 2>/dev/null)" && [ "$existing_tag_commit" != "$LOCAL_HEAD" ]; then
+    echo "release-v2: local tag $TAG points to $existing_tag_commit, not HEAD ($LOCAL_HEAD)" >&2
+    exit 1
+  fi
+  remote_tag="$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/${TAG}^{}" |
+    awk -v ref="refs/tags/$TAG" '$2 == ref { tag=$1 } $2 == ref "^{}" { peeled=$1 } END { print (peeled ? peeled : tag) }')"
+  if [ -n "$remote_tag" ] && [ "$remote_tag" != "$LOCAL_HEAD" ]; then
+    echo "release-v2: origin tag $TAG points to a different commit" >&2
+    exit 1
+  fi
+  command -v gh >/dev/null 2>&1 || {
+    echo "release-v2: gh CLI is required for --publish" >&2
+    exit 1
+  }
+  if gh_view_out="$(gh release view "$TAG" --json tagName,isDraft 2>&1)"; then
+    echo "release-v2: GitHub Release $TAG already exists ($gh_view_out); bump the version instead of clobbering a release" >&2
+    exit 1
+  elif ! printf '%s' "$gh_view_out" | grep -Eqi 'release not found|HTTP 404'; then
+    echo "release-v2: could not check GitHub Release $TAG: $gh_view_out" >&2
+    exit 1
   fi
 fi
 
-printf '{"version":"%s"}\n' "$VERSION" > "$DIST_DIR/release-v2.json"
-
-(
-  cd "$DIST_DIR"
-  rm -f SHA256SUMS SHA256SUMS.sig
-  files=(release-v2.json)
-  for f in aiup-*.tar.gz aiup-*.zip; do
-    [ -f "$f" ] && files+=("$f")
-  done
-  shasum -a 256 "${files[@]}" > SHA256SUMS
-  if [ -f "$KEY_PATH" ]; then
-    openssl pkeyutl -sign -inkey "$KEY_PATH" -rawin -in SHA256SUMS -out SHA256SUMS.sig
-    PUB_TMP="$DIST_DIR/.verify-pub.pem"
-    trap 'rm -f "$PUB_TMP"' EXIT
-    openssl pkey -in "$KEY_PATH" -pubout -out "$PUB_TMP" 2>/dev/null
-    openssl pkeyutl -verify -pubin -inkey "$PUB_TMP" -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig >/dev/null
-    rm -f "$PUB_TMP"
-    echo "signed and verified SHA256SUMS.sig"
-  else
-    echo "release-v2: signing key not found at $KEY_PATH" >&2
-    exit 1
-  fi
+EXPECTED_ARCHIVES=(
+  "aiup-aarch64-apple-darwin.tar.gz"
+  "aiup-x86_64-apple-darwin.tar.gz"
+  "aiup-x86_64-unknown-linux-gnu.tar.gz"
+  "aiup-aarch64-unknown-linux-gnu.tar.gz"
+  "aiup-x86_64-pc-windows-msvc.zip"
 )
 
-if [ "$PUBLISH" -eq 1 ]; then
-  TAG="v${VERSION}"
-  assets=("$DIST_DIR/release-v2.json" "$DIST_DIR/SHA256SUMS" "$DIST_DIR/SHA256SUMS.sig")
-  for f in "$DIST_DIR"/aiup-*.tar.gz "$DIST_DIR"/aiup-*.zip; do
-    [ -f "$f" ] && assets+=("$f")
-  done
-  if gh release view "$TAG" >/dev/null 2>&1; then
-    gh release upload "$TAG" --clobber "${assets[@]}"
-  else
-    gh release create "$TAG" "${assets[@]}" \
-      --title "aiup $VERSION" \
-      --notes "Native Rust aiup v2 release $VERSION. Signed with Ed25519."
+if [ "$SKIP_BUILD" -eq 0 ]; then
+  command -v cargo >/dev/null 2>&1 || {
+    echo "release-v2: cargo is required to build releases" >&2
+    exit 1
+  }
+  if ! command -v cargo-zigbuild >/dev/null 2>&1 || ! command -v zig >/dev/null 2>&1; then
+    echo "release-v2: zig and cargo-zigbuild are required for complete Linux cross-builds" >&2
+    exit 1
   fi
+  if [ -z "${AIUP_WINDOWS_BUILD_HOST:-}" ] || [ -z "${AIUP_WINDOWS_BUILD_DIR:-}" ]; then
+    echo "release-v2: AIUP_WINDOWS_BUILD_HOST and AIUP_WINDOWS_BUILD_DIR are required for complete Windows builds" >&2
+    exit 1
+  fi
+  if ! command -v ssh >/dev/null 2>&1 || ! command -v scp >/dev/null 2>&1 || ! command -v iconv >/dev/null 2>&1; then
+    echo "release-v2: ssh, scp, and iconv are required for remote Windows builds" >&2
+    exit 1
+  fi
+fi
+
+DIST_DIR="$ROOT/dist/$VERSION"
+mkdir -p "$ROOT/dist"
+
+STAGE_DIR=""
+cleanup() {
+  if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+    rm -rf "$STAGE_DIR"
+  fi
+}
+trap cleanup EXIT
+
+pack_unix() {
+  local target="$1"
+  local dest_dir="$2"
+  local bin="$ROOT/target/$target/release/aiup"
+  if [ ! -f "$bin" ] || [ ! -s "$bin" ]; then
+    echo "release-v2: missing or empty built binary $bin" >&2
+    exit 1
+  fi
+  local archive="$dest_dir/aiup-${target}.tar.gz"
+  COPYFILE_DISABLE=1 tar -czf "$archive" -C "$(dirname "$bin")" aiup
+  if [ ! -s "$archive" ]; then
+    echo "release-v2: failed to create archive $archive" >&2
+    exit 1
+  fi
+  echo "packed $(basename "$archive") ($(du -h "$archive" | awk '{print $1}'))"
+}
+
+sign_dir() {
+  local dir="$1"
+  local pub_tmp="$dir/.verify-pub.pem"
+  local pub_der_tmp="$dir/.verify-pub.der"
+  local pub_raw_tmp="$dir/.verify-pub.raw"
+  local ssh_pub_blob_tmp="$dir/.ssh-pub.blob"
+  local allowed_signers_tmp="$dir/.allowed_signers"
+  local sig_tmp="$dir/.SHA256SUMS.sig.tmp"
+  local sha512_tmp="$dir/.SHA256SUMS.sha512.tmp"
+  local sshsig_msg_tmp="$dir/.SHA256SUMS.sshsig-msg.tmp"
+  local sshsig_raw_tmp="$dir/.SHA256SUMS.sshsig-raw.tmp"
+  local sshsig_inner_tmp="$dir/.SHA256SUMS.sshsig-inner.tmp"
+  local sshsig_blob_tmp="$dir/.SHA256SUMS.sshsig-blob.tmp"
+  local sshsig_tmp="$dir/.SHA256SUMS.sshsig.tmp"
+  (
+    cd "$dir"
+    rm -f SHA256SUMS SHA256SUMS.sig SHA256SUMS.sshsig \
+      "$pub_tmp" "$pub_der_tmp" "$pub_raw_tmp" "$ssh_pub_blob_tmp" \
+      "$allowed_signers_tmp" "$sig_tmp" "$sha512_tmp" "$sshsig_msg_tmp" \
+      "$sshsig_raw_tmp" "$sshsig_inner_tmp" "$sshsig_blob_tmp" "$sshsig_tmp"
+    trap 'rm -f "$pub_tmp" "$pub_der_tmp" "$pub_raw_tmp" "$ssh_pub_blob_tmp" "$allowed_signers_tmp" "$sig_tmp" "$sha512_tmp" "$sshsig_msg_tmp" "$sshsig_raw_tmp" "$sshsig_inner_tmp" "$sshsig_blob_tmp" "$sshsig_tmp"' EXIT
+    local f
+    for f in "${EXPECTED_ARCHIVES[@]}"; do
+      if [ ! -f "$f" ] || [ ! -s "$f" ]; then
+        echo "release-v2: missing or empty release archive $f in $dir" >&2
+        exit 1
+      fi
+    done
+    printf '{"version":"%s"}\n' "$VERSION" > release-v2.json
+    hash_files release-v2.json "${EXPECTED_ARCHIVES[@]}" > SHA256SUMS
+
+    # Raw Ed25519 signature over SHA256SUMS (used by native self-update and OpenSSL 3 verifiers).
+    openssl pkeyutl -sign -inkey "$KEY_PATH" -rawin -in SHA256SUMS -out "$sig_tmp"
+    local sig_size
+    sig_size="$(wc -c < "$sig_tmp" | tr -d '[:space:]')"
+    if [ "$sig_size" -ne 64 ]; then
+      echo "release-v2: expected 64-byte raw Ed25519 signature, got $sig_size bytes" >&2
+      exit 1
+    fi
+    openssl pkey -in "$KEY_PATH" -pubout -out "$pub_tmp"
+    openssl pkeyutl -verify -pubin -inkey "$pub_tmp" -rawin -in SHA256SUMS -sigfile "$sig_tmp" >/dev/null
+
+    # Additive OpenSSH SSHSIG signature over the same SHA256SUMS manifest (namespace: aiup).
+    # Pack PROTOCOL.sshsig wire bytes around OpenSSL's Ed25519 signer without converting the private key.
+    openssl pkey -pubin -in "$pub_tmp" -pubout -outform DER -out "$pub_der_tmp"
+    local der_size
+    der_size="$(wc -c < "$pub_der_tmp" | tr -d '[:space:]')"
+    if [ "$der_size" -ne 44 ]; then
+      echo "release-v2: expected 44-byte Ed25519 SPKI public key, got $der_size bytes" >&2
+      exit 1
+    fi
+    tail -c 32 "$pub_der_tmp" > "$pub_raw_tmp"
+    local raw_pub_hex
+    raw_pub_hex="$(od -An -tx1 -v "$pub_raw_tmp" | tr -d ' \n\r\t' | tr 'A-F' 'a-f')"
+    if [ "$raw_pub_hex" != "$EMBEDDED_PUBKEY_HEX" ]; then
+      echo "release-v2: extracted raw public key does not match embedded verifier" >&2
+      exit 1
+    fi
+    {
+      write_ssh_string "ssh-ed25519"
+      write_ssh_file_string "$pub_raw_tmp"
+    } > "$ssh_pub_blob_tmp"
+    if [ "$(wc -c < "$ssh_pub_blob_tmp" | tr -d '[:space:]')" -ne 51 ]; then
+      echo "release-v2: invalid SSH public key wire blob size" >&2
+      exit 1
+    fi
+
+    openssl dgst -sha512 -binary -out "$sha512_tmp" SHA256SUMS
+    if [ "$(wc -c < "$sha512_tmp" | tr -d '[:space:]')" -ne 64 ]; then
+      echo "release-v2: expected 64-byte SHA-512 digest for SSHSIG framing" >&2
+      exit 1
+    fi
+    {
+      printf 'SSHSIG'
+      write_ssh_string "aiup"
+      write_ssh_string ""
+      write_ssh_string "sha512"
+      write_ssh_file_string "$sha512_tmp"
+    } > "$sshsig_msg_tmp"
+    if [ "$(wc -c < "$sshsig_msg_tmp" | tr -d '[:space:]')" -ne 96 ]; then
+      echo "release-v2: invalid SSHSIG signed payload size" >&2
+      exit 1
+    fi
+
+    openssl pkeyutl -sign -inkey "$KEY_PATH" -rawin -in "$sshsig_msg_tmp" -out "$sshsig_raw_tmp"
+    if [ "$(wc -c < "$sshsig_raw_tmp" | tr -d '[:space:]')" -ne 64 ]; then
+      echo "release-v2: expected 64-byte raw Ed25519 signature for SSHSIG" >&2
+      exit 1
+    fi
+    openssl pkeyutl -verify -pubin -inkey "$pub_tmp" -rawin -in "$sshsig_msg_tmp" -sigfile "$sshsig_raw_tmp" >/dev/null
+
+    {
+      write_ssh_string "ssh-ed25519"
+      write_ssh_file_string "$sshsig_raw_tmp"
+    } > "$sshsig_inner_tmp"
+    {
+      printf 'SSHSIG'
+      write_u32_be 1
+      write_ssh_file_string "$ssh_pub_blob_tmp"
+      write_ssh_string "aiup"
+      write_ssh_string ""
+      write_ssh_string "sha512"
+      write_ssh_file_string "$sshsig_inner_tmp"
+    } > "$sshsig_blob_tmp"
+    if [ "$(wc -c < "$sshsig_blob_tmp" | tr -d '[:space:]')" -ne 174 ]; then
+      echo "release-v2: invalid SSHSIG wire blob size" >&2
+      exit 1
+    fi
+
+    {
+      printf '%s\n' '-----BEGIN SSH SIGNATURE-----'
+      openssl base64 -in "$sshsig_blob_tmp"
+      printf '%s\n' '-----END SSH SIGNATURE-----'
+    } > "$sshsig_tmp"
+
+    local ssh_pub_b64
+    ssh_pub_b64="$(openssl base64 -A -in "$ssh_pub_blob_tmp")"
+    printf 'aiup-release namespaces="aiup" ssh-ed25519 %s\n' "$ssh_pub_b64" > "$allowed_signers_tmp"
+    ssh-keygen -Y verify -f "$allowed_signers_tmp" -I aiup-release -n aiup -s "$sshsig_tmp" < SHA256SUMS >/dev/null
+
+    mv -f "$sig_tmp" SHA256SUMS.sig
+    mv -f "$sshsig_tmp" SHA256SUMS.sshsig
+    echo "signed and verified SHA256SUMS.sig and SHA256SUMS.sshsig"
+  )
+}
+
+if [ "$SKIP_BUILD" -eq 0 ]; then
+  if [ -e "$DIST_DIR" ]; then
+    echo "release-v2: refusing to replace existing release directory $DIST_DIR" >&2
+    exit 1
+  fi
+  STAGE_DIR="$(mktemp -d "$ROOT/dist/.stage-${VERSION}.XXXXXXXX")"
+
+  echo "Building aiup $VERSION for aarch64-apple-darwin..."
+  cargo build --release --target aarch64-apple-darwin
+  pack_unix aarch64-apple-darwin "$STAGE_DIR"
+
+  echo "Building aiup $VERSION for x86_64-apple-darwin..."
+  cargo build --release --target x86_64-apple-darwin
+  pack_unix x86_64-apple-darwin "$STAGE_DIR"
+
+  echo "Building aiup $VERSION for x86_64-unknown-linux-gnu (glibc 2.31)..."
+  cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.31
+  pack_unix x86_64-unknown-linux-gnu "$STAGE_DIR"
+
+  echo "Building aiup $VERSION for aarch64-unknown-linux-gnu (glibc 2.31)..."
+  cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31
+  pack_unix aarch64-unknown-linux-gnu "$STAGE_DIR"
+
+  echo "Building aiup $VERSION for x86_64-pc-windows-msvc on remote Windows build host..."
+  win_dir="${AIUP_WINDOWS_BUILD_DIR%/}"
+  win_dir="${win_dir%\\}"
+  scp_dir="${win_dir//\\//}"
+  sq="'"
+  ps_dir="${win_dir//$sq/$sq$sq}"
+  ps_script="$(cat <<EOF
+\$ErrorActionPreference = 'Stop'
+Set-Location -LiteralPath '${ps_dir}'
+\$env:CARGO_TARGET_DIR = Join-Path (Get-Location).Path 'target'
+function Invoke-Native {
+  param(
+    [Parameter(Mandatory = \$true)][string]\$Exe,
+    [string[]]\$Arguments
+  )
+  Get-Command -Name \$Exe -ErrorAction Stop | Out-Null
+  \$prev = \$ErrorActionPreference
+  \$ErrorActionPreference = 'Continue'
+  try {
+    \$global:LASTEXITCODE = 1
+    \$out = & \$Exe @Arguments
+    \$code = \$LASTEXITCODE
+  } finally {
+    \$ErrorActionPreference = \$prev
+  }
+  if (\$code -ne 0) { exit \$code }
+  return \$out
+}
+\$remoteHead = ((Invoke-Native -Exe 'git' -Arguments @('rev-parse', '--verify', 'HEAD')) | Out-String).Trim()
+if (\$remoteHead -ne '${LOCAL_HEAD}') {
+  [Console]::Error.WriteLine("release-v2: remote Windows checkout is at \$remoteHead, expected ${LOCAL_HEAD}")
+  exit 1
+}
+\$dirty = ((Invoke-Native -Exe 'git' -Arguments @('status', '--porcelain')) | Out-String).Trim()
+if (\$dirty.Length -gt 0) {
+  [Console]::Error.WriteLine('release-v2: remote Windows checkout has uncommitted changes')
+  exit 1
+}
+\$bin = 'target\\x86_64-pc-windows-msvc\\release\\aiup.exe'
+\$zip = 'target\\x86_64-pc-windows-msvc\\release\\aiup-x86_64-pc-windows-msvc.zip'
+Get-Command -Name 'cargo' -ErrorAction Stop | Out-Null
+\$prev = \$ErrorActionPreference
+\$ErrorActionPreference = 'Continue'
+try {
+  \$global:LASTEXITCODE = 1
+  & cargo build --release --target x86_64-pc-windows-msvc
+  \$cargoCode = \$LASTEXITCODE
+} finally {
+  \$ErrorActionPreference = \$prev
+}
+if (\$cargoCode -ne 0) { exit \$cargoCode }
+if (-not (Test-Path -LiteralPath \$bin -PathType Leaf)) {
+  [Console]::Error.WriteLine("release-v2: missing built Windows binary \$bin")
+  exit 1
+}
+Compress-Archive -LiteralPath \$bin -DestinationPath \$zip -Force
+if (-not (Test-Path -LiteralPath \$zip -PathType Leaf)) {
+  [Console]::Error.WriteLine("release-v2: missing Windows release archive \$zip")
+  exit 1
+}
+EOF
+)"
+  ps_encoded="$(printf '%s' "$ps_script" | iconv -f UTF-8 -t UTF-16LE | openssl base64 -A)"
+  ssh -o BatchMode=yes "$AIUP_WINDOWS_BUILD_HOST" \
+    "powershell -NoProfile -NonInteractive -EncodedCommand \"$ps_encoded\""
+  scp -q -o BatchMode=yes "${AIUP_WINDOWS_BUILD_HOST}:${scp_dir}/target/x86_64-pc-windows-msvc/release/aiup-x86_64-pc-windows-msvc.zip" \
+    "$STAGE_DIR/aiup-x86_64-pc-windows-msvc.zip"
+  if [ ! -s "$STAGE_DIR/aiup-x86_64-pc-windows-msvc.zip" ]; then
+    echo "release-v2: missing or empty Windows archive after scp" >&2
+    exit 1
+  fi
+  echo "packed aiup-x86_64-pc-windows-msvc.zip ($(du -h "$STAGE_DIR/aiup-x86_64-pc-windows-msvc.zip" | awk '{print $1}'))"
+
+  sign_dir "$STAGE_DIR"
+  chmod 755 "$STAGE_DIR"
+  mv "$STAGE_DIR" "$DIST_DIR"
+  STAGE_DIR=""
+else
+  if [ ! -d "$DIST_DIR" ]; then
+    echo "release-v2: --skip-build requires existing $DIST_DIR with all five archives" >&2
+    exit 1
+  fi
+  sign_dir "$DIST_DIR"
+fi
+
+if [ "$PUBLISH" -eq 1 ]; then
+  assets=(
+    "$DIST_DIR/release-v2.json"
+    "$DIST_DIR/SHA256SUMS"
+    "$DIST_DIR/SHA256SUMS.sig"
+    "$DIST_DIR/SHA256SUMS.sshsig"
+  )
+  for f in "${EXPECTED_ARCHIVES[@]}"; do
+    assets+=("$DIST_DIR/$f")
+  done
+  for asset in "${assets[@]}"; do
+    if [ ! -f "$asset" ] || [ ! -s "$asset" ]; then
+      echo "release-v2: missing release asset $asset" >&2
+      exit 1
+    fi
+  done
+
+  if ! gh release create "$TAG" "${assets[@]}" \
+    --draft \
+    --target "$LOCAL_HEAD" \
+    --title "aiup $VERSION" \
+    --notes "Native Rust aiup v2 release $VERSION. Signed with Ed25519."; then
+    echo "release-v2: draft upload failed; release $TAG was not published" >&2
+    exit 1
+  fi
+
+  gh release edit "$TAG" --draft=false --latest
   echo "Published GitHub Release $TAG"
 fi

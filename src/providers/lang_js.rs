@@ -1,6 +1,6 @@
 //! JavaScript global packages, read directly from the managers' on-disk layouts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -184,12 +184,19 @@ fn extras(globals: &Globals) -> Vec<PackageRecord> {
     globals.values().filter(|pkg| !pkg.local).map(|pkg| pkg.record.clone()).collect()
 }
 
-async fn registry_latest(ctx: &ProviderContext, target: &Target) -> Result<Option<Latest>> {
-    let name = spec(target);
+async fn npm_latest(ctx: &ProviderContext, name: &str) -> Result<Option<String>> {
     if !valid_package(name) {
         return Ok(None);
     }
-    Ok(checked_latest(ctx.net.npm_latest(name).await?, "npm registry"))
+    let key = format!("npm:latest:{name}");
+    Ok(ctx.memo.get_or_try_init(&key, || async { ctx.net.npm_latest(name).await })
+        .await?
+        .as_ref()
+        .clone())
+}
+
+async fn registry_latest(ctx: &ProviderContext, target: &Target) -> Result<Option<Latest>> {
+    Ok(checked_latest(npm_latest(ctx, spec(target)).await?, "npm registry"))
 }
 
 fn npm_modules(prefix: &Path, platform: PlatformKind) -> PathBuf {
@@ -257,7 +264,11 @@ fn npm_roots(ctx: &ProviderContext) -> Vec<PathBuf> {
             roots.push(PathBuf::from("/usr/local/lib/node_modules"));
         }
     }
-    roots.dedup();
+    let mut seen = HashSet::new();
+    roots.retain(|root| {
+        let key = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        seen.insert(key)
+    });
     roots
 }
 
@@ -276,6 +287,13 @@ async fn npm_packages(ctx: &ProviderContext) -> Result<Arc<Globals>> {
         }
         Ok(packages)
     }).await
+}
+
+async fn npm_cli_version(ctx: &ProviderContext, npm: &Path) -> Option<String> {
+    let key = format!("provider:npm:cli_version:{}", npm.display());
+    ctx.memo.get_or_try_init(&key, || async {
+        Ok(probe_command_version(&npm.to_string_lossy(), &["--version"], 10).await)
+    }).await.ok().and_then(|version| version.as_ref().clone())
 }
 
 struct NpmProvider;
@@ -307,9 +325,24 @@ impl NpmProvider {
             if current.as_ref().is_some_and(|package| package.local) {
                 return Ok(empty_action(target, kind, "This npm package is installed from a local or linked source.", Some("skipped")));
             }
+            if installed.is_none() {
+                if let Some(external) = &current {
+                    let location = external.record.path.as_deref()
+                        .map(|path| format!(" ({})", path.display()))
+                        .unwrap_or_default();
+                    return Ok(empty_action(
+                        target,
+                        kind,
+                        format!(
+                            "This npm package is installed outside aiup's npm prefix{location}. Update or remove that copy with npm before letting aiup manage it."
+                        ),
+                        Some("deferred"),
+                    ));
+                }
+            }
             if ctx.config.npm_provenance_check {
                 if let Some(current) = current {
-                    if let Some(latest) = ctx.net.npm_latest(name).await? {
+                    if let Some(latest) = npm_latest(ctx, name).await? {
                         if latest != current.record.version
                             && npm_provenance(ctx, name, &current.record.version).await == Some(true)
                             && npm_provenance(ctx, name, &latest).await == Some(false)
@@ -335,7 +368,7 @@ impl NpmProvider {
 
         if let Some(allowed) = (!removing).then(|| npm_allowed_scripts(name)).flatten() {
             // npm 11.19 introduced lifecycle allowlists for global installs.
-            let supports_allowlist = probe_command_version(&npm.to_string_lossy(), &["--version"], 10).await
+            let supports_allowlist = npm_cli_version(ctx, &npm).await
                 .is_some_and(|version| !versions::version_cmp(&version, "11.19.0").is_lt());
             if !supports_allowlist {
                 return Ok(empty_action(target, kind, "This package needs lifecycle scripts. Use npm 11.19 or newer to allow only its known scripts.", Some("deferred")));
@@ -384,18 +417,27 @@ fn npm_allowed_scripts(name: &str) -> Option<&'static str> {
 }
 
 async fn npm_provenance(ctx: &ProviderContext, package: &str, version: &str) -> Option<bool> {
-    if version.is_empty() || !version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'_' | b'-')) {
+    if !valid_package(package)
+        || version.is_empty()
+        || !version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'_' | b'-'))
+    {
         return None;
     }
-    let package = package.replace('/', "%2f");
-    let version = version.replace('+', "%2b");
-    let metadata: Value = ctx.net.get_json_cached(
-        &format!("https://registry.npmjs.org/{package}/{version}"),
-        ctx.net.default_timeout_secs(), ctx.net.default_max_bytes(),
-    ).await.ok()?;
-    let dist = metadata.get("dist")?.as_object()?;
-    let attestation = dist.get("attestations").and_then(|a| a.get("provenance"));
-    Some(attestation.is_some_and(|p| !p.is_null() && p != &Value::Bool(false)))
+    let key = format!("npm:provenance:{package}:{version}");
+    ctx.memo.get_or_try_init(&key, || async {
+        let version = version.replace('+', "%2b");
+        let Ok(metadata) = ctx.net.get_json_cached::<Value>(
+            &format!("https://registry.npmjs.org/{package}/{version}"),
+            ctx.net.default_timeout_secs(), ctx.net.default_max_bytes(),
+        ).await else {
+            return Ok(None);
+        };
+        let Some(dist) = metadata.get("dist").and_then(Value::as_object) else {
+            return Ok(None);
+        };
+        let attestation = dist.get("attestations").and_then(|a| a.get("provenance"));
+        Ok(Some(attestation.is_some_and(|p| !p.is_null() && p != &Value::Bool(false))))
+    }).await.ok().and_then(|provenance| *provenance)
 }
 
 impl Provider for NpmProvider {
@@ -631,6 +673,25 @@ fn bun_program() -> Option<PathBuf> {
     platform::which("bun").or_else(|| executable_in(&bun_home()?.join("bin"), "bun"))
 }
 
+fn bun_self_program() -> Option<PathBuf> {
+    let home = bun_home()?;
+    let canonical_home = fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+    let is_owned = |candidate: &Path| {
+        let resolved = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+        super::lang_dev::path_within(&resolved, &canonical_home)
+    };
+    platform::which("bun")
+        .filter(|path| is_owned(path))
+        .or_else(|| executable_in(&home.join("bin"), "bun").filter(|path| is_owned(path)))
+}
+
+async fn bun_self_version(ctx: &ProviderContext, path: &Path) -> Option<String> {
+    let key = format!("provider:bun:self_version:{}", path.display());
+    ctx.memo.get_or_try_init(&key, || async {
+        Ok(probe_command_version(&path.to_string_lossy(), &["--version"], 10).await)
+    }).await.ok().and_then(|version| version.as_ref().clone())
+}
+
 async fn bun_packages(ctx: &ProviderContext) -> Result<Arc<Globals>> {
     ctx.memo.get_or_try_init("provider:bun:globals", || async {
         Ok(bun_home().map(|home| project_packages(&home.join("install/global"), "bun", true)).unwrap_or_default())
@@ -646,7 +707,10 @@ impl BunProvider {
             return Ok(empty_action(target, kind, "Bun is unavailable.", Some("skipped")));
         };
         if name == "bun" && kind == "update" {
-            return Ok(step_action(target, kind, self.name(), &bun, vec!["upgrade".into()]));
+            let Some(self_bun) = bun_self_program() else {
+                return Ok(empty_action(target, kind, "Bun is managed outside its own install directory.", Some("skipped")));
+            };
+            return Ok(step_action(target, kind, self.name(), &self_bun, vec!["upgrade".into()]));
         }
         let packages = bun_packages(ctx).await?;
         let Some(package) = packages.get(name) else {
@@ -674,8 +738,8 @@ impl Provider for BunProvider {
     fn installed<'a>(&'a self, ctx: &'a ProviderContext, target: &'a Target) -> BoxFuture<'a, Result<Option<Installed>>> {
         Box::pin(async move {
             if spec(target) == "bun" {
-                let Some(path) = bun_program() else { return Ok(None) };
-                let version = probe_command_version(&path.to_string_lossy(), &["--version"], 10).await.unwrap_or_default();
+                let Some(path) = bun_self_program() else { return Ok(None) };
+                let version = bun_self_version(ctx, &path).await.unwrap_or_default();
                 return Ok(Some(Installed { version, path: Some(path), channel: self.name().into(), ..Installed::default() }));
             }
             Ok(bun_packages(ctx).await?.get(spec(target)).map(installed_package))

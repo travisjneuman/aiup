@@ -109,7 +109,7 @@ are no stock or licensed sounds. Its README has the scene plan and settings.
 
 ## Capture tooling
 
-[`scripts/capture-terminal-media`](../../scripts/capture-terminal-media)
+[`scripts/archive/capture-terminal-media`](../../scripts/archive/capture-terminal-media)
 records how the October set was produced with `macos/aiup list`. Its assembler
 writes to the old `docs/media/` asset location. A new capture of the Rust
 catalog needs a capture workflow that publishes to `site/media/` and updates

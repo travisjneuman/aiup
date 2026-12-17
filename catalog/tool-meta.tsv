@@ -34,7 +34,7 @@ hermes		hermes		~/.hermes
 warp	oz	warp		~/.warp;~/.warp_cli	
 aider		aider			
 goose		goose			
-cursor	cursor-agent	cursor-agent			
+cursor	cursor-agent	agent,cursor-agent			
 qwen		qwen			
 crush		crush			
 amp		amp			
@@ -52,7 +52,7 @@ jan		jan
 mlx		mlx			
 mlx-lm		mlx-lm			
 chatgpt		chatgpt			
-claude-app	claude-desktop	claude-app			
+claude-app	claude-desktop	claude-desktop			
 copilot-app		copilot-app			
 perplexity		perplexity			
 vscode	vscode-code,code	code	code		
@@ -66,10 +66,10 @@ grokbot	grok-bot	grokbot
 opencode-desktop		opencode-desktop			
 hermes-desktop		hermes-desktop			
 cmux		cmux			
-warp-app	warp-terminal	warp-app			
+warp-app	warp-terminal	warp-terminal			
 ghostty		ghostty	ghostty		
 iterm2		iterm2			
-ollama-app		ollama			
+ollama-app					
 remotion		remotion			
 macwhisper		macwhisper			
 screenpipe		screenpipe			
@@ -97,7 +97,7 @@ devin-cli		devin
 auggie		auggie			
 junie		junie			
 letta		letta			
-qoder		qodercli			
+qoder		qoder,qodercli			
 claude-acp		claude-agent-acp			
 codex-acp		codex-acp			
 mcp-inspector		mcp-inspector			
@@ -223,7 +223,7 @@ nativ
 dayflow		dayflow			
 mlx-serve					
 nvidia-pair					
-unsloth					
+unsloth		unsloth			
 lm-studio-bionic					
 fluidvoice					
 spokenly					

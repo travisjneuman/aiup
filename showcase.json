@@ -7,16 +7,16 @@
   },
   "metrics": [
     {
-      "asOf": "2026-12-12",
+      "asOf": "2026-12-17",
       "key": "tools",
       "label": "Catalog tools",
       "provenance": {
         "catalogCommand": "aiup catalog --json --platform all",
-        "exportSha256": "79d9f3b3f875f2489cd0421439ab94c55b5ca83ea3dbddd730754132b341bf07",
-        "manifestSha256": "443c1318762907d87211dc8131ca73e3e087f88343d2f6ac63808776b1324b07",
+        "exportSha256": "934ea2579dfe2a3950c4b3ac39da4c702ac828ebbbca8fa0eb6e8c8e35dbd847",
+        "manifestSha256": "88725289fe460337d020271a13a7ec38642d2fbabe8781c005799aeea3c431fb",
         "population": "top-level tools: curated manifest entries",
         "producer": "aiup catalog --sync-docs",
-        "runtimeVersion": "2026.12.12-01"
+        "runtimeVersion": "2026.12.17-01"
       },
       "round": "exact",
       "source": "Curated manifest entries in the top-level tools array from aiup catalog --json --platform all. Refresh with aiup catalog --sync-docs.",
@@ -51,6 +51,6 @@
   "status": "active",
   "statusNote": null,
   "summary": "Local-first tool and fleet manager for macOS, Linux, and Windows. A single native Rust binary includes a terminal catalog for browsing and managing AI and developer tools.",
-  "updated": "2026-12-12",
+  "updated": "2026-12-17",
   "visibility": "public"
 }

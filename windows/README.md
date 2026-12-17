@@ -1,14 +1,15 @@
 # Windows | aiup
 
-aiup on Windows is new. So far it has run on Windows 11 and Windows Server 2022. It is a Python program (`runtime/aiup/`) that reads the same catalog as the macOS version, with Windows install targets from `catalog/platforms.tsv`. [docs/cross-platform-design.md](../docs/cross-platform-design.md) has the design. `aiup help` lists the commands.
+aiup on Windows is a single native Rust binary (`aiup.exe`) for 64-bit Windows. It reads the same built-in catalog as macOS and Linux, with Windows install targets from `catalog/platforms.tsv`. `aiup help` lists all commands.
+
+You do not need Python or `fzf` to install or run aiup.
 
 ## What you need
 
+- 64-bit Windows (`x86_64`; Windows 11 ARM64 installs the `x86_64` build for x64 emulation unless a native ARM64 release asset is published).
 - Windows PowerShell 5.1 or PowerShell 7 to run the installer.
-- Python 3.9 or newer. The installer looks for `AIUP_PYTHON`, then `py -3`, then `python.exe` and `python3.exe` on PATH, then the usual install folders under `%LOCALAPPDATA%\Programs\Python`, `%LOCALAPPDATA%\Python` (the Python install manager) and `%ProgramFiles%`. It skips the Microsoft Store placeholder in `WindowsApps`.
-- fzf 0.73.0 or newer for the picker and menus. Without it, or with an older one, `aiup list` prints a plain table instead (`aiup list --plain`), and `aiup only fzf` installs it.
-
-If Python is missing, the installer asks `Install Python from winget now? [y/N]` and, on yes, runs `winget install --id Python.Python.3.14 --exact --source winget --scope user --silent --accept-package-agreements --accept-source-agreements` (`--scope machine` with `-AllUsers`), shown on screen. With no console to ask on, it prints the command instead. Without winget, it also points you to the python.org download page. fzf works the same way with `junegunn.fzf` for your account, and the install carries on without it. `scoop install fzf` works too. If winget can't start, or runs longer than 15 minutes for Python or 5 for fzf, the installer stops it and says so.
+- An Ed25519 verifier: OpenSSL 3 (on PATH or from Git for Windows) or a compatible Windows OpenSSH Client (`ssh-keygen -Y verify`, OpenSSH 8.1 or newer).
+- HTTPS access to [GitHub Releases](https://github.com/travisjneuman/aiup/releases).
 
 ## Install
 
@@ -16,91 +17,91 @@ If Python is missing, the installer asks `Install Python from winget now? [y/N]`
 irm https://raw.githubusercontent.com/travisjneuman/aiup/main/windows/install-aiup.ps1 | iex
 ```
 
-This works under the default execution policy, because nothing runs from a script file. To pass an option, run it as a script block:
+This works under the default execution policy because nothing runs from a local script file.
 
-```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/travisjneuman/aiup/main/windows/install-aiup.ps1))) -Uninstall
-```
+The installer:
 
-Or save the file and run `powershell -NoProfile -ExecutionPolicy Bypass -File install-aiup.ps1 [-Uninstall] [-AllUsers]`.
-
-The installer downloads the launcher over HTTPS, with a 1 MiB cap, and checks the first line, the launcher markers and that Python can compile it. Then it writes these to `%LOCALAPPDATA%\Programs\aiup`:
-
-| File | What it is |
-| --- | --- |
-| `launcher\aiup_launcher.py` | The launcher. |
-| `bin\aiup.cmd` | The command for cmd and PowerShell. It records which Python to use. |
-| `bin\aiup.ps1` | Written only when every PowerShell on the computer allows local scripts (RemoteSigned, Unrestricted or Bypass). PowerShell then uses it and you don't get "Terminate batch job (Y/N)?" after Ctrl-C. Otherwise PowerShell uses `aiup.cmd`, and the installer says so. |
-| `bin\aiup` | An sh script for Git Bash and MSYS. |
-
-A file already there that this installer didn't make is moved aside first.
+1. Checks that the machine is 64-bit Windows and validates the install directory (default `%LOCALAPPDATA%\Programs\aiup\bin`).
+2. Fetches `release-v2.json` over HTTPS (TLS 1.2+) and pins all downloads to that release's immutable `/releases/download/v<version>/` URL.
+3. Downloads `SHA256SUMS` and the matching signature (`SHA256SUMS.sig` when OpenSSL 3 is available, including Git for Windows OpenSSL, or `SHA256SUMS.sshsig` in the `aiup` namespace when using compatible Windows OpenSSH `ssh-keygen -Y verify`) and verifies the Ed25519 signature against the pinned public key. Older releases published before `SHA256SUMS.sshsig` require OpenSSL 3 to verify `SHA256SUMS.sig`.
+4. Verifies the SHA-256 of `release-v2.json` and the Windows ZIP archive against the signed `SHA256SUMS`.
+5. Checks that the ZIP contains only one safe `aiup.exe` entry, extracts it within a 64 MiB limit to a staging file beside the destination, and runs `aiup.exe version` on the staged binary before replacing `aiup.exe`.
+6. Refuses to overwrite an unrecognized non-aiup `aiup.exe` or symbolic link, removes only verified retired v1 shims (`aiup.ps1`, `aiup.cmd`, `aiup`) and the v1 launcher while leaving unrelated files in place, and runs `aiup setup-path` unless `AIUP_NO_MODIFY_PATH=1`.
 
 Environment variables:
 
 | Variable | What it does |
 | --- | --- |
-| `AIUP_PYTHON=C:\path\to\python.exe` | Use this Python (3.9 or newer). |
-| `AIUP_NO_MODIFY_PATH=1` | Leave PATH alone. The installer prints the folder to add yourself. |
+| `AIUP_LOCAL_BIN=C:\path\to\bin` | Install `aiup.exe` into this directory instead of `%LOCALAPPDATA%\Programs\aiup\bin`. |
+| `AIUP_NO_MODIFY_PATH=1` | Leave User PATH unchanged. |
+| `AIUP_RELEASE_BASE=https://...` | Override the HTTPS release download base URL. |
 
 ## PATH
 
-The installer adds the `bin` folder to your user PATH (the `Path` value under `HKCU\Environment`) and to the PowerShell window you ran it from. aiup records the user PATH entries it adds in `%LOCALAPPDATA%\aiup\data\path-entries.txt`. Uninstalling takes the `bin` folder back out of PATH and leaves the rest of PATH alone.
+Unless `AIUP_NO_MODIFY_PATH=1` is set, the installer runs `aiup setup-path` to add the install folder to your user PATH (`Path` under `HKCU\Environment`), broadcasts the environment change, and updates `$env:Path` in the current PowerShell window.
 
 The window you installed from can run `aiup` right away. Open a new terminal anywhere else. Programs that were already open keep their old PATH until you restart them.
 
-## Every account: `-AllUsers`
+## Migrating from aiup v1
 
-Run the installer from an elevated terminal (Run as administrator) with `-AllUsers`:
+The v1 installer flags `-AllUsers` and `-Uninstall` were removed in v2. Running the v2 installer automatically removes verified v1 user shims (`aiup.cmd`, `aiup.ps1`, `aiup`) in the install folder and the retired `%LOCALAPPDATA%\Programs\aiup\launcher\aiup_launcher.py` file. Unrelated files are left in place.
+
+If you previously installed aiup v1 with `-AllUsers` under `%ProgramFiles%\aiup\bin`, Windows always puts Machine PATH ahead of User PATH, so those old v1 shims will shadow your new user install. The installer checks for `%ProgramFiles%\aiup\bin` and warns you. Remove the old all-users install from an elevated PowerShell:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File install-aiup.ps1 -AllUsers
+Remove-Item -Recurse -Force -LiteralPath "$env:ProgramFiles\aiup"
 ```
 
-This installs to `%ProgramFiles%\aiup` and adds its `bin` folder to the machine PATH. Without an elevated terminal it stops with "-AllUsers needs an elevated terminal (Run as administrator). The installer never elevates itself." It warns you if the Python it found is inside your user folder, because other accounts can't run that one. An elevated terminal without `-AllUsers` still installs for your account only. Each person who runs aiup keeps their own state.
+Then remove `%ProgramFiles%\aiup\bin` from the System (Machine) `Path` environment variable in System Properties (or `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`).
 
 ## Uninstall
 
+Remove the binary and remove the install folder from your user `Path` (`HKCU\Environment`):
+
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/travisjneuman/aiup/main/windows/install-aiup.ps1))) -Uninstall
+$bin = if ($env:AIUP_LOCAL_BIN) { $env:AIUP_LOCAL_BIN } else { Join-Path $env:LOCALAPPDATA 'Programs\aiup\bin' }
+Remove-Item -LiteralPath (Join-Path $bin 'aiup.exe') -Force
 ```
 
-Add `-AllUsers` (from an elevated terminal) to remove an every-account install. This removes the PATH entry, the commands in `bin` that this installer made, and the launcher. Your settings, history and downloads stay. The installer prints a `Remove-Item -Recurse -Force -LiteralPath` line for each folder it kept, so you can remove them yourself. It doesn't uninstall any tools aiup installed.
+Your settings, history, and caches stay in place unless you remove them yourself:
+
+```powershell
+Remove-Item -Recurse -Force -LiteralPath (Join-Path $env:LOCALAPPDATA 'aiup')
+```
+
+Uninstalling aiup does not uninstall any tools aiup installed.
 
 ## System updates
 
 A plain `aiup` runs the available system upgrades first, then updates installed catalog tools and enabled package lanes. The system pass includes `winget upgrade --all`, `choco upgrade all`, and Windows software updates through the built-in Windows Update Agent. Catalog tools covered by a full upgrade are rechecked afterward.
 
-`aiup check` and `aiup plan` list pending updates. Use `aiup system [--yes]` to run just the system pass. Windows Update installation requires an already elevated session and skips updates that need interactive input or a license you haven't accepted. aiup reports when a reboot is needed and leaves the restart to you.
+`aiup check` and `aiup plan` list pending updates. Use `aiup system [--yes]` to run just the system pass. Windows Update installation requires an already elevated session and skips updates that need interactive input or an unaccepted license. aiup reports when a reboot is needed and leaves the restart to you.
 
 ## Privileges
 
 aiup runs as you and never elevates itself silently.
 
-- Steps that may show a UAC prompt (winget packages that install for every account, and `winget upgrade --all`) run only from a terminal on the desktop you're using, so you see Windows ask, or when aiup already runs elevated. Over ssh, or with no terminal, they're reported as `deferred` with "needs Windows approval; run aiup in a desktop terminal".
-- winget can't run in some sessions, such as ssh on Windows Server. aiup then lists winget as unavailable and carries on with the other managers. If a winget read stops answering, aiup waits for its time limit once, then skips winget for the rest of that run.
-- Steps that need an elevated terminal, such as Chocolatey and `tailscale update` for Tailscale's machine install, run only when aiup is already running elevated. Otherwise they're `deferred` with "Run from an elevated terminal:" and the command.
-- During a plain `aiup` run, the system pass follows `aiup settings system`. The default, `auto`, runs it without an aiup prompt. Use `report` to list pending updates or `ask` for one prompt in a terminal. Named tool runs stay scoped to the tools you choose.
+- Steps that may show a UAC prompt (winget packages that install for every account, and `winget upgrade --all`) run only from a terminal on your active desktop or when aiup already runs elevated. Over SSH, or with no terminal, they are reported as `deferred`.
+- winget cannot run in some sessions, such as SSH on Windows Server. aiup then lists winget as unavailable and carries on with the other managers.
+- Steps that need an elevated terminal, such as Chocolatey, Windows Update installation, and `tailscale update` for Tailscale's machine install, run only when aiup is already elevated. Otherwise they are reported as `deferred`.
+- During a plain `aiup` run, the system pass follows `aiup settings system` (default `auto`). Use `report` to list pending updates or `ask` for one prompt in a terminal. Named tool runs stay scoped to the tools you choose.
 
-aiup never stores a password, and it never uses sudo on Windows. When it runs elevated, it says so: user-level tools still install for that account, and a normal terminal is enough for everyday runs.
+aiup never stores a password and never uses `sudo` on Windows. A normal terminal is enough for everyday runs.
 
 ## Where state lives
 
 | What | Where |
 | --- | --- |
-| Settings (`preferences.json`, `channels.tsv`) | `%LOCALAPPDATA%\aiup\config` |
-| Releases, launcher, npm prefix | `%LOCALAPPDATA%\aiup\data` |
-| Logs and run history | `%LOCALAPPDATA%\aiup\state` |
-| Indexes, downloads, release notes | `%LOCALAPPDATA%\aiup\cache` |
-| Picker sessions | `%LOCALAPPDATA%\aiup\cache\run` |
+| Settings (`preferences.json`, `channels.tsv`, `recipes.conf`, `fleet-hosts`) | `%LOCALAPPDATA%\aiup\config` |
+| Data and npm prefix | `%LOCALAPPDATA%\aiup\data` |
+| Logs, fleet state, and run history | `%LOCALAPPDATA%\aiup\state` |
+| Caches, HTTP ETags, and release notes | `%LOCALAPPDATA%\aiup\cache` |
+| Runtime files | `%LOCALAPPDATA%\aiup\cache\run` |
 
-`AIUP_STATE_DIR=C:\some\dir` puts all of them under that folder instead (`config`, `data`, `state`, `cache`, `run`). [docs/privacy.md](../docs/privacy.md) lists what each file holds.
+`AIUP_STATE_DIR=C:\some\dir` puts all of them under that folder instead (`config`, `data`, `state`, `cache`, `run`). See [docs/privacy.md](../docs/privacy.md) for what each file holds.
 
 ## How aiup updates itself
 
-`aiup` runs a small launcher, and the launcher runs a published release. Every run it fetches `main/macos/release` (4 KiB at most, 10 seconds), the same release pointer the macOS version uses. Its first line names a version and a commit.
+Run `aiup self-update --check` to check for a newer signed release, or `aiup self-update` to install it. Self-update verifies the Ed25519 signature on `SHA256SUMS`, checks `release-v2.json` and the Windows ZIP SHA-256, extracts `aiup.exe` with size limits, and swaps the executable in place (renaming the running binary to `aiup.exe.old` and cleaning it up on the next run).
 
-When that commit is new, the launcher downloads `runtime/FILES` from it, then each file it lists, with size limits. It checks every size and SHA-256, compiles every Python file and checks that the versions agree before it switches over. Each release goes in its own folder under `%LOCALAPPDATA%\aiup\data\generations`. The switch happens under a lock, and `current-generation` names the one in use. The current release and anything less than a day old are kept; older ones are removed.
-
-If GitHub can't be reached, or a download doesn't check out, the launcher says why and runs the release you already have. A release on disk that fails its check is downloaded again. Only a first run with nothing installed stops when offline.
-
-For development, set `AIUP_SOURCE_PATH` to a checkout's `runtime\aiup_main.py` to run it instead of the published release.
+You can open the built-in catalog offline. Package managers and version checks use the network as needed.

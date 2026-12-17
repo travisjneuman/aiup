@@ -1,12 +1,13 @@
 //! Channel preferences, target resolution, and upstream version hints.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use crate::error::{AiupError, Result};
 use crate::model::{CatalogEntry, Installed, PlatformKind, Target};
 use crate::paths::Paths;
 use crate::providers::OWNER_ORDER;
-use crate::versions::cross_channel_upstream_is_greater;
+use crate::versions::{cross_channel_upstream_cmp, cross_channel_upstream_is_greater};
 
 use super::EngineContext;
 use super::prefs::{read_bounded, valid_name};
@@ -42,7 +43,7 @@ pub fn load_channels(paths: &Paths) -> Result<ChannelConfig> {
                 choices.policy = choice.to_owned();
             }
         } else if valid_name(tool) && valid_name(choice) {
-            choices.picks.entry(tool.to_owned()).or_insert_with(|| choice.to_owned());
+            choices.picks.insert(tool.to_owned(), choice.to_owned());
         }
     }
     Ok(choices)
@@ -134,9 +135,68 @@ pub fn default_provider_channel(entry: &CatalogEntry, platform: PlatformKind) ->
     crate::catalog::loader::default_channel_for(entry, platform).to_owned()
 }
 
-pub async fn resolve_channel(ctx: &EngineContext, entry: &CatalogEntry) -> ChannelResolution {
+pub(crate) fn has_known_version(version: &str) -> bool {
+    let trimmed = version.trim();
+    !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("unknown")
+        && !trimmed.eq_ignore_ascii_case("latest")
+}
+
+fn channel_matches_policy(channel: &str, policy: &str) -> bool {
+    channel == policy || (policy == "brew" && channel == "brew-cask")
+}
+
+fn norm_channel(channel: &str) -> &str {
+    if channel == "brew-cask" { "brew" } else { channel }
+}
+
+fn prefer_installed_copy(
+    candidate: &(Target, Installed),
+    current: &(Target, Installed),
+    default: &str,
+) -> bool {
+    let cand_known = has_known_version(&candidate.1.version);
+    let curr_known = has_known_version(&current.1.version);
+    match (cand_known, curr_known) {
+        (true, false) => true,
+        (false, true) => false,
+        (true, true) => {
+            match cross_channel_upstream_cmp(
+                &candidate.1.version,
+                &current.1.version,
+                norm_channel(&candidate.0.channel),
+                norm_channel(&current.0.channel),
+            ) {
+                Ordering::Greater => true,
+                Ordering::Less => false,
+                Ordering::Equal => {
+                    candidate.0.channel == default && current.0.channel != default
+                }
+            }
+        }
+        (false, false) => candidate.0.channel == default && current.0.channel != default,
+    }
+}
+
+pub(crate) fn best_copy<'a>(
+    copies: &'a [(Target, Installed)],
+    default: &str,
+) -> Option<&'a (Target, Installed)> {
+    let mut best: Option<&(Target, Installed)> = None;
+    for copy in copies {
+        if best.is_none_or(|current| prefer_installed_copy(copy, current, default)) {
+            best = Some(copy);
+        }
+    }
+    best
+}
+
+pub(crate) async fn resolve_channel_with_errors(
+    ctx: &EngineContext,
+    entry: &CatalogEntry,
+) -> (ChannelResolution, Vec<(String, String)>) {
     let mut resolution = ChannelResolution::default();
-    let mut read_error = None;
+    let mut read_errors: Vec<(String, String)> = Vec::new();
     for target in entry_targets(entry, ctx.provider_ctx.platform) {
         let Some(provider) = ctx.registry.get(&target.channel) else { continue };
         if !provider.is_available(&ctx.provider_ctx).await {
@@ -147,7 +207,7 @@ pub async fn resolve_channel(ctx: &EngineContext, entry: &CatalogEntry) -> Chann
             Ok(Some(installed)) => resolution.copies.push((target, installed)),
             Ok(None) => {}
             Err(err) => {
-                read_error.get_or_insert_with(|| err.to_string());
+                read_errors.push((target.channel.clone(), err.to_string()));
             }
         }
     }
@@ -161,28 +221,54 @@ pub async fn resolve_channel(ctx: &EngineContext, entry: &CatalogEntry) -> Chann
         }
         target
     } else if policy == "keep" {
-        resolution.copies.first().map(|(target, _)| target)
+        resolution.copies.iter()
+            .find(|(target, _)| target.channel == default)
+            .or_else(|| resolution.copies.first())
+            .map(|(target, _)| target)
     } else if policy == "system" {
-        resolution.alternatives.iter().find(|target| super::plan::is_system_manager(&target.channel))
+        resolution.copies.iter()
+            .filter(|(target, _)| super::plan::is_system_manager(&target.channel))
+            .find(|(target, _)| target.channel == default)
+            .or_else(|| {
+                resolution.copies.iter()
+                    .find(|(target, _)| super::plan::is_system_manager(&target.channel))
+            })
+            .map(|(target, _)| target)
+            .or_else(|| {
+                resolution.alternatives.iter()
+                    .filter(|target| super::plan::is_system_manager(&target.channel))
+                    .find(|target| target.channel == default)
+                    .or_else(|| {
+                        resolution.alternatives.iter()
+                            .find(|target| super::plan::is_system_manager(&target.channel))
+                    })
+            })
     } else if policy != "newest" {
-        resolution.alternatives.iter().find(|target| target.channel == policy)
+        resolution.copies.iter()
+            .filter(|(target, _)| channel_matches_policy(&target.channel, policy))
+            .find(|(target, _)| target.channel == default)
+            .or_else(|| {
+                resolution.copies.iter()
+                    .find(|(target, _)| channel_matches_policy(&target.channel, policy))
+            })
+            .map(|(target, _)| target)
+            .or_else(|| {
+                resolution.alternatives.iter()
+                    .filter(|target| channel_matches_policy(&target.channel, policy))
+                    .find(|target| target.channel == default)
+                    .or_else(|| {
+                        resolution.alternatives.iter()
+                            .find(|target| channel_matches_policy(&target.channel, policy))
+                    })
+            })
     } else {
-        let mut best: Option<&(Target, Installed)> = None;
-        for copy in &resolution.copies {
-            if best.is_none_or(|current| {
-                cross_channel_upstream_is_greater(
-                    &copy.1.version, &current.1.version, &copy.0.channel, &current.0.channel,
-                )
-            }) {
-                best = Some(copy);
-            }
-        }
-        best.map(|(target, _)| target)
+        best_copy(&resolution.copies, &default).map(|(target, _)| target)
     };
     let explicit_unavailable = !resolution.note.is_empty();
     resolution.target = selected.or_else(|| {
         (!explicit_unavailable).then(|| {
-            resolution.copies.first().map(|(target, _)| target)
+            best_copy(&resolution.copies, &default)
+                .map(|(target, _)| target)
                 .or_else(|| resolution.alternatives.iter().find(|target| target.channel == default))
                 .or_else(|| resolution.alternatives.first())
         }).flatten()
@@ -190,12 +276,34 @@ pub async fn resolve_channel(ctx: &EngineContext, entry: &CatalogEntry) -> Chann
     resolution.installed = resolution.target.as_ref().and_then(|target| {
         resolution.copies.iter().find(|(copy, _)| copy == target).map(|(_, installed)| installed.clone())
     });
+    let relevant_error = if let Some(target) = &resolution.target {
+        if ctx.channels.picks.contains_key(&entry.id) {
+            read_errors.iter().find(|(channel, _)| channel == &target.channel)
+        } else {
+            read_errors.iter()
+                .find(|(channel, _)| channel == &target.channel)
+                .or_else(|| read_errors.first())
+        }
+    } else {
+        read_errors.first()
+    };
     if resolution.installed.is_none() && resolution.note.is_empty() {
-        if let Some(error) = read_error {
-            resolution.note = format!("Could not read installation state. {error}");
+        if let Some((err_channel, error)) = relevant_error {
+            resolution.note = format!("Could not read {err_channel} installation state. {error}");
         }
     }
-    resolution
+    (resolution, read_errors)
+}
+
+pub async fn resolve_channel(ctx: &EngineContext, entry: &CatalogEntry) -> ChannelResolution {
+    resolve_channel_with_errors(ctx, entry).await.0
+}
+
+fn installed_only_latest(channel: &str) -> bool {
+    matches!(
+        channel,
+        "winget" | "choco" | "mas" | "mise" | "appx" | "windows-update" | "softwareupdate" | "recipe"
+    )
 }
 
 pub async fn cross_channel_hint(
@@ -204,16 +312,70 @@ pub async fn cross_channel_hint(
     version: &str,
     alternatives: &[Target],
 ) -> Option<String> {
-    let mut best: Option<(String, String)> = None;
+    if !matches!(ctx.channels.policy.as_str(), "newest" | "keep") || !has_known_version(version) {
+        return None;
+    }
+    if alternatives
+        .iter()
+        .any(|target| !target.id.is_empty() && ctx.channels.picks.contains_key(&target.id))
+    {
+        return None;
+    }
+    let default_channel = alternatives
+        .first()
+        .and_then(|target| ctx.catalog.get(&target.id))
+        .map(|entry| default_provider_channel(entry, ctx.provider_ctx.platform))
+        .unwrap_or_default();
+
+    let mut best: Option<(String, String, String)> = None;
     for target in alternatives.iter().filter(|target| target.channel != channel) {
+        if matches!((channel, target.channel.as_str()), ("vendor", "script") | ("script", "vendor")) {
+            continue;
+        }
+        if matches!(
+            target.channel.as_str(),
+            "appx" | "windows-update" | "softwareupdate" | "recipe"
+        ) {
+            continue;
+        }
         let Some(provider) = ctx.registry.get(&target.channel) else { continue };
+        if !provider.is_available(&ctx.provider_ctx).await {
+            continue;
+        }
+        if installed_only_latest(&target.channel) {
+            match provider.installed(&ctx.provider_ctx, target).await {
+                Ok(Some(_)) => {}
+                _ => continue,
+            }
+        }
         let Ok(Some(latest)) = provider.latest(&ctx.provider_ctx, target).await else { continue };
-        let (baseline, baseline_channel) = best.as_ref()
-            .map(|(version, channel)| (version.as_str(), channel.as_str()))
+        if !has_known_version(&latest.version) {
+            continue;
+        }
+        let (baseline, baseline_channel) = best
+            .as_ref()
+            .map(|(ver, ch, _)| (ver.as_str(), ch.as_str()))
             .unwrap_or((version, channel));
-        if cross_channel_upstream_is_greater(&latest.version, baseline, &target.channel, baseline_channel) {
-            best = Some((latest.version, target.channel.clone()));
+        let norm_target = norm_channel(&target.channel);
+        let norm_base = norm_channel(baseline_channel);
+        let better = if cross_channel_upstream_is_greater(&latest.version, baseline, norm_target, norm_base) {
+            true
+        } else {
+            best.is_some()
+                && target.channel == default_channel
+                && baseline_channel != default_channel
+                && !cross_channel_upstream_is_greater(baseline, &latest.version, norm_base, norm_target)
+                && cross_channel_upstream_cmp(&latest.version, baseline, norm_target, norm_base) == Ordering::Equal
+        };
+        if better {
+            best = Some((latest.version, target.channel.clone(), target.id.clone()));
         }
     }
-    best.map(|(version, channel)| format!("{version} is available on {channel}."))
+    best.map(|(version, channel, tool_id)| {
+        if tool_id.is_empty() {
+            format!("{version} is available on {channel}.")
+        } else {
+            format!("{version} is available on {channel}. Run aiup channel {tool_id} {channel}.")
+        }
+    })
 }

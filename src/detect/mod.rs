@@ -58,6 +58,12 @@ pub struct DoctorReport {
     pub sudoers_snippet: String,
 }
 
+const WINGET_LAUNCH_ERROR_KEY: &str = "session:winget:launch_error";
+
+pub fn invalidate_cache(paths: &crate::paths::Paths) {
+    scan::invalidate_cache(paths);
+}
+
 pub async fn collect_inventory(
     ctx: &ProviderContext,
     catalog: &Catalog,
@@ -67,6 +73,15 @@ pub async fn collect_inventory(
     Ok(collect(ctx, catalog, registry, refresh).await?.0)
 }
 
+pub async fn collect_inventory_with_warnings(
+    ctx: &ProviderContext,
+    catalog: &Catalog,
+    registry: &ProviderRegistry,
+    refresh: bool,
+) -> Result<(Inventory, Vec<String>)> {
+    collect(ctx, catalog, registry, refresh).await
+}
+
 async fn collect(
     ctx: &ProviderContext,
     catalog: &Catalog,
@@ -74,17 +89,24 @@ async fn collect(
     refresh: bool,
 ) -> Result<(Inventory, Vec<String>)> {
     let sources = Arc::new(scan::Sources::new(ctx));
-    let fingerprint = sources.fingerprint(catalog, registry);
-    if !refresh && !ctx.refresh {
-        if let Some(inventory) = scan::load_cache(ctx, fingerprint) {
-            return Ok((inventory, Vec::new()));
+    let fingerprint = (ctx.config.inventory_cache_ttl > 0)
+        .then(|| sources.fingerprint(catalog, registry));
+    if let Some(fp) = fingerprint {
+        if !refresh && !ctx.refresh {
+            if let Some(inventory) = scan::load_cache(ctx, fp) {
+                return Ok((inventory, Vec::new()));
+            }
         }
     }
 
     let mut provider_ctx = ctx.clone();
     provider_ctx.refresh |= refresh;
-    // Each fresh snapshot shares its own memo, so a changed source cannot reuse an old read.
+    // Each fresh snapshot shares its own memo, so a changed source cannot reuse an old read,
+    // while preserving session-level launch diagnostics (such as winget os error 1920).
     provider_ctx.memo = Arc::default();
+    if let Some(error) = ctx.memo.get::<String>(WINGET_LAUNCH_ERROR_KEY).await {
+        provider_ctx.memo.insert(WINGET_LAUNCH_ERROR_KEY, (*error).clone()).await;
+    }
     let command_sources = sources.clone();
     let app_sources = sources.clone();
     let commands = tokio::task::spawn_blocking(move || scan::executables(&command_sources));
@@ -92,6 +114,9 @@ async fn collect(
     let (commands, apps, (packages, warnings)) = tokio::join!(
         commands, apps, scan::packages(&provider_ctx, registry),
     );
+    if let Some(error) = provider_ctx.memo.get::<String>(WINGET_LAUNCH_ERROR_KEY).await {
+        ctx.memo.insert(WINGET_LAUNCH_ERROR_KEY, (*error).clone()).await;
+    }
     let commands = commands.map_err(|err| AiupError::Other(format!("Could not scan PATH: {err}")))?;
     let apps = apps.map_err(|err| AiupError::Other(format!("Could not scan applications: {err}")))?;
     let merge_sources = sources.clone();
@@ -103,8 +128,10 @@ async fn collect(
     let inventory = Inventory { platform, generated_at: unix_secs(), items, shadows, duplicates };
 
     // Avoid caching an incomplete scan or one that overlapped an installation change.
-    if warnings.is_empty() && sources.fingerprint(catalog, registry) == fingerprint {
-        scan::save_cache(ctx, fingerprint, &inventory);
+    if let Some(fp) = fingerprint {
+        if warnings.is_empty() && sources.fingerprint(catalog, registry) == fp {
+            scan::save_cache(ctx, fp, &inventory);
+        }
     }
     Ok((inventory, warnings))
 }
@@ -158,7 +185,7 @@ pub async fn run_doctor(
             warnings.extend(inventory.duplicates.iter().map(describe_duplicate));
         }
     }
-    let path = std::env::var_os("PATH");
+    let path = platform::original_path();
     if ctx.paths.local_bin.is_dir() && !path.as_deref().into_iter().flat_map(std::env::split_paths)
         .any(|dir| owners::path_key(&dir) == owners::path_key(&ctx.paths.local_bin))
     {

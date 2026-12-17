@@ -78,7 +78,7 @@ impl Provider for LinuxProvider {
                 return false;
             }
             match self {
-                Self::Pacman => pacman_present(),
+                Self::Pacman => pacman_present(ctx).await,
                 Self::Aur => aur_available(ctx).await,
                 Self::Apt => which("apt-get").is_some() && Path::new(DPKG_STATUS).is_file(),
                 Self::Dnf => dnf_program().is_some() && !Path::new("/run/ostree-booted").exists(),
@@ -106,15 +106,21 @@ impl Provider for LinuxProvider {
             }
             let name = self.package_name(target);
             let packages = self.packages(ctx).await?;
-            let package = packages.get(name).or_else(|| {
-                if matches!(self, Self::Apt) {
-                    let (name, arch) = name.split_once(':')?;
-                    if arch == debian_arch() {
-                        return packages.get(name);
+            let package = match packages.get(name) {
+                Some(package) => Some(package),
+                None if matches!(self, Self::Apt) => {
+                    if let Some((base, arch)) = name.split_once(':') {
+                        if arch == debian_arch(ctx).await.as_str() {
+                            packages.get(base)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     }
                 }
-                None
-            });
+                None => None,
+            };
             Ok(package.map(installed_from))
         })
     }
@@ -130,30 +136,54 @@ impl Provider for LinuxProvider {
                 Self::Aur if is_vcs(name) => None,
                 Self::Aur => {
                     let foreign = foreign_packages(ctx).await?;
-                    let versions = if foreign.contains(name) {
-                        aur_versions(ctx).await?
+                    if foreign.contains(name) {
+                        aur_versions(ctx).await?.get(name).cloned()
                     } else {
-                        Arc::new(ctx.net.aur_rpc_info(&[name.to_owned()]).await?)
-                    };
-                    versions.get(name).cloned()
+                        let key = format!("provider:aur:latest:{name}");
+                        ctx.memo.get_or_try_init(&key, || async {
+                            Ok(ctx.net.aur_rpc_info(&[name.to_owned()]).await?.remove(name))
+                        }).await?.as_ref().clone()
+                    }
                 }
                 Self::Nix => nix_latest(ctx, target).await?,
                 Self::Fwupd => return Ok(None),
                 _ => {
                     let updates = self.pending_updates(ctx).await?;
-                    if let Some(version) = updates.get(name) {
+                    let pending = match updates.get(name) {
+                        Some(version) => Some(version),
+                        None if matches!(self, Self::Apt) => {
+                            if let Some((base, arch)) = name.split_once(':') {
+                                if arch == debian_arch(ctx).await.as_str() {
+                                    updates.get(base)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        None => None,
+                    };
+                    if let Some(version) = pending {
                         Some(version.clone())
                     } else if let Some(installed) = self.installed(ctx, target).await? {
                         Some(installed.version)
                     } else {
                         match self {
                             Self::Pacman => {
-                                let output = read(ctx, "pacman", &["-Si", "--", spec(target)]).await?;
-                                field_value(&output, "Version")
+                                let target_spec = spec(target);
+                                let key = format!("provider:pacman:latest:{target_spec}");
+                                ctx.memo.get_or_try_init(&key, || async {
+                                    let output = read(ctx, "pacman", &["-Si", "--", target_spec]).await?;
+                                    Ok(field_value(&output, "Version"))
+                                }).await?.as_ref().clone()
                             }
                             Self::Apt => {
-                                let output = read(ctx, "apt-cache", &["policy", "--", name]).await?;
-                                field_value(&output, "Candidate").filter(|v| v != "(none)")
+                                let key = format!("provider:apt:latest:{name}");
+                                ctx.memo.get_or_try_init(&key, || async {
+                                    let output = read(ctx, "apt-cache", &["policy", "--", name]).await?;
+                                    Ok(field_value(&output, "Candidate").filter(|v| v != "(none)"))
+                                }).await?.as_ref().clone()
                             }
                             _ => None,
                         }
@@ -383,7 +413,8 @@ impl LinuxProvider {
                 }
                 Self::Apt => {
                     let output = read_ok(ctx, "apt", &["list", "--upgradable"]).await?;
-                    Ok(apt_updates(&output, &debian_arch()))
+                    let native = debian_arch(ctx).await;
+                    Ok(apt_updates(&output, &native))
                 }
                 Self::Dnf => {
                     let manager = required_program(dnf_program(), "dnf5 or dnf")?;
@@ -624,7 +655,7 @@ fn first_program(candidates: &[&'static str]) -> Option<&'static str> {
 
 // Arch and Omarchy
 
-fn pacman_db_path() -> PathBuf {
+fn read_pacman_db_path() -> PathBuf {
     let config = fs::read_to_string(PACMAN_CONF).unwrap_or_default();
     let mut in_options = false;
     let mut path = PathBuf::from("/var/lib/pacman");
@@ -643,8 +674,17 @@ fn pacman_db_path() -> PathBuf {
     path
 }
 
-fn pacman_present() -> bool {
-    which("pacman").is_some() && Path::new(PACMAN_CONF).is_file() && pacman_db_path().join("local").is_dir()
+async fn pacman_db_path(ctx: &ProviderContext) -> Arc<PathBuf> {
+    ctx.memo.get_or_try_init("linux:pacman_db_path", || async { Ok(read_pacman_db_path()) })
+        .await
+        .unwrap_or_else(|_| Arc::new(read_pacman_db_path()))
+}
+
+async fn pacman_present(ctx: &ProviderContext) -> bool {
+    ctx.memo.get_or_try_init("linux:pacman_present", || async {
+        let db = pacman_db_path(ctx).await;
+        Ok(which("pacman").is_some() && Path::new(PACMAN_CONF).is_file() && db.join("local").is_dir())
+    }).await.is_ok_and(|present| *present)
 }
 
 fn pacman_desc(text: &str) -> Option<PackageRecord> {
@@ -668,9 +708,9 @@ fn pacman_desc(text: &str) -> Option<PackageRecord> {
     Some(record("pacman", name, version, explicit, description))
 }
 
-fn read_pacman_db() -> Result<Packages> {
+fn read_pacman_db(db_path: PathBuf) -> Result<Packages> {
     let mut packages = Packages::new();
-    for entry in fs::read_dir(pacman_db_path().join("local"))? {
+    for entry in fs::read_dir(db_path.join("local"))? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
@@ -686,7 +726,8 @@ fn read_pacman_db() -> Result<Packages> {
 
 async fn pacman_local(ctx: &ProviderContext) -> Result<Arc<Packages>> {
     ctx.memo.get_or_try_init("provider:pacman:local_db", || async {
-        tokio::task::spawn_blocking(read_pacman_db)
+        let db_path = pacman_db_path(ctx).await.as_ref().clone();
+        tokio::task::spawn_blocking(move || read_pacman_db(db_path))
             .await
             .map_err(|err| AiupError::Other(format!("could not read pacman database: {err}")))?
     }).await
@@ -708,21 +749,19 @@ async fn foreign_packages(ctx: &ProviderContext) -> Result<Arc<HashSet<String>>>
 }
 
 async fn omarchy(ctx: &ProviderContext) -> bool {
-    if let Some(cached) = ctx.memo.get::<bool>("provider:pacman:omarchy").await {
-        return *cached;
-    }
-    let present = which("omarchy").is_some()
-        && (Path::new("/etc/omarchy").is_dir()
-            || Path::new("/usr/share/omarchy").is_dir()
-            || ["/etc/pacman.d/hooks", "/usr/share/libalpm/hooks"].iter().any(|directory| {
-                Path::new(directory).join("00-omarchy-update-guard.hook").is_file()
-            })
-            || fs::read_to_string("/etc/os-release").is_ok_and(|contents| {
-                contents.lines().any(|line| {
-                    line.strip_prefix("ID=").is_some_and(|id| id.trim_matches('"') == "omarchy")
+    ctx.memo.get_or_try_init("linux:omarchy", || async {
+        Ok(which("omarchy").is_some()
+            && (Path::new("/etc/omarchy").is_dir()
+                || Path::new("/usr/share/omarchy").is_dir()
+                || ["/etc/pacman.d/hooks", "/usr/share/libalpm/hooks"].iter().any(|directory| {
+                    Path::new(directory).join("00-omarchy-update-guard.hook").is_file()
                 })
-            }));
-    *ctx.memo.insert("provider:pacman:omarchy", present).await
+                || fs::read_to_string("/etc/os-release").is_ok_and(|contents| {
+                    contents.lines().any(|line| {
+                        line.strip_prefix("ID=").is_some_and(|id| id.trim_matches('"') == "omarchy")
+                    })
+                })))
+    }).await.is_ok_and(|present| *present)
 }
 
 fn omarchy_step(interactive: bool) -> Step {
@@ -751,8 +790,12 @@ async fn pacman_checkupdates(ctx: &ProviderContext) -> Result<Arc<Option<Updates
         if which("checkupdates").is_none() {
             return Ok(None);
         }
-        let output = read(ctx, "checkupdates", &["--nocolor"]).await?;
-        let output = checked("checkupdates", output, &[0, 2])?;
+        let Ok(output) = read(ctx, "checkupdates", &["--nocolor"]).await else {
+            return Ok(None);
+        };
+        let Ok(output) = checked("checkupdates", output, &[0, 2]) else {
+            return Ok(None);
+        };
         Ok(Some(parse_pacman_updates(&output)))
     }).await
 }
@@ -783,7 +826,7 @@ async fn pacman_install_safe(ctx: &ProviderContext) -> Result<bool> {
             return Ok(updates.is_empty());
         }
     }
-    let sync = pacman_db_path().join("sync");
+    let sync = pacman_db_path(ctx).await.join("sync");
     let newest = fs::read_dir(sync).into_iter().flatten().flatten()
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "db"))
         .filter_map(|entry| entry.metadata().ok()?.modified().ok())
@@ -848,11 +891,9 @@ fn aur_helper() -> Option<&'static str> {
 }
 
 async fn aur_available(ctx: &ProviderContext) -> bool {
-    if let Some(cached) = ctx.memo.get::<bool>("provider:pacman:aur_available").await {
-        return *cached;
-    }
-    let available = aur_helper().is_some() && pacman_present() && !omarchy(ctx).await;
-    *ctx.memo.insert("provider:pacman:aur_available", available).await
+    ctx.memo.get_or_try_init("provider:pacman:aur_available", || async {
+        Ok(aur_helper().is_some() && pacman_present(ctx).await && !omarchy(ctx).await)
+    }).await.is_ok_and(|available| *available)
 }
 
 fn is_vcs(name: &str) -> bool {
@@ -908,7 +949,7 @@ fn aur_step(ctx: &ProviderContext, helper: &str, operation: &[&str], name: Optio
 
 // Debian and Ubuntu
 
-fn debian_arch() -> String {
+fn read_debian_arch() -> String {
     if let Ok(archs) = fs::read_to_string("/var/lib/dpkg/arch") {
         if let Some(arch) = archs.split_whitespace().next() {
             return arch.to_owned();
@@ -925,6 +966,12 @@ fn debian_arch() -> String {
         "riscv64" => "riscv64",
         other => other,
     }.to_owned()
+}
+
+async fn debian_arch(ctx: &ProviderContext) -> Arc<String> {
+    ctx.memo.get_or_try_init("linux:debian_arch", || async { Ok(read_debian_arch()) })
+        .await
+        .unwrap_or_else(|_| Arc::new(read_debian_arch()))
 }
 
 fn debian_name(name: &str, arch: &str, native_arch: &str) -> String {
@@ -945,8 +992,7 @@ fn apt_stanza(text: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
-fn read_apt_db() -> Result<Packages> {
-    let native = debian_arch();
+fn read_apt_db(native: String) -> Result<Packages> {
     let extended = read_optional(APT_EXTENDED_STATES)?;
     let auto: HashSet<_> = extended.split("\n\n").filter_map(|stanza| {
         let mut name = "";
@@ -999,7 +1045,8 @@ fn read_apt_db() -> Result<Packages> {
 
 async fn apt_local(ctx: &ProviderContext) -> Result<Arc<Packages>> {
     ctx.memo.get_or_try_init("provider:apt:local_db", || async {
-        tokio::task::spawn_blocking(read_apt_db)
+        let native = debian_arch(ctx).await.as_ref().clone();
+        tokio::task::spawn_blocking(move || read_apt_db(native))
             .await
             .map_err(|err| AiupError::Other(format!("could not read dpkg status: {err}")))?
     }).await
@@ -1356,13 +1403,20 @@ fn flatpak_packages(output: &str) -> Packages {
     }).collect()
 }
 
+async fn flatpak_remotes(ctx: &ProviderContext, scope: &'static str) -> Result<Arc<HashSet<String>>> {
+    let key = format!("provider:flatpak:remotes:{scope}");
+    ctx.memo.get_or_try_init(&key, || async {
+        let output = read_ok(ctx, "flatpak", &["remotes", scope, "--columns=name"]).await?;
+        Ok(output.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect())
+    }).await
+}
+
 async fn flatpak_remote_scope(ctx: &ProviderContext, remote: &str) -> Result<Option<&'static str>> {
     if remote.is_empty() || remote.starts_with('-') {
         return Err(AiupError::Usage("invalid Flatpak remote name".to_owned()));
     }
     for scope in ["--user", "--system"] {
-        let output = read_ok(ctx, "flatpak", &["remotes", scope, "--columns=name"]).await?;
-        if output.lines().any(|line| line.trim() == remote) {
+        if flatpak_remotes(ctx, scope).await?.contains(remote) {
             return Ok(Some(scope));
         }
     }

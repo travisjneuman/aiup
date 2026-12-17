@@ -2,31 +2,31 @@
 
 Up: [docs](README.md). Related: [scripting](scripting.md), [install](install.md).
 
-`aiup fleet` runs aiup on this computer and on every other computer you list, all at the same time. It works the same on macOS, Linux and Windows, and any computer can start it. Plain `aiup` on each computer still updates just that computer.
+`aiup fleet` runs aiup on this computer and on every remote computer in your fleet list at the same time. It works across macOS, Linux, and Windows, and any computer can start a run. Plain `aiup` on each computer still updates only that computer.
 
 ```bash
 aiup fleet add desk laptop pi       # SSH hosts or aliases, saved on this computer only
 aiup fleet                          # update this computer and the three others
-aiup fleet check                    # what each one has waiting, changes nothing
-aiup fleet --dry-run                # what each one would do
+aiup fleet check                    # see what each one has waiting, changes nothing
+aiup fleet --dry-run                # preview what each one would do
 ```
 
-## How it reaches the other computers
+## How it reaches other computers
 
-aiup uses the `ssh` you already have. For each listed host it runs `ssh HOST aiup ...` in batch mode, so a host that would ask for a password or a new host key fails right away instead of waiting. Anything ssh can reach works: a LAN, a VPN, a tailnet or the internet. Your `~/.ssh/config` aliases, users, ports, keys and jump hosts all apply.
+aiup uses the `ssh` binary already installed on your system in batch mode (`BatchMode=yes`), so a host that would ask for a password or an unknown host key fails right away instead of hanging. Anything SSH can reach works: a LAN, a VPN, a tailnet, or the internet. Your `~/.ssh/config` aliases, users, ports, keys, and jump hosts apply.
 
-Fleet turns off agent forwarding, X11 forwarding, port forwarding and `LocalCommand` for its own connections, even when your ssh config turns them on, so a fleet host can't use your SSH agent or reach back into this computer. It doesn't share an open connection (`ControlMaster`), since a shared connection keeps the forwarding it was opened with. It asks for no terminal on the other end (`-T`), even when your ssh config asks for one, because with a terminal, aiup there would act as if someone could answer it and run plain `sudo`. It also sends a keepalive every 15 seconds and drops a host that misses three in a row.
+For its own connections, fleet explicitly disables agent forwarding (`ForwardAgent=no`), X11 forwarding (`ForwardX11=no`), port forwarding (`ClearAllForwardings=yes`), `LocalCommand` (`PermitLocalCommand=no`), connection sharing (`ControlMaster=no`, `ControlPath=none`), and remote pseudo-terminal allocation (`-T`). It sends a keepalive every 15 seconds and drops a host after three missed keepalives (`ConnectTimeout=15`).
 
 Each remote computer needs:
 
-- aiup installed, and on the PATH of a non-interactive SSH session. Check with `ssh HOST aiup version`. On Linux hosts whose SSH commands read no shell profile (Arch does this), install with `--system` so `/usr/local/bin/aiup` exists. See the [Linux](../linux/README.md) and [Windows](../windows/README.md) guides.
-- Key-based SSH login that works without a prompt.
+- `aiup` installed and available on the `PATH` of a non-interactive SSH session. Check with `ssh HOST aiup version`. On Linux hosts whose non-interactive SSH sessions do not load `~/.local/bin` from shell profiles, place or symlink `aiup` in a standard system directory such as `/usr/local/bin/aiup`. See [install.md](install.md), [linux/README.md](../linux/README.md), and [windows/README.md](../windows/README.md).
+- Key-based SSH login that works without an interactive prompt.
 
-aiup never opens a port, runs a background service or stores credentials. It needs nothing beyond SSH.
+aiup never opens a network port, runs a background service, or stores SSH credentials.
 
 ## The fleet list
 
-The list is a plain text file with one SSH host or alias per line. `#` starts a comment.
+The fleet list is a plain text file with one SSH host or alias per line (at most 64 hosts, 64 KiB). `#` starts a comment.
 
 | System | File |
 | --- | --- |
@@ -34,77 +34,76 @@ The list is a plain text file with one SSH host or alias per line. `#` starts a 
 | Linux | `${XDG_CONFIG_HOME:-~/.config}/aiup/fleet-hosts` |
 | Windows | `%LOCALAPPDATA%\aiup\config\fleet-hosts` |
 
-Set `AIUP_FLEET_FILE` to use another file. A host may contain only letters, digits and `. _ @ -`, and can't start with `-`, so an entry can never turn into an ssh option.
+Set `AIUP_FLEET_FILE` to use another file. Host entries may contain only ASCII letters, digits, and `. _ @ -` (and `::1`), and cannot start with `-`, so an entry can never be parsed as an SSH option.
 
 ```bash
-aiup fleet list                     # the list, with this computer marked
+aiup fleet list                     # print saved fleet hosts
 aiup fleet add HOST...              # add hosts
-aiup fleet remove HOST...           # drop hosts
+aiup fleet remove HOST...           # remove hosts
 ```
 
-This computer always runs, locally, whether or not it's listed. If the list names this computer (by host name, its ssh `HostName`, or its Tailscale name), aiup runs it locally instead of over SSH. So you can copy the same list to every computer and start a fleet run from any of them.
+This computer always runs locally when included by the active filter (`--only` / `--exclude`). If the fleet list also names this computer (by hostname, SSH `HostName`, or Tailscale name), aiup runs it locally instead of over SSH, so you can share the same host list across your machines.
 
 ## Finding computers with Tailscale
 
-Tailscale is optional. When it's installed and running, `aiup fleet discover` lists your online Linux, macOS and Windows computers on the tailnet, asks each one for `aiup version` over SSH, and offers to add the ones that answer:
+Tailscale is optional. When the Tailscale CLI is installed and running, `aiup fleet discover` queries `tailscale status --json`, lists online macOS, Linux, and Windows peers owned by your Tailscale user, and in an interactive terminal offers to add them to your fleet list:
 
-```text
-$ aiup fleet discover
-Asking 3 tailnet computers for `aiup version` over SSH...
-  desk    windows  aiup 2026.11.10-01
-  laptop  macOS    aiup 2026.11.10-01
-  pi      linux    SSH works, no aiup
-Add desk, laptop to the fleet list? [y/N]
+```bash
+aiup fleet discover                 # list your online tailnet computers (prompts to add in a terminal)
+aiup fleet discover --add           # add discovered hosts without prompting
+aiup fleet discover --all-owners    # include shared and tagged tailnet hosts
 ```
 
-`--add` adds them without asking. Without a terminal, discover only prints what it found. It reads the tailnet name from Tailscale and tries the short name first, then the full MagicDNS name. Without Tailscale, add hosts by name.
+Without a terminal (and without `--add`), `aiup fleet discover` only prints the matching hostnames.
 
-By default discover lists only computers owned by the same Tailscale user as this one. It leaves out computers shared with you from another tailnet, computers owned by other people on a shared tailnet, and computers with Tailscale tags, and it says how many it left out. A tagged computer has no person as its owner, so when this computer has tags, discover lists nothing without `--all-owners` and says why. `aiup fleet discover --all-owners` lists those too, with each one's owner login, so you can see whose computer you would be adding:
+By default, discovery excludes shared nodes, peers owned by other users, and tagged devices. Pass `--all-owners` to include shared and tagged computers.
 
-```text
-$ aiup fleet discover --all-owners
-Asking 2 tailnet computers for `aiup version` over SSH...
-  desk  windows   me@example.com     aiup 2026.11.10-01
-  nas   linux     other@example.com SSH works, no aiup
-```
-
-A computer counts as answering only when its reply looks like an aiup version. A reply that doesn't shows as "answered, no aiup version", and nothing from it is added. Each name still has to pass the same host check as the fleet list.
-
-## What a run does
+## Commands, live dashboard, and detached runs
 
 ```bash
 aiup fleet [update|check|plan|doctor|attention|resume|retry|version]
+aiup fleet status
+aiup fleet tail HOST
 ```
 
-`update` (the default) runs plain `aiup` on this computer and each computer in the list. Each computer uses its own settings for system updates, catalog tools, package lanes and recipes. The other words run that aiup command on each computer. `--dry-run`, `--force`, `--show-unchanged`, `--verbose` and `--refresh` pass through. No other text you type is sent to a remote shell.
+`update` (the default) runs a plain `aiup` update on each targeted host, using that host's own preferences and settings. Use `--only HOST,...` or `--exclude HOST,...` to filter hosts. Global flags `--dry-run`, `--force`, `--show-unchanged`, `--verbose`, `--refresh`, `--no-sudo`, `--no-install`, `--timings`, and `--heartbeat-seconds N` pass through where applicable.
 
-Every line of output starts with the computer's name. Terminal codes and control characters (C1 and bidi controls too) are taken out first, and each byte that isn't part of a UTF-8 character is shown as the replacement character `�` (U+FFFD), so a computer can't change your terminal or make a line read differently from what it holds. Secrets are hidden (see below), and then a line longer than 8 KiB is cut, so a cut never shows part of a secret. At the end a summary shows each computer's result and time:
+In an interactive terminal, `aiup fleet` opens a live Ratatui dashboard showing each host's state, current phase or tool, progress bar, elapsed time, and `Upd / Warn / Fail / Defer` counts. Dashboard keys:
+
+- `Up` / `Down`: select a host (or scroll when the log drawer is open)
+- `Enter`: open or close the selected host's live log drawer
+- `PageUp` / `PageDown` / `Home` / `End`: scroll or follow the log drawer
+- `q` closes the dashboard. `Esc` closes the log drawer first, then the dashboard.
+
+If a local run is active, aiup waits for it to finish. Detaching while remote runs are still unfinished returns exit code 1. Use `aiup fleet status` to check their progress.
+
+Pass `--plain` (or run without a terminal) for line-by-line prefixed output instead of the dashboard.
+
+Fleet streams line-delimited JSON (NDJSON) events (`--events-jsonl`). Each detached remote run has a persistent ID (`--run-id`). If SSH drops, fleet waits between reconnect attempts and calls `aiup attach RUN_ID --from-seq N --wait` to resume the stream. On Windows, aiup warns if the worker could not detach from the SSH job. In that case, disconnecting may stop the worker. Fleet schedules Tailscale updates last to reduce interruptions.
+
+`aiup fleet status` reports on the last update run. Read-only commands and dry runs save separate logs. `aiup fleet tail HOST` shows the last lines of the newest log for that host.
+
+## Output safety and fleet logs
+
+All remote output is stripped of terminal escape sequences, control characters, and bidi controls, redacted for URL credentials, `Authorization` headers, and common secret token shapes (`***`), and capped at 8 KiB per line.
+
+Each host's cleaned output from the latest run is written to the `fleet/` directory (`~/.local/share/aiup/fleet` on macOS, `${XDG_STATE_HOME:-~/.local/state}/aiup/fleet` on Linux, `%LOCALAPPDATA%\aiup\state\fleet` on Windows). On macOS and Linux, the directory is mode `0700` and each log is mode `0600`. Each fleet log caps at 16 MiB, and a host run stops if it exceeds 64 MiB of captured output.
+
+At the end of a run, fleet prints a summary per host, including elapsed time, counts, `reboot needed`, `sudo password needed`, and the path to the fleet log directory:
 
 ```text
-aiup fleet: 4 computers, 3 done, 1 not
-  laptop  done                          2m41s (this computer)
-  desk    done                          3m05s
-  pi      done                            48s
-  server  could not connect over SSH       15s
-Full output for each computer: ~/.local/state/aiup/fleet
+Fleet summary: 3/4 finished successfully
+  laptop  done  2:41  2 updated, 0 warnings, 0 failed, 0 deferred (this computer)
+  desk    done  3:05  1 updated, 0 warnings, 0 failed, 0 deferred
+  pi      done  0:48  0 updated, 0 warnings, 0 failed, 0 deferred
+  server  could not connect over SSH  0:15  0 updated, 0 warnings, 0 failed, 0 deferred
+Full output: ~/.local/share/aiup/fleet
 ```
 
-Each computer's full output from the newest run is saved in the fleet log folder: `~/.local/share/aiup/fleet` on macOS, `${XDG_STATE_HOME:-~/.local/state}/aiup/fleet` on Linux and `%LOCALAPPDATA%\aiup\state\fleet` on Windows. The logs hold the same cleaned lines you see. Both hide the user and password in a URL, `Authorization` values, and common token shapes (GitHub, GitLab, `sk-` API keys, npm, Slack and AWS access key IDs) as `***`. On macOS and Linux the folder is readable only by you (mode 700) and each log too (mode 600). A log stops at 16 MiB with one line that says so. Each log is named after its host, and a host whose name had to change to make a file name, such as `user@desk`, gets a short hash added so two hosts never share a log. A computer that writes more than 64 MiB in one step is stopped, and its summary row says "stopped: too much output". On Linux and Windows, fleet stops this computer's own run together with everything that run started. A Mac's run that is over the limit stops the next time it writes.
+Exit status is 0 when every computer finishes cleanly, 1 when any fails or cannot connect, 2 for invalid arguments, and 130 after Ctrl-C.
 
-A fleet run has no terminal on the other end. Sudo password prompts, provenance questions and system updates set to `ask` can leave work deferred. The summary can show `done, some deferred` or `deferred: sudo password`. `aiup attention` on that computer shows what's left. `aiup fleet resume` picks up saved unfinished work. Run `aiup resume` in a terminal on that computer if you need to answer prompts.
+## System updates and privileges
 
-Exit status is 0 when every computer finished, 1 when any did not, 2 for a mistyped command and 130 after Ctrl-C.
+System updates default to `auto` on each computer (`report` lists them; `ask` prompts in a terminal). For this computer, an interactive fleet run can authenticate `sudo` up front when needed (`--no-sudo` skips privileged steps). Remote SSH runs have no terminal and use `sudo -n`; work that needs a sudo password, interactive provenance approval, or elevation on Windows is deferred and noted in the summary. Run `aiup doctor --sudo-setup` to print a sudoers snippet, or run `aiup resume` directly in a terminal on the host.
 
-Ctrl-C stops this computer's run and closes every SSH connection. Fleet runs remote commands without a terminal, so closing the connection does not reliably stop aiup on the other computer: it may keep going until it next writes output or until it's done. Check that computer with `aiup fleet attention` or with `aiup history` there.
-
-## System updates
-
-System updates default to `auto` on each computer. The other settings are `report` to list pending updates and `ask` to approve them in a terminal. Remote sudo runs as `sudo -n`. Windows Update, Chocolatey and Tailscale's own updater require an already elevated session; without one aiup puts them off with a note. To run just the system pass, use `aiup system [--yes]` on the Linux or Windows computer itself.
-
-When you start fleet on Linux or Windows, the footer lists computers for each system deferral it recognizes. It prints one of these lines for each matching reason, followed by `Computers: ` and the host list.
-
-- `System updates deferred: settings system is ask. Run aiup settings system auto or run aiup in a terminal.`
-- `System updates deferred: settings system is report. Run aiup check to list them or aiup settings system auto to install them on the next run.`
-- `System updates deferred: sudo needs a password. Run aiup in a terminal.`
-
-Fleet marks a computer `reboot needed` in the summary when its output starts a line with `Reboot needed`. You can restart it when it suits you. aiup never reboots computers or restarts services.
+When a host reports that a reboot is needed, the summary marks it `reboot needed` and leaves the restart to you. aiup never reboots computers or restarts services.

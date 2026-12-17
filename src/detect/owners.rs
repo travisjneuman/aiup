@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use crate::catalog::Catalog;
 use crate::engine::channels::entry_targets;
 use crate::model::{CatalogEntry, PackageRecord, PlatformKind};
-use crate::platform;
 use crate::providers::OWNER_ORDER;
 
 use super::scan::{Commands, DesktopApp, Executable, Sources};
@@ -57,11 +56,26 @@ fn name_key(name: &str) -> String {
     name.chars().filter(|ch| ch.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
+fn normalize_python(name: &str) -> String {
+    let base = name.split(['[', '=', '<', '>', '~', '!', '@', ' ']).next().unwrap_or(name);
+    base.split(['-', '_', '.'])
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_ascii_lowercase()
+}
+
 fn package_key(owner: &str, name: &str) -> String {
+    if matches!(owner, "pipx" | "uv") {
+        return normalize_python(name);
+    }
     let name = match owner {
         "apt" => name.split(':').next().unwrap_or(name),
         "scoop" | "pacman" | "aur" => name.rsplit('/').next().unwrap_or(name),
-        "flatpak" => name.strip_prefix("app/").unwrap_or(name).split('/').next().unwrap_or(name),
+        "flatpak" => {
+            let name = name.split_once(':').map_or(name, |(_, rest)| rest);
+            name.strip_prefix("app/").unwrap_or(name).split('/').next().unwrap_or(name)
+        }
         "snap" => name.split_whitespace().next().unwrap_or(name),
         "nix" => name.split_once('#').map_or(name, |(_, attr)| attr),
         "brew" => name.strip_prefix("homebrew/core/").unwrap_or(name),
@@ -81,7 +95,16 @@ fn owner_family(owner: &str) -> &str {
 
 fn catalog_commands(entry: &CatalogEntry) -> impl Iterator<Item = &str> {
     entry.commands.iter().map(String::as_str)
-        .chain(entry.commands.is_empty().then_some(entry.id.as_str()))
+}
+
+fn is_app_entry(entry: &CatalogEntry) -> bool {
+    matches!(entry.kind.as_str(), "app" | "brew-cask")
+        && !matches!(
+            entry.category.as_str(),
+            "coding-agents" | "community-agents" | "adapters" | "media-tools" | "llm-utils"
+        )
+        && !entry.id.ends_with("-cli")
+        && !entry.macos_package.ends_with("-cli")
 }
 
 type IdentityIndex<K> = HashMap<K, Option<usize>>;
@@ -120,13 +143,26 @@ impl<'a> CatalogClaims<'a> {
             for command in catalog_commands(entry) {
                 index_identity(&mut index.commands, command_key(command), id);
             }
-            let label = entry.label.split(':').next().unwrap_or(&entry.label);
-            for name in [entry.id.as_str(), label].into_iter().chain(entry.aliases.iter().map(String::as_str)) {
-                index_identity(&mut index.apps, name_key(name), id);
-            }
-            if platform == PlatformKind::MacOs && matches!(entry.kind.as_str(), "app" | "brew-cask") {
-                if let Some(stem) = Path::new(&entry.macos_package).file_stem().and_then(|stem| stem.to_str()) {
-                    index_identity(&mut index.apps, name_key(stem), id);
+            if is_app_entry(entry) {
+                let label = entry.label.split(':').next().unwrap_or(&entry.label);
+                let app_names = [entry.id.as_str(), label]
+                    .into_iter()
+                    .chain(entry.id.strip_suffix("-app"))
+                    .chain(entry.aliases.iter().map(String::as_str))
+                    .chain(
+                        (!entry.macos_package.is_empty())
+                            .then(|| {
+                                Path::new(&entry.macos_package)
+                                    .file_stem()
+                                    .and_then(|stem| stem.to_str())
+                            })
+                            .flatten(),
+                    );
+                for name in app_names {
+                    let key = name_key(name);
+                    if !key.is_empty() {
+                        index_identity(&mut index.apps, key, id);
+                    }
                 }
             }
         }
@@ -293,6 +329,9 @@ impl<'a> PackageClaims<'a> {
 }
 
 fn is_brew_install_path(path: &Path, owner: &str) -> bool {
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("app")) {
+        return true;
+    }
     let name = match owner {
         "brew" => "/Cellar/",
         "brew-cask" => "/Caskroom/",
@@ -340,7 +379,7 @@ impl OwnerPaths<'_> {
             "flatpak"
         } else if path_str.starts_with("/snap/") || path_str.starts_with("/var/lib/snapd/snap/") {
             "snap"
-        } else if path_str.contains("/winget/") || path_str.contains("/microsoft/windowsapps/") {
+        } else if path_str.contains("/winget/") {
             "winget"
         } else if path_str.contains("/scoop/") {
             "scoop"
@@ -354,17 +393,30 @@ impl OwnerPaths<'_> {
             "uv"
         } else if path_str.contains("/pipx/") || path_str.contains("/.local/pipx/") {
             "pipx"
-        } else if matches_dir(self.sources.pnpm_home.as_deref()) || path_str.contains("/pnpm/")
+        } else if matches_dir(self.sources.pnpm_home.as_deref())
+            || (path_str.contains("/pnpm/") && !path_str.contains("/node_modules/"))
             || path_str.contains("/node_modules/.pnpm/") {
-            "pnpm"
-        } else if path_str.contains("/.bun/") || path_str.contains("/bun/install/global/") {
-            "bun"
+            if matches!(cmd, "pnpm" | "pn" | "pnpx" | "pnx")
+                && !path_str.contains("/node_modules/") && !path_str.contains("/global/")
+            {
+                "vendor"
+            } else {
+                "pnpm"
+            }
+        } else if matches_dir(self.sources.bun_home.as_deref()) || path_str.contains("/.bun/")
+            || path_str.contains("/bun/install/global/") {
+            if matches!(cmd, "bun" | "bunx") && !path_str.contains("/install/global/") {
+                "vendor"
+            } else {
+                "bun"
+            }
         } else if matches_dir(Some(&self.sources.npm_bin)) || path_str.contains("/node_modules/")
             || path_str.contains("/appdata/roaming/npm/") {
             "npm"
         } else if path_str.contains("/.rustup/") {
             "rustup"
-        } else if matches_dir(self.sources.cargo_bin.as_deref()) || path_str.contains("/.cargo/bin/") {
+        } else if matches_dir(self.sources.cargo_bin.as_deref())
+            || matches_dir(self.sources.cargo_home_bin.as_deref()) || path_str.contains("/.cargo/bin/") {
             cargo_name()
         } else if matches_dir(self.sources.go_bin.as_deref()) || path_str.contains("/go/bin/") {
             "go"
@@ -373,6 +425,8 @@ impl OwnerPaths<'_> {
         } else if ["/.opencode/bin/", "/.deno/bin/", "/.local/share/claude/versions/", "/.hermes/"]
             .iter().any(|prefix| path_str.contains(prefix)) {
             "vendor"
+        } else if path_str.to_ascii_lowercase().starts_with("/applications/screenpipe.app/") {
+            "screenpipe-dmg"
         } else {
             return None;
         };
@@ -492,12 +546,29 @@ pub(super) fn merge(
     let mut shadows = Vec::new();
     let mut active_paths = HashMap::new();
     for (cmd, copies) in commands {
-        let mut on_path = copies.iter().filter(|copy| copy.on_path);
-        let first = on_path.next();
-        // Only names with multiple PATH copies need the platform's lookup, including PATHEXT order.
-        let lookup = if on_path.next().is_some() { platform::which_all(&cmd) } else { Vec::new() };
-        let winner = lookup.first().map(PathBuf::as_path).or_else(|| first.map(|copy| copy.path.as_path()));
-        let winner = winner.map(path_key);
+        let on_path_paths: Vec<PathBuf> = copies
+            .iter()
+            .filter(|copy| copy.on_path)
+            .map(|copy| copy.path.clone())
+            .collect();
+        // On Unix, scan order already matches the user's original PATH.
+        // On Windows, platform lookup resolves PATHEXT precedence within each directory.
+        #[cfg(windows)]
+        let lookup = if on_path_paths.len() > 1 {
+            crate::platform::which_all(&cmd)
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(windows))]
+        let lookup = if on_path_paths.len() > 1 {
+            on_path_paths.clone()
+        } else {
+            Vec::new()
+        };
+        let winner = lookup
+            .first()
+            .or_else(|| on_path_paths.first())
+            .map(|path| path_key(path));
         let mut seen = HashSet::new();
         let mut path_copies = HashMap::new();
         let command_id = rows.index.commands.get(&cmd).copied().flatten();
@@ -563,8 +634,20 @@ pub(super) fn merge(
         if id.is_none() && package.is_some() {
             continue;
         }
+        let is_screenpipe_app = platform == PlatformKind::MacOs
+            && id.is_some_and(|idx| {
+                let entry = &rows.index.entries[idx];
+                entry.id == "screenpipe" && entry.kind == "app"
+            })
+            && app.path.as_deref().is_some_and(|path| {
+                path.parent() == Some(Path::new("/Applications"))
+                    && path.file_name().and_then(|name| name.to_str())
+                        .is_some_and(|name| name.eq_ignore_ascii_case("screenpipe.app"))
+            });
         let owner = package.map(|record| record.manager.as_str()).or(app.owner)
-            .or_else(|| launcher.map(|(owner, _)| owner)).unwrap_or(UNMANAGED);
+            .or_else(|| launcher.map(|(owner, _)| owner))
+            .or_else(|| is_screenpipe_app.then_some("screenpipe-dmg"))
+            .unwrap_or(UNMANAGED);
         rows.add(id, InventoryItem {
             id: format!("detected:app:{}:{}:{}", app.identity,
                 app.path.as_deref().unwrap_or_else(|| Path::new("")).display(), app.version),

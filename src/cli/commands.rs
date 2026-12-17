@@ -1,7 +1,7 @@
 //! Command dispatch and rendering for terminal and machine-readable output.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -226,12 +226,14 @@ async fn system(ctx: &mut EngineContext, flags: &Flags, yes: bool) -> Result<()>
     if yes || ctx.prefs.system == "auto" || flags.dry_run {
         return update(ctx, flags, "system", Vec::new(), true, yes).await;
     }
-    let can_confirm = !flags.events_jsonl && term::is_tty_stdin() && term::is_tty_stderr();
+    let can_confirm = !flags.json && !flags.events_jsonl && term::is_tty_stdin() && term::is_tty_stderr();
     if can_confirm && engine::confirm("Run a full system upgrade? [y/N] ")? {
         return update(ctx, flags, "system", Vec::new(), true, true).await;
     }
     let result = if can_confirm {
         Ok(("Nothing changed.".into(), 0, 0))
+    } else if flags.json {
+        Err(AiupError::Other("aiup system --json needs --yes".into()))
     } else {
         Err(AiupError::Other("aiup system needs a terminal or --yes".into()))
     };
@@ -545,8 +547,63 @@ async fn owners(ctx: &EngineContext, duplicates: bool) -> Result<()> {
     output(&text)
 }
 
+fn path_equal(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let norm = |path: &Path| {
+            let text = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+            let trimmed = text.trim_end_matches('\\');
+            if let Some(unc) = trimmed.strip_prefix(r"\\?\unc\") {
+                format!(r"\\{unc}")
+            } else {
+                trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed).to_owned()
+            }
+        };
+        norm(a) == norm(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn path_contains_dir(path_var: Option<&OsStr>, target: &Path) -> bool {
+    let target_raw: PathBuf = target.components().collect();
+    let target_canon = std::fs::canonicalize(target).ok();
+    path_var
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .any(|dir| {
+            let dir_raw: PathBuf = dir.components().collect();
+            if path_equal(&dir_raw, &target_raw) {
+                return true;
+            }
+            if let (Some(tc), Ok(dc)) = (&target_canon, std::fs::canonicalize(&dir)) {
+                return path_equal(&dc, tc);
+            }
+            false
+        })
+}
+
 async fn doctor_report(ctx: &EngineContext, details: bool) -> Result<detect::DoctorReport> {
-    detect::run_doctor(&ctx.provider_ctx, &ctx.catalog, &ctx.registry, details).await
+    let mut report = detect::run_doctor(&ctx.provider_ctx, &ctx.catalog, &ctx.registry, details).await?;
+    if ctx.paths.local_bin.is_dir() {
+        let original = platform::original_path();
+        let in_original = path_contains_dir(original.as_deref(), &ctx.paths.local_bin);
+        let local_bin_display = safe(&ctx.paths.local_bin.display().to_string());
+        let warning = format!("{local_bin_display} is outside PATH.");
+        let matches_local_bin = |entry: &str| {
+            entry.ends_with(" is outside PATH.") && entry.contains(&local_bin_display)
+        };
+        let has_warning = report.warnings.iter().any(|entry| matches_local_bin(entry));
+        if !in_original && !has_warning {
+            report.warnings.push(warning);
+        } else if in_original && has_warning {
+            report.warnings.retain(|entry| !matches_local_bin(entry));
+        }
+    }
+    Ok(report)
 }
 
 async fn doctor(ctx: &EngineContext, details: bool, fix: bool, sudo_setup: bool) -> Result<()> {
@@ -557,6 +614,19 @@ async fn doctor(ctx: &EngineContext, details: bool, fix: bool, sudo_setup: bool)
     output(&detect::format_doctor_report(&result, details || fix))?;
     if !fix {
         return Ok(());
+    }
+    if ctx.paths.local_bin.is_dir()
+        && !path_contains_dir(platform::original_path().as_deref(), &ctx.paths.local_bin)
+    {
+        let local_bin = safe(&ctx.paths.local_bin.display().to_string());
+        let (shell, quoted) = if cfg!(windows) {
+            ("PowerShell", local_bin.replace('\'', "''"))
+        } else {
+            ("a POSIX shell", local_bin.replace('\'', "'\\''"))
+        };
+        output(&format!(
+            "To add {local_bin} to PATH, run this in {shell}\naiup setup-path '{quoted}'\n"
+        ))?;
     }
     let mut copies = BTreeSet::new();
     let inventory = collect_inventory(ctx).await?;
@@ -575,7 +645,7 @@ async fn doctor(ctx: &EngineContext, details: bool, fix: bool, sudo_setup: bool)
     Ok(())
 }
 
-async fn attention_text(ctx: &EngineContext) -> Result<String> {
+async fn attention_text(ctx: &EngineContext) -> Result<(String, usize)> {
     let result = doctor_report(ctx, false).await?;
     let mut text = detect::format_doctor_report(&result, false);
     let unfinished = history::resume_targets(&ctx.paths)?;
@@ -587,11 +657,15 @@ async fn attention_text(ctx: &EngineContext) -> Result<String> {
         text.push('\n');
         text.push_str(&prefs::format_preferences(&ctx.prefs));
     }
-    Ok(text)
+    let warnings = result.warnings.len()
+        + result.shadows.len()
+        + result.missing_tools.len()
+        + unfinished.len();
+    Ok((text, warnings))
 }
 
 async fn attention(ctx: &EngineContext) -> Result<()> {
-    output(&attention_text(ctx).await?)
+    output(&attention_text(ctx).await?.0)
 }
 
 async fn coverage(ctx: &EngineContext, all: bool, new_only: bool) -> Result<()> {
@@ -708,7 +782,7 @@ async fn browse(ctx: &mut EngineContext, flags: &Flags, mode: picker::Mode) -> R
     }
     let options = picker::CatalogOptions {
         mode,
-        view: match flags.view {
+        view: match flags.list_view() {
             ListView::Overview => picker::View::Overview,
             ListView::All => picker::View::All,
             ListView::Installed => picker::View::Installed,
@@ -716,7 +790,7 @@ async fn browse(ctx: &mut EngineContext, flags: &Flags, mode: picker::Mode) -> R
             ListView::Detected => picker::View::Detected,
             ListView::Available => picker::View::Available,
         },
-        sort_by_label: flags.sort == ListSort::Label,
+        sort_by_label: flags.list_sort() == ListSort::Label,
         category: flags.category.clone(),
         color: term::use_color(ctx.config.no_color),
         ascii: term::use_ascii(ctx.config.ascii),
@@ -729,9 +803,20 @@ async fn browse(ctx: &mut EngineContext, flags: &Flags, mode: picker::Mode) -> R
             picker::Mode::Browse => Ok(()),
         };
     }
-    let ids: Vec<_> = if mode == picker::Mode::Browse {
+    let category_filter = flags.category.as_deref().filter(|cat| *cat != "updates");
+    let check_for_view = mode == picker::Mode::Browse
+        && !matches!(options.view, picker::View::Available | picker::View::Detected);
+    let ids: Vec<_> = if check_for_view {
         items.iter().filter(|item| {
-            item.installed && item.managed
+            item.installed
+                && item.managed
+                && category_filter.is_none_or(|filter| {
+                    item.category == filter
+                        || item
+                            .category
+                            .strip_prefix(filter)
+                            .is_some_and(|suffix| suffix.starts_with('/'))
+                })
                 && engine::plan::package_id(&item.id).is_none_or(|(manager, _)| {
                     engine::plan::automatic_extras(manager)
                 })
@@ -739,11 +824,15 @@ async fn browse(ctx: &mut EngineContext, flags: &Flags, mode: picker::Mode) -> R
     } else {
         Vec::new()
     };
-    let action = {
+    let action = if ids.is_empty() {
+        tui::run_terminal(move |interrupted| {
+            picker::browse(categories, items, options, None, 0, interrupted)
+        }).await?
+    } else {
+        let total_checks = ids.len();
         let (sender, receiver) = mpsc::channel();
-        let has_checks = !ids.is_empty();
         let mut view = std::pin::pin!(tui::run_terminal(move |interrupted| {
-            picker::browse(categories, items, options, has_checks.then_some(receiver), interrupted)
+            picker::browse(categories, items, options, Some(receiver), total_checks, interrupted)
         }));
         let mut checking = std::pin::pin!(stream_catalog_updates(ctx.clone(), ids, sender));
         tokio::select! {
@@ -769,6 +858,8 @@ async fn stream_catalog_updates(mut ctx: EngineContext, tools: Vec<String>, send
     // is reserved for check/plan so these tasks do not share a writeback cache.
     std::sync::Arc::make_mut(&mut ctx.config).release_notes = false;
     ctx.provider_ctx.config = std::sync::Arc::clone(&ctx.config);
+    let total = tools.len();
+    let mut checked = 0usize;
     let mut tools = tools.into_iter();
     let mut pending = tokio::task::JoinSet::new();
     loop {
@@ -780,6 +871,7 @@ async fn stream_catalog_updates(mut ctx: EngineContext, tools: Vec<String>, send
         }
         match pending.join_next().await {
             Some(Ok(Ok(result))) => {
+                checked = checked.saturating_add(1).min(total);
                 for row in result.tools {
                     let update_available = row.result == "available";
                     let status = if row.note.is_empty() {
@@ -796,6 +888,9 @@ async fn stream_catalog_updates(mut ctx: EngineContext, tools: Vec<String>, send
                     }).is_err() {
                         return;
                     }
+                }
+                if sender.send(picker::UpdateMessage::Progress { checked, total }).is_err() {
+                    return;
                 }
             }
             Some(Ok(Err(error))) => {
@@ -871,7 +966,10 @@ async fn cleanup(ctx: &EngineContext, target: &str, apply: bool) -> Result<()> {
 }
 
 async fn notify(ctx: &EngineContext, always: bool) -> Result<()> {
-    let result = engine::run_check(ctx, &[], true, false).await?;
+    let mut check_ctx = ctx.clone();
+    std::sync::Arc::make_mut(&mut check_ctx.config).release_notes = false;
+    check_ctx.provider_ctx.config = std::sync::Arc::clone(&check_ctx.config);
+    let result = engine::run_check(&check_ctx, &[], true, false).await?;
     if result.interrupted {
         return Err(AiupError::Interrupted);
     }
@@ -1037,7 +1135,10 @@ async fn readonly_events(ctx: &EngineContext, flags: &Flags, command: &Command) 
                 let warnings = result.warnings.len() + result.shadows.len() + result.missing_tools.len();
                 Ok((detect::format_doctor_report(&result, *details), 0, warnings))
             }
-            Command::Attention => Ok((attention_text(ctx).await?, 0, 0)),
+            Command::Attention => {
+                let (text, warnings) = attention_text(ctx).await?;
+                Ok((text, 0, warnings))
+            }
             _ => {
                 let (tools, plan, all) = match command {
                     Command::Check { tools } => (tools.as_slice(), false, false),
@@ -1195,7 +1296,30 @@ async fn fleet_command(config: &Config, paths: &Paths, flags: &Flags, args: &Fle
         view = &mut dashboard => {
             let exit = view?;
             if exit == fleet_view::DashboardExit::Quit {
-                return output("Fleet dashboard closed. Remote runs may still be active.\n");
+                let hosts = snapshot.borrow().clone();
+                let all_terminal = !hosts.is_empty()
+                    && hosts.iter().all(|host| fleet_terminal_phase(host.phase));
+                let local_active = hosts
+                    .iter()
+                    .any(|host| host.is_local && !fleet_terminal_phase(host.phase));
+                if !all_terminal && !local_active {
+                    output(&fleet_summary(paths, &hosts))?;
+                    output("Fleet dashboard closed before all hosts finished. Remote runs may still be active. Run aiup fleet status to check progress.\n")?;
+                    let any_failed = hosts.iter().any(|host| {
+                        matches!(
+                            host.phase,
+                            fleet::FleetHostPhase::Failed | fleet::FleetHostPhase::CouldNotConnect
+                        )
+                    });
+                    return Err(AiupError::Other(if any_failed {
+                        "fleet run finished with errors before dashboard closed".into()
+                    } else {
+                        "fleet dashboard closed before all hosts finished".into()
+                    }));
+                }
+                if local_active {
+                    eprintln!("aiup: fleet dashboard closed; waiting for the active run to finish (Ctrl+C to stop)...");
+                }
             }
             (run.await, Ok(exit))
         }
@@ -1205,6 +1329,16 @@ async fn fleet_command(config: &Config, paths: &Paths, flags: &Flags, args: &Fle
     let snapshot = snapshot.borrow();
     output(&fleet_summary(paths, &snapshot))?;
     finish(code, "fleet run")
+}
+
+fn fleet_terminal_phase(phase: fleet::FleetHostPhase) -> bool {
+    matches!(
+        phase,
+        fleet::FleetHostPhase::Done
+            | fleet::FleetHostPhase::Failed
+            | fleet::FleetHostPhase::CouldNotConnect
+            | fleet::FleetHostPhase::DisconnectedActive
+    )
 }
 
 fn fleet_summary(paths: &Paths, hosts: &[fleet::FleetHostState]) -> String {

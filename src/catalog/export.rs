@@ -9,12 +9,126 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::CATALOG_MANIFEST_SHA256;
-use crate::catalog::loader::{Catalog, default_channel_for};
+use crate::catalog::loader::{Catalog, default_channel_for, is_pseudo_category};
 use crate::error::{AiupError, Result};
 use crate::model::{CatalogEntry, PlatformKind, PlatformTarget};
 use crate::timeutil::today_utc_ymd;
 
-const EXPORT_SKIP_CATEGORIES: &[&str] = &["updates", "detected"];
+struct HomebrewCategoryMeta {
+    id: &'static str,
+    name: &'static str,
+    emoji: &'static str,
+    blurb: &'static str,
+}
+
+const HOMEBREW_EXPORT_CATEGORIES: &[HomebrewCategoryMeta] = &[
+    HomebrewCategoryMeta {
+        id: "homebrew",
+        name: "Other packages",
+        emoji: "🍺",
+        blurb: "Homebrew extras outside the managed catalog, plus a short recommended list",
+    },
+    HomebrewCategoryMeta {
+        id: "homebrew/casks",
+        name: "Apps",
+        emoji: "📦",
+        blurb: "GUI apps Homebrew already installed on your Mac",
+    },
+    HomebrewCategoryMeta {
+        id: "homebrew/fonts",
+        name: "Fonts",
+        emoji: "🔤",
+        blurb: "Font casks from Homebrew",
+    },
+    HomebrewCategoryMeta {
+        id: "homebrew/formulae",
+        name: "Commands",
+        emoji: "🛠️",
+        blurb: "CLI formulae Homebrew already installed on your Mac",
+    },
+    HomebrewCategoryMeta {
+        id: "homebrew/libraries",
+        name: "Support libraries",
+        emoji: "📚",
+        blurb: "Libraries Homebrew already installed on your Mac",
+    },
+    HomebrewCategoryMeta {
+        id: "homebrew/recommended",
+        name: "Suggestions",
+        emoji: "⭐",
+        blurb: "Optional packages listed below. These suggestions are separate from the managed tools.",
+    },
+    HomebrewCategoryMeta {
+        id: "homebrew/available",
+        name: "More packages",
+        emoji: "🗂️",
+        blurb: "Formulae and non-font casks available from your installed Homebrew taps",
+    },
+];
+
+#[derive(Clone, Copy, Serialize)]
+struct ExportRecommended {
+    kind: &'static str,
+    id: &'static str,
+    label: &'static str,
+}
+
+const HOMEBREW_RECOMMENDED: &[ExportRecommended] = &[
+    ExportRecommended { kind: "cask", id: "raycast", label: "Raycast launcher" },
+    ExportRecommended { kind: "cask", id: "obsidian", label: "Obsidian notes" },
+    ExportRecommended { kind: "cask", id: "docker", label: "Docker Desktop" },
+    ExportRecommended { kind: "cask", id: "linear", label: "Linear issue tracker" },
+    ExportRecommended { kind: "cask", id: "notion", label: "Notion" },
+    ExportRecommended { kind: "cask", id: "copilot-cli", label: "GitHub Copilot CLI (Homebrew cask)" },
+    ExportRecommended { kind: "cask", id: "cursor-cli", label: "Cursor Agent CLI cask" },
+    ExportRecommended { kind: "cask", id: "claude-code", label: "Claude Code cask" },
+    ExportRecommended { kind: "cask", id: "warp-agent-cli", label: "Warp Agent CLI cask" },
+    ExportRecommended { kind: "cask", id: "coderabbit", label: "CodeRabbit AI review" },
+    ExportRecommended { kind: "cask", id: "auto-claude", label: "Auto Claude" },
+    ExportRecommended { kind: "cask", id: "monet", label: "Monet: mission control for coding agents" },
+    ExportRecommended { kind: "cask", id: "ollamac", label: "Ollamac local chat" },
+    ExportRecommended { kind: "cask", id: "notesollama", label: "NotesOllama" },
+    ExportRecommended { kind: "cask", id: "tableplus", label: "TablePlus database GUI" },
+    ExportRecommended { kind: "cask", id: "postman", label: "Postman API client" },
+    ExportRecommended { kind: "cask", id: "insomnia", label: "Insomnia API client" },
+    ExportRecommended { kind: "cask", id: "1password", label: "1Password" },
+    ExportRecommended { kind: "cask", id: "secretive", label: "Secretive SSH keys" },
+    ExportRecommended { kind: "cask", id: "stats", label: "Stats menu-bar monitors" },
+    ExportRecommended { kind: "cask", id: "iina", label: "IINA media player" },
+    ExportRecommended { kind: "cask", id: "neovide", label: "Neovide (Neovim GUI)" },
+    ExportRecommended { kind: "cask", id: "fork", label: "Fork git client" },
+    ExportRecommended { kind: "cask", id: "sublime-merge", label: "Sublime Merge" },
+    ExportRecommended { kind: "cask", id: "figma", label: "Figma" },
+    ExportRecommended { kind: "cask", id: "brave-browser", label: "Brave Browser" },
+    ExportRecommended { kind: "cask", id: "firefox", label: "Firefox" },
+    ExportRecommended { kind: "cask", id: "utm", label: "UTM virtual machines" },
+    ExportRecommended { kind: "formula", id: "jq", label: "jq JSON processor" },
+    ExportRecommended { kind: "formula", id: "neovim", label: "Neovim" },
+    ExportRecommended { kind: "formula", id: "go", label: "Go language" },
+    ExportRecommended { kind: "formula", id: "cmake", label: "CMake" },
+    ExportRecommended { kind: "formula", id: "ninja", label: "Ninja build" },
+    ExportRecommended { kind: "formula", id: "tree", label: "tree directory listing" },
+    ExportRecommended { kind: "formula", id: "watch", label: "watch repeating command" },
+    ExportRecommended { kind: "formula", id: "wget", label: "wget" },
+    ExportRecommended { kind: "formula", id: "curl", label: "curl" },
+    ExportRecommended { kind: "formula", id: "ripgrep", label: "ripgrep (rg)" },
+    ExportRecommended { kind: "formula", id: "fd", label: "fd file finder" },
+    ExportRecommended { kind: "formula", id: "starship", label: "Starship prompt" },
+    ExportRecommended { kind: "formula", id: "eza", label: "eza (ls)" },
+    ExportRecommended { kind: "formula", id: "bat", label: "bat (cat)" },
+    ExportRecommended { kind: "formula", id: "git-delta", label: "delta git pager" },
+    ExportRecommended { kind: "formula", id: "gh", label: "Homebrew formula gh" },
+    ExportRecommended { kind: "formula", id: "git", label: "git" },
+    ExportRecommended { kind: "formula", id: "lazygit", label: "lazygit" },
+    ExportRecommended { kind: "formula", id: "helix", label: "Helix editor" },
+    ExportRecommended { kind: "formula", id: "direnv", label: "direnv" },
+    ExportRecommended { kind: "formula", id: "just", label: "just command runner" },
+    ExportRecommended { kind: "formula", id: "yarn", label: "yarn" },
+    ExportRecommended { kind: "formula", id: "podman", label: "Podman" },
+    ExportRecommended { kind: "formula", id: "kubectl", label: "kubectl" },
+    ExportRecommended { kind: "formula", id: "helm", label: "Helm" },
+    ExportRecommended { kind: "formula", id: "terraform", label: "Terraform" },
+];
 
 #[derive(Debug, Clone)]
 pub struct SyncReport {
@@ -33,7 +147,7 @@ struct ExportDoc<'a> {
     version: &'a str,
     categories: Vec<ExportCategory<'a>>,
     tools: Vec<ExportTool<'a>>,
-    recommended: Vec<Value>,
+    recommended: Vec<ExportRecommended>,
     #[serde(rename = "platformCounts", skip_serializing_if = "Option::is_none")]
     platform_counts: Option<PlatformCounts>,
 }
@@ -195,6 +309,36 @@ pub fn export_markdown(catalog: &Catalog, platform_filter: Option<PlatformKind>)
                     );
                 }
             }
+        }
+        out.push('\n');
+    }
+
+    if !matches!(
+        platform_filter,
+        Some(PlatformKind::Linux | PlatformKind::Windows)
+    ) {
+        let root = &HOMEBREW_EXPORT_CATEGORIES[0];
+        let _ = writeln!(out, "## {} {} (`{}`)", root.emoji, root.name, root.id);
+        out.push('\n');
+        out.push_str(root.blurb);
+        out.push_str("\n\n");
+        out.push_str("| Child | What |\n");
+        out.push_str("|---|---|\n");
+        for child in &HOMEBREW_EXPORT_CATEGORIES[1..] {
+            let short = child.id.strip_prefix("homebrew/").unwrap_or(child.id);
+            let _ = writeln!(out, "| `{short}` | {} |", md_cell(child.blurb));
+        }
+        out.push_str("\nRecommended extras:\n\n");
+        out.push_str("| Type | Id | Label |\n");
+        out.push_str("|---|---|---|\n");
+        for rec in HOMEBREW_RECOMMENDED {
+            let _ = writeln!(
+                out,
+                "| {} | `{}` | {} |",
+                rec.kind,
+                rec.id,
+                md_cell(rec.label)
+            );
         }
         out.push('\n');
     }
@@ -404,9 +548,13 @@ fn build_export_doc<'a>(
         .map(|entry| build_export_tool(entry, platform_filter))
         .collect();
 
+    let include_macos = !matches!(
+        platform_filter,
+        Some(PlatformKind::Linux | PlatformKind::Windows)
+    );
     let mut categories = Vec::new();
     for cat in &catalog.categories {
-        if EXPORT_SKIP_CATEGORIES.contains(&cat.id.as_str()) {
+        if is_pseudo_category(&cat.id) {
             continue;
         }
         let members: Vec<ExportTool<'a>> = catalog
@@ -422,6 +570,17 @@ fn build_export_doc<'a>(
             blurb: &cat.blurb,
             tools: members,
         });
+    }
+    if include_macos {
+        for cat in HOMEBREW_EXPORT_CATEGORIES {
+            categories.push(ExportCategory {
+                id: cat.id,
+                name: cat.name,
+                emoji: cat.emoji,
+                blurb: cat.blurb,
+                tools: Vec::new(),
+            });
+        }
     }
 
     let platform_counts = if include_counts {
@@ -446,7 +605,11 @@ fn build_export_doc<'a>(
         version: &catalog.version,
         categories,
         tools,
-        recommended: Vec::new(),
+        recommended: if include_macos {
+            HOMEBREW_RECOMMENDED.to_vec()
+        } else {
+            Vec::new()
+        },
         platform_counts,
     }
 }
@@ -619,6 +782,7 @@ fn update_showcase_tools_metric(
         }
     }
 
+    let mut metrics_changed = false;
     for (expected_label, expected_key) in [
         ("Catalog tools", "tools"),
         ("macOS", "platform"),
@@ -641,7 +805,7 @@ fn update_showcase_tools_metric(
                  resolve ambiguous metrics first"
             )));
         }
-        let obj = metrics[matched[0]].as_object().unwrap();
+        let obj = metrics[matched[0]].as_object_mut().unwrap();
         let label_ok = obj.get("label").and_then(Value::as_str) == Some(expected_label);
         let key_ok = match obj.get("key") {
             Some(v) => v.as_str() == Some(expected_key),
@@ -651,6 +815,10 @@ fn update_showcase_tools_metric(
             return Err(AiupError::Catalog(format!(
                 "showcase.json {expected_label} metric conflicts with key '{expected_key}'"
             )));
+        }
+        if expected_key != "tools" && !obj.contains_key("key") {
+            obj.insert("key".to_string(), Value::String(expected_key.to_string()));
+            metrics_changed = true;
         }
     }
 
@@ -670,6 +838,14 @@ fn update_showcase_tools_metric(
             AiupError::Catalog("showcase.json is missing the Catalog tools metric".to_string())
         })?;
 
+    let previous_as_of = tools_metric
+        .get("asOf")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut before_without_as_of = tools_metric.clone();
+    before_without_as_of.remove("asOf");
+
     tools_metric.insert(
         "value".to_string(),
         Value::String(catalog.entries.len().to_string()),
@@ -680,7 +856,6 @@ fn update_showcase_tools_metric(
     );
     tools_metric.insert("key".to_string(), Value::String("tools".to_string()));
     tools_metric.insert("round".to_string(), Value::String("exact".to_string()));
-    tools_metric.insert("asOf".to_string(), Value::String(today.to_string()));
 
     let mut provenance = match tools_metric.get("provenance") {
         Some(Value::Object(map)) => map.clone(),
@@ -691,6 +866,14 @@ fn update_showcase_tools_metric(
         }
         None => Map::new(),
     };
+    provenance.insert(
+        "producer".to_string(),
+        Value::String("aiup catalog --sync-docs".to_string()),
+    );
+    provenance.insert(
+        "catalogCommand".to_string(),
+        Value::String("aiup catalog --json --platform all".to_string()),
+    );
     provenance.insert(
         "population".to_string(),
         Value::String("top-level tools: curated manifest entries".to_string()),
@@ -709,7 +892,20 @@ fn update_showcase_tools_metric(
     );
     tools_metric.insert("provenance".to_string(), Value::Object(provenance));
 
-    root.insert("updated".to_string(), Value::String(today.to_string()));
+    let mut after_without_as_of = tools_metric.clone();
+    after_without_as_of.remove("asOf");
+    if after_without_as_of != before_without_as_of || previous_as_of.is_none() {
+        tools_metric.insert("asOf".to_string(), Value::String(today.to_string()));
+        metrics_changed = true;
+    }
+
+    let has_updated = root
+        .get("updated")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if metrics_changed || !has_updated {
+        root.insert("updated".to_string(), Value::String(today.to_string()));
+    }
     Ok(())
 }
 

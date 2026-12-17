@@ -528,7 +528,9 @@ fn parse_xml_plist(bytes: &[u8]) -> AppBundleInfo {
                 pending_key = None;
                 pos = after_tag;
             }
-            (false, false, "data" | "date") if dict_depth == 1 && array_depth == 0 => {
+            (false, false, "data" | "date" | "true" | "false")
+                if dict_depth == 1 && array_depth == 0 =>
+            {
                 let close_tag = format!("</{}>", name_slice);
                 pending_key = None;
                 if let Some(end_rel) = text[after_tag..].find(&close_tag) {

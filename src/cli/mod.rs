@@ -61,12 +61,12 @@ pub(crate) struct Flags {
     /// Filter the catalog by category.
     #[arg(long, global = true, value_name = "CAT")]
     pub category: Option<String>,
-    /// Choose which catalog rows to show.
-    #[arg(long, global = true, value_enum, default_value = "overview")]
-    pub view: ListView,
-    /// Sort tools by ID or label.
-    #[arg(long, global = true, value_enum, default_value = "id")]
-    pub sort: ListSort,
+    /// Choose which catalog rows to show (default: overview).
+    #[arg(long, global = true, value_enum)]
+    pub view: Option<ListView>,
+    /// Sort tools by ID or label (default: id).
+    #[arg(long, global = true, value_enum)]
+    pub sort: Option<ListSort>,
     /// Limit catalog output to a platform.
     #[arg(long, global = true, value_enum)]
     pub platform: Option<PlatformFilter>,
@@ -79,6 +79,16 @@ pub(crate) struct Flags {
     /// Set the persistent run ID.
     #[arg(long, global = true, value_name = "UUID", value_parser = parse_run_id)]
     pub run_id: Option<String>,
+}
+
+impl Flags {
+    pub fn list_view(&self) -> ListView {
+        self.view.unwrap_or(ListView::Overview)
+    }
+
+    pub fn list_sort(&self) -> ListSort {
+        self.sort.unwrap_or(ListSort::Id)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -357,9 +367,79 @@ impl Cli {
         if self.flags.json && self.flags.plain && matches!(self.command, Some(Command::Inventory)) {
             return Err(AiupError::Usage("pick one of --json or --plain".into()));
         }
+        let is_picker = match &self.command {
+            Some(Command::List { detected: false }) => true,
+            Some(Command::Install { tools } | Command::Remove { tools }) => tools.is_empty(),
+            _ => false,
+        };
+        if self.flags.category.is_some() && !is_picker {
+            return Err(AiupError::Usage(
+                "--category works with list, install, and remove when browsing the catalog".into(),
+            ));
+        }
+        if self.flags.view.is_some() && !is_picker {
+            return Err(AiupError::Usage(
+                "--view works with list, install, and remove when browsing the catalog".into(),
+            ));
+        }
+        if self.flags.sort.is_some() && !is_picker {
+            return Err(AiupError::Usage(
+                "--sort works with list, install, and remove when browsing the catalog".into(),
+            ));
+        }
+        if let Some(view) = self.flags.view {
+            match &self.command {
+                Some(Command::Install { tools })
+                    if tools.is_empty()
+                        && matches!(view, ListView::Installed | ListView::Managed | ListView::Detected) =>
+                {
+                    return Err(AiupError::Usage(
+                        "--view for install must be overview, all, or available".into(),
+                    ));
+                }
+                Some(Command::Remove { tools })
+                    if tools.is_empty() && matches!(view, ListView::Detected | ListView::Available) =>
+                {
+                    return Err(AiupError::Usage(
+                        "--view for remove must be overview, all, installed, or managed".into(),
+                    ));
+                }
+                _ => (),
+            }
+        }
+        if self.flags.platform.is_some()
+            && !matches!(
+                self.command,
+                Some(Command::Catalog {
+                    contracts: false,
+                    sync_docs: false,
+                    ..
+                })
+            )
+        {
+            return Err(AiupError::Usage(
+                "--platform works with catalog export (JSON or --markdown)".into(),
+            ));
+        }
         if let Some(Command::Fleet(args)) = &self.command {
             if (args.add || args.all_owners) && !matches!(args.command, Some(FleetCommand::Discover)) {
                 return Err(AiupError::Usage("--add and --all-owners are for fleet discover".into()));
+            }
+            if (!args.only.is_empty() || !args.exclude.is_empty())
+                && matches!(
+                    args.command,
+                    Some(
+                        FleetCommand::List
+                            | FleetCommand::Add { .. }
+                            | FleetCommand::Remove { .. }
+                            | FleetCommand::Discover
+                            | FleetCommand::Tail { .. }
+                    )
+                )
+            {
+                return Err(AiupError::Usage(
+                    "--only and --exclude work with fleet runs and fleet status".into(),
+                ));
             }
         }
         Ok(())

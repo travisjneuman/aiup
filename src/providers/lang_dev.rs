@@ -5,7 +5,7 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 
@@ -183,7 +183,7 @@ impl PackageProvider {
                         .map(|text| pipx_packages(&text)).unwrap_or_default(),
                     None => Packages::new(),
                 },
-                Self::Gem => gem_user_packages().await.unwrap_or_default(),
+                Self::Gem => gem_user_packages(ctx).await.unwrap_or_default(),
             };
             Ok(packages)
         }).await
@@ -292,7 +292,12 @@ impl PackageProvider {
                     vec!["install".into(), "--locked".into(), name.into()]
                 }
             }
-            (Self::Gem, "remove") => vec!["uninstall".into(), name.into(), "--user-install".into(), "--executables".into()],
+            (Self::Gem, "remove") => {
+                if bulk_target(target) || !self.packages(ctx).await?.contains_key(name) {
+                    return Ok(empty_action(target, kind, "This gem is not installed in your user gem directory.", Some("skipped")));
+                }
+                vec!["uninstall".into(), name.into(), "--user-install".into(), "--executables".into(), "--all".into()]
+            }
             (Self::Gem, "update") => vec!["update".into(), name.into(), "--user-install".into()],
             (Self::Gem, _) => vec!["install".into(), name.into(), "--user-install".into()],
         };
@@ -355,20 +360,36 @@ fn cargo_packages() -> Packages {
     }).collect()
 }
 
-async fn gem_user_packages() -> Option<Packages> {
-    let ruby = platform::which("ruby")?;
+async fn gem_user_dir(ctx: &ProviderContext) -> Result<Arc<Option<PathBuf>>> {
+    ctx.memo.get_or_try_init("gem:user_dir", || async {
+        let Some(ruby) = platform::which("ruby") else { return Ok(None) };
+        let Some(raw) = read_cli(&ruby, &["-e", "print Gem.user_dir"], READ_TIMEOUT).await else {
+            return Ok(None);
+        };
+        let dir = PathBuf::from(raw.trim());
+        Ok(dir.is_absolute().then_some(dir))
+    }).await
+}
+
+fn gem_user_env(user_dir: &Path) -> Vec<(String, String)> {
+    let value = user_dir.to_string_lossy().into_owned();
+    vec![("GEM_HOME".into(), value.clone()), ("GEM_PATH".into(), value)]
+}
+
+async fn gem_user_packages(ctx: &ProviderContext) -> Option<Packages> {
     let gem = platform::which("gem")?;
-    let user_dir = PathBuf::from(read_cli(&ruby, &["-e", "print Gem.user_dir"], READ_TIMEOUT).await?.trim());
-    if !user_dir.is_absolute() {
-        return None;
-    }
-    let listed = read_in_home(
-        &gem, &["list", "--local"], READ_TIMEOUT,
-        ["GEM_HOME", "GEM_PATH"].into_iter().map(|key| (key.into(), user_dir.to_string_lossy().into_owned())).collect(),
-    ).await?;
+    let user_dir = gem_user_dir(ctx).await.ok()?;
+    let user_dir = user_dir.as_ref().as_deref()?;
+    let listed = read_in_home(&gem, &["list", "--local"], READ_TIMEOUT, gem_user_env(user_dir)).await?;
     let names: HashSet<&str> = listed.lines().filter_map(|line| line.trim().split_once(" ("))
         .map(|(name, _)| name).filter(|name| plain_name(name)).collect();
-    let gemspec = regex_lite::Regex::new(r"^(.+?)-(\d[^-]*)(?:-.+)?\.gemspec$").ok()?;
+    static GEMSPEC_RE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static GEM_EXEC_RE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static GEM_QUOTED_RE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static GEM_DEP_RE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let gemspec = GEMSPEC_RE.get_or_init(|| {
+        regex_lite::Regex::new(r"^(.+?)-(\d[^-]*)(?:-.+)?\.gemspec$").expect("valid gemspec pattern")
+    });
     let mut specs: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
     for entry in fs::read_dir(user_dir.join("specifications")).into_iter().flatten().flatten() {
         let filename = entry.file_name();
@@ -378,9 +399,16 @@ async fn gem_user_packages() -> Option<Packages> {
             specs.insert(name.to_owned(), (version.to_owned(), entry.path()));
         }
     }
-    let executables = regex_lite::Regex::new(r"\.executables\s*=\s*\[([^\]]*)\]").ok()?;
-    let quoted = regex_lite::Regex::new(r#"["']([^"']+)["']"#).ok()?;
-    let dependency = regex_lite::Regex::new(r#"\.add_(?:runtime_)?dependency\s*\(?\s*(?:%q<([^>]+)>|"([^"]+)"|'([^']+)')"#).ok()?;
+    let executables = GEM_EXEC_RE.get_or_init(|| {
+        regex_lite::Regex::new(r"\.executables\s*=\s*\[([^\]]*)\]").expect("valid gem executables pattern")
+    });
+    let quoted = GEM_QUOTED_RE.get_or_init(|| {
+        regex_lite::Regex::new(r#"["']([^"']+)["']"#).expect("valid gem quoted pattern")
+    });
+    let dependency = GEM_DEP_RE.get_or_init(|| {
+        regex_lite::Regex::new(r#"\.add_(?:runtime_)?dependency\s*\(?\s*(?:%q<([^>]+)>|"([^"]+)"|'([^']+)')"#)
+            .expect("valid gem dependency pattern")
+    });
     let mut packages = Packages::new();
     let mut needed = HashSet::new();
     for (name, (version, file)) in specs {
@@ -402,18 +430,49 @@ async fn gem_user_packages() -> Option<Packages> {
     Some(packages)
 }
 
-async fn gem_outdated(ctx: &ProviderContext) -> Result<Arc<HashMap<String, String>>> {
+async fn gem_outdated(ctx: &ProviderContext) -> Result<Arc<Option<HashMap<String, String>>>> {
     ctx.memo.get_or_try_init("provider:gem:outdated", || async {
-        let rows = match platform::which("gem") {
-            Some(gem) => read_cli(&gem, &["outdated"], 60).await.unwrap_or_default(),
-            None => String::new(),
+        let Some(gem) = platform::which("gem") else { return Ok(None) };
+        let user_dir = gem_user_dir(ctx).await?;
+        let Some(user_dir) = user_dir.as_ref().as_deref() else { return Ok(None) };
+        let Some(rows) = read_in_home(&gem, &["outdated"], 60, gem_user_env(user_dir)).await else {
+            return Ok(None);
         };
-        Ok(rows.lines().filter_map(|line| {
+        Ok(Some(rows.lines().filter_map(|line| {
             let (name, versions) = line.trim().split_once(" (")?;
             let (_, latest) = versions.strip_suffix(')')?.split_once(" < ")?;
-            Some((name.to_owned(), latest.trim().to_owned()))
-        }).collect())
+            let latest = latest.trim();
+            (plain_name(name) && !latest.is_empty()).then(|| (name.to_owned(), latest.to_owned()))
+        }).collect()))
     }).await
+}
+
+async fn gem_registry_latest(ctx: &ProviderContext, name: &str) -> Result<Arc<Option<String>>> {
+    let key = format!("gem:latest:{name}");
+    ctx.memo.get_or_try_init(&key, || async {
+        let data: Value = ctx.net.get_json_cached(
+            &format!("https://rubygems.org/api/v1/versions/{name}/latest.json"),
+            ctx.net.default_timeout_secs(), ctx.net.default_max_bytes(),
+        ).await?;
+        Ok(data.get("version").and_then(Value::as_str)
+            .filter(|version| *version != "unknown").map(str::to_owned))
+    }).await
+}
+
+async fn pypi_latest_memo(ctx: &ProviderContext, name: &str) -> Result<Option<String>> {
+    let key = format!("pypi:latest:{}", normalize_python(name));
+    Ok(ctx.memo.get_or_try_init(&key, || async { ctx.net.pypi_latest(name).await })
+        .await?
+        .as_ref()
+        .clone())
+}
+
+async fn crates_latest_memo(ctx: &ProviderContext, name: &str) -> Result<Option<String>> {
+    let key = format!("crates:latest:{name}");
+    Ok(ctx.memo.get_or_try_init(&key, || async { ctx.net.crates_latest(name).await })
+        .await?
+        .as_ref()
+        .clone())
 }
 
 impl Provider for PackageProvider {
@@ -446,19 +505,19 @@ impl Provider for PackageProvider {
             let name = self.package_name(target);
             if !plain_name(name) { return Ok(None) }
             match self {
-                Self::Uv | Self::Pipx => Ok(checked_latest(ctx.net.pypi_latest(name).await?, "PyPI")),
-                Self::Cargo => Ok(checked_latest(ctx.net.crates_latest(name).await?, "crates.io")),
+                Self::Uv | Self::Pipx => Ok(checked_latest(pypi_latest_memo(ctx, name).await?, "PyPI")),
+                Self::Cargo => Ok(checked_latest(crates_latest_memo(ctx, name).await?, "crates.io")),
                 Self::Gem => {
-                    if let Some(latest) = gem_outdated(ctx).await?.get(name).cloned() {
-                        return Ok(checked_latest(Some(latest), "gem outdated"));
+                    let outdated = gem_outdated(ctx).await?;
+                    if let Some(rows) = outdated.as_ref() {
+                        if let Some(latest) = rows.get(name) {
+                            return Ok(checked_latest(Some(latest.clone()), "gem outdated"));
+                        }
+                        if let Some(installed) = self.packages(ctx).await?.get(name) {
+                            return Ok(checked_latest(Some(installed.version.clone()), "gem outdated"));
+                        }
                     }
-                    let data: Value = ctx.net.get_json_cached(
-                        &format!("https://rubygems.org/api/v1/versions/{name}/latest.json"),
-                        ctx.net.default_timeout_secs(), ctx.net.default_max_bytes(),
-                    ).await?;
-                    let version = data.get("version").and_then(Value::as_str)
-                        .filter(|version| *version != "unknown").map(str::to_owned);
-                    Ok(checked_latest(version, "RubyGems.org"))
+                    Ok(checked_latest(gem_registry_latest(ctx, name).await?.as_ref().clone(), "RubyGems.org"))
                 }
             }
         })
@@ -467,7 +526,7 @@ impl Provider for PackageProvider {
     fn outdated<'a>(&'a self, ctx: &'a ProviderContext) -> BoxFuture<'a, Result<HashMap<String, String>>> {
         Box::pin(async move {
             match self {
-                Self::Gem => Ok(gem_outdated(ctx).await?.as_ref().clone()),
+                Self::Gem => Ok(gem_outdated(ctx).await?.as_ref().clone().unwrap_or_default()),
                 _ => Ok(HashMap::new()),
             }
         })
@@ -515,6 +574,21 @@ async fn rustup_toolchains(ctx: &ProviderContext) -> Result<Arc<Vec<String>>> {
     }).await
 }
 
+async fn rustup_toolchain_info(ctx: &ProviderContext, name: &str) -> Result<(Option<PathBuf>, String)> {
+    let root = env_path("RUSTUP_HOME").or_else(|| Paths::home_dir().ok().map(|home| home.join(".rustup")));
+    let path = root.map(|root| root.join("toolchains").join(name));
+    let key = format!("provider:rustup:version:{name}");
+    let version = ctx.memo.get_or_try_init(&key, || async {
+        let rustc = path.as_ref().and_then(|path| executable_in(&path.join("bin"), "rustc"));
+        let version = match rustc {
+            Some(rustc) => probe_command_version(&rustc.to_string_lossy(), &["--version"], 10).await.unwrap_or_default(),
+            None => String::new(),
+        };
+        Ok(version)
+    }).await?;
+    Ok((path, version.as_ref().clone()))
+}
+
 fn rustup_bulk(target: &Target) -> bool {
     bulk_target(target) || spec(target) == "rustup"
 }
@@ -535,13 +609,7 @@ impl Provider for RustupProvider {
             }
             let name = spec(target);
             if !toolchains.iter().any(|installed| installed == name) { return Ok(None) }
-            let root = env_path("RUSTUP_HOME").or_else(|| Paths::home_dir().ok().map(|home| home.join(".rustup")));
-            let path = root.map(|root| root.join("toolchains").join(name));
-            let rustc = path.as_ref().and_then(|path| executable_in(&path.join("bin"), "rustc"));
-            let version = match rustc {
-                Some(rustc) => probe_command_version(&rustc.to_string_lossy(), &["--version"], 10).await.unwrap_or_default(),
-                None => String::new(),
-            };
+            let (path, version) = rustup_toolchain_info(ctx, name).await?;
             Ok(Some(Installed { version, path, channel: self.name().into(), ..Installed::default() }))
         })
     }
@@ -1211,10 +1279,16 @@ fn editor_settings(ctx: &ProviderContext, data_name: &str) -> Option<PathBuf> {
 fn extensions_disabled(settings: &Path) -> bool {
     let Some(text) = read_text(settings, 4 * 1024 * 1024) else { return false };
     // Leave quoted text intact when stripping JSONC comments and trailing commas.
-    let comments = regex_lite::Regex::new(r#"(?s)"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*.*?\*/"#)
-        .expect("valid JSONC comment pattern");
-    let strings_and_commas = regex_lite::Regex::new(r#""(?:\\.|[^"\\])*"|(,)(\s*[}\]])"#)
-        .expect("valid JSONC comma pattern");
+    static COMMENTS_RE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static COMMAS_RE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let comments = COMMENTS_RE.get_or_init(|| {
+        regex_lite::Regex::new(r#"(?s)"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*.*?\*/"#)
+            .expect("valid JSONC comment pattern")
+    });
+    let strings_and_commas = COMMAS_RE.get_or_init(|| {
+        regex_lite::Regex::new(r#""(?:\\.|[^"\\])*"|(,)(\s*[}\]])"#)
+            .expect("valid JSONC comma pattern")
+    });
     let uncommented = comments.replace_all(text.trim_start_matches('\u{feff}'), |cap: &regex_lite::Captures<'_>| {
         if cap[0].starts_with('"') { cap[0].to_owned() } else { String::new() }
     });
@@ -1223,6 +1297,15 @@ fn extensions_disabled(settings: &Path) -> bool {
     });
     serde_json::from_str::<Value>(&json).ok()
         .and_then(|settings| settings.get("extensions.autoUpdate").and_then(Value::as_bool)) == Some(false)
+}
+
+async fn editor_supports_update(ctx: &ProviderContext, program: &Path) -> bool {
+    let Some(program_str) = program.to_str() else { return false };
+    let key = format!("vscode-ext:supports:{program_str}");
+    ctx.memo.get_or_try_init(&key, || async {
+        Ok(run_read(program_str, &["--help"], 15, 256 * 1024).await.ok()
+            .is_some_and(|output| output.stdout.contains("--update-extensions") || output.stderr.contains("--update-extensions")))
+    }).await.is_ok_and(|supported| *supported)
 }
 
 async fn editors(ctx: &ProviderContext) -> Result<Arc<Vec<Editor>>> {
@@ -1238,9 +1321,8 @@ async fn editors(ctx: &ProviderContext) -> Result<Arc<Vec<Editor>>> {
                 extensions: Vec::new(),
             };
             if let Some(program) = editor.program.as_deref() {
-                if let Some(program_str) = program.to_str() {
-                    editor.supported = run_read(program_str, &["--help"], 15, 256 * 1024).await.ok()
-                        .is_some_and(|output| output.stdout.contains("--update-extensions") || output.stderr.contains("--update-extensions"));
+                if !editor.disabled {
+                    editor.supported = editor_supports_update(ctx, program).await;
                 }
                 if let Some(text) = read_cli(program, &["--list-extensions", "--show-versions"], READ_TIMEOUT).await {
                     editor.extensions = text.lines().filter_map(|line| {

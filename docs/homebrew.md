@@ -1,93 +1,67 @@
 # Homebrew
 
-Homebrew is how many catalog items land on a Mac. It is not the whole catalog.
+Homebrew is how many catalog items install on macOS (and optionally via Linuxbrew for formulae on Linux). It is not the whole catalog.
 
-## Tap trust
+## Inventory and version lookups
 
-Before its first Homebrew operation, aiup checks installed taps using Homebrew's trust metadata. A tap already installed on the Mac represents prior user approval: if Homebrew marks it untrusted, aiup shows its remote and automatically runs `brew trust --tap` without asking again. This applies to the installed tap itself, not to any tap that aiup would newly add.
+On macOS, aiup reads installed formulae from Homebrew's Cellar (falling back to `brew list --versions --formula`) and installed casks from the Caskroom. To check latest versions, aiup reads Homebrew's JSON API (cached locally with ETags) and falls back to `brew outdated --json=v2` for packages not covered by the main API, such as third-party taps.
 
-When a catalog item needs a tap that is not installed, aiup shows the tap's remote and asks before it adds it (`brew tap`) and trusts it (`brew trust --tap`). It never silently adds or trusts a new tap. Without a terminal to ask in, the install stops with a message.
+Homebrew's catalog can trail a vendor's own release by a few hours or a day. Tools that aiup installs through npm, PyPI (`uv`), or a vendor installer are checked against those upstream sources instead.
 
-Some catalog items come from taps run by their own publishers, for example `stacklok/tap/thv`, `docker/tap/sbx`, `mozilla-ai/tap/cq` and `microsoft/foundrylocal/foundrylocal`. Three taps live in repositories that are not named `homebrew-*`, so aiup adds them from their GitHub address: `jundot/omlx`, `vllm-project/vllm-metal` and `ddalcu/mlx-serve`. When a name exists as both a formula and a cask (`mlx-serve`), aiup passes `--formula` or `--cask` so Homebrew installs the right one. When a package is already installed, aiup skips the per-package tap lookup before upgrading it and only reviews the installed taps.
+To move a catalog tool to or from Homebrew when both channels exist, use `aiup channel`:
 
-## Downloads and cleanup
+```bash
+aiup channel TOOL brew            # prefer Homebrew for this tool
+aiup channel TOOL default         # return to the default channel
+aiup channel --policy brew        # prefer Homebrew wherever available
+aiup channel --policy keep        # keep each tool on its current channel
+aiup channel --policy newest      # return to the default policy
+```
 
-Before the first Homebrew upgrade in a run, aiup downloads every outdated formula and cask it is about to upgrade with one `brew fetch`, so `HOMEBREW_DOWNLOAD_CONCURRENCY` can download them in parallel. Casks whose app is open, apps that updated themselves and held or excluded tools are left out. The upgrades still run one tool at a time and reuse the downloads. `AIUP_BREW_PREFETCH=0` turns this off.
+A per-tool pick always wins over the policy. The next `aiup only TOOL` uses the selected channel.
 
-While Homebrew upgrades run, plain npm tools and uv tools update in two background lanes. Tools that only touch Homebrew keep running in the foreground beside them; any other tool waits until the lanes finish. Node and uv update first, before the lanes start, so the lane tools install with the new versions. If Homebrew still has to upgrade Node or a formula it needs (such as icu4c), the npm lane is not started. If it still has to upgrade uv, a Python, or a formula they need (such as openssl), the uv lane is not started. Those tools then run one at a time as usual, so no tool is installed with a runtime that is being replaced. `AIUP_PARALLEL=0` runs everything one at a time.
+## Downloads, lanes, and cache cleanup
 
-After an update run, aiup runs `brew cleanup --prune=all -s`, then deletes the downloaded bottles and installers Homebrew keeps for the installed versions, and the dangling links they leave. Homebrew's package metadata (`api/`) stays, so the next check does not download it again. The cleanup also removes the older installed versions of upgraded formulae and casks, so only the current one stays on disk. The cleanup is skipped while another `brew` is running. `AIUP_CLEANUP_CACHES=0` keeps the downloads.
+Before Homebrew upgrades run, aiup prefetches the outdated formulae and casks it is about to upgrade with `brew fetch`. Open apps, self-updated apps, and held or excluded tools are skipped. Set `AIUP_BREW_PREFETCH=0` to disable prefetching.
+
+User-space package lanes can run concurrently where safe (`AIUP_PARALLEL=0` runs everything sequentially).
+
+After a plain update run, when `cleanup` is set to `auto` (the default) and `AIUP_CLEANUP_CACHES` is not `0`, aiup runs `brew cleanup --prune=all` to clear old downloads and superseded versions. It skips cleanup if another `brew` process is running. Set `AIUP_CLEANUP_CACHES=0` or `aiup settings cleanup review` to skip post-update cache cleanup.
 
 ## Bottle attestations
 
-Homebrew can check that each bottle was built by Homebrew's own build service, using a signed attestation stored on GitHub. That check needs the GitHub CLI (`gh`) signed in. When `gh` is installed and `gh auth status` succeeds, aiup turns the check on for the run (`HOMEBREW_VERIFY_ATTESTATIONS=1`). Without `gh` or a sign-in it stays off, because Homebrew would otherwise try to install `gh` by itself. Set `AIUP_BREW_ATTESTATIONS=0` to keep it off, or set `HOMEBREW_VERIFY_ATTESTATIONS` yourself and aiup leaves your setting alone.
+Homebrew can verify signed build attestations for bottles using the GitHub CLI (`gh`). When `gh` is installed and signed in (`gh auth status` succeeds), aiup enables `HOMEBREW_VERIFY_ATTESTATIONS=1` for formula installs and upgrades. Without `gh` or a sign-in, it stays off so Homebrew does not try to install `gh` automatically. Set `AIUP_BREW_ATTESTATIONS=0` to disable this behavior, or set `HOMEBREW_VERIFY_ATTESTATIONS` yourself and aiup preserves your value.
 
-## How current Homebrew's answer is
+## Homebrew extras in `aiup list`
 
-Homebrew answers "is there a newer version?" from a local copy of its package metadata. aiup's read-only paths run Homebrew with auto-update off, so that copy could otherwise be days old. Before `aiup check` or the picker's update preview asks Homebrew, aiup refreshes the copy with Homebrew's own fast `brew update --auto-update` when it is older than 15 minutes. If you set `HOMEBREW_NO_AUTO_UPDATE`, aiup leaves it alone.
+On macOS, installed Homebrew packages outside the main catalog appear under two categories in `aiup list`:
 
-aiup reports the version Homebrew can install, which can trail the vendor's own release by a few hours or days while Homebrew packages it. Tools that aiup installs outside Homebrew are compared with their vendor's release channel instead.
+- **Homebrew apps** (`homebrew/casks`): installed Homebrew casks not already in a main catalog category
+- **Homebrew formulae** (`homebrew/formulae`): installed Homebrew formulae not already in a main catalog category
 
-That lag is why many tools default to npm, PyPI or their own installer, with Homebrew as an alternate. `aiup channel TOOL brew` moves a tool to Homebrew if you prefer it there, and `aiup channel TOOL default` moves it back. The next `aiup only TOOL` makes the switch and removes the old copy. To put every tool that Homebrew has on Homebrew, run `aiup channel --policy brew`; `aiup channel --policy keep` leaves each tool where it is installed now, and `aiup channel --policy newest` goes back to the default. A per-tool pick always wins over the policy.
-
-Update candidates include auto-updating casks (aiup then compares the installed app, so a self-updated app is not downgraded) but not unversioned `:latest` casks, which would otherwise reinstall on every run. If Homebrew's metadata for an app cask cannot be read during an update run, the upgrade is deferred so it never runs unchecked; `aiup resume` picks it up.
-
-## Child lists
-
-| Child | What you see |
-|---|---|
-| **casks** | GUI apps Homebrew already installed on your Mac (minus main-catalog items) |
-| **fonts** | `font-*` casks already installed |
-| **formulae** | CLI formulae already installed (not classified as libraries) |
-| **libraries** | Libraries Homebrew already installed |
-| **recommended** | A short popular list that is not already a Homebrew install |
-
-casks / fonts / formulae / libraries are **inventory of your Mac**. They are not a search of everything Homebrew ships. Opening Homebrew will still show thousands of other packages.
-
-**recommended** is the list that can show things you don't have yet.
-
-## installed · on disk · not installed
-
-The same product can exist as a Homebrew cask *and* as a drag-installed / App Store / vendor `.app`. Those are one app.
-
-| State | Meaning |
-|---|---|
-| **installed** | Homebrew owns this formula or cask |
-| **on disk** | The app or command is on your Mac some other way |
-| **not installed** | Not found via Homebrew *or* the app/PATH check (recommended and available only) |
-
-## Switch to Homebrew without requesting a data zap
-
-On an **on disk** row, press enter.
-
-For apps:
-
-1. Confirm.
-2. `brew install --cask --adopt`: Homebrew tracks the existing `.app` when it matches.
-3. If versions differ, aiup asks Homebrew to replace the app bundle with `brew install --cask --force` and does not pass `--zap` or directly delete `~/Library`. Homebrew and vendor installer behavior can still be app-specific, so this is not a universal guarantee about every product's settings.
-
-For command-line tools already on PATH:
-
-- Homebrew's copy is installed **alongside**
-- The original command (including macOS `/usr/bin`) is not uninstalled
-
-Uninstall from aiup only removes Homebrew-managed installs. A drag-installed app is left for you to remove in Finder.
+These categories show what is installed on your Mac. You can filter directly with `aiup list --category homebrew/casks` or `aiup list --category homebrew/formulae`.
 
 ## Apps that update themselves
 
-Many apps (Homebrew marks them `auto_updates`) update in place, so the app bundle moves ahead of the version Homebrew recorded at install time. For these casks and for catalog app casks, aiup reads the installed bundle's `CFBundleShortVersionString` (or `CFBundleVersion`) and compares it with the cask version:
+Many desktop apps update in place, so the installed `.app` bundle moves ahead of the version Homebrew recorded in the Caskroom. Before upgrading a cask, aiup reads the bundle's `CFBundleShortVersionString` (and `CFBundleVersion`) and compares it with Homebrew's version:
 
-- **App at or past Homebrew's version:** reported as `current (self-updated)` with the app's own version. aiup skips the Homebrew download and never installs an older build over a newer one.
-- **App older than Homebrew's version:** Homebrew upgrades it as the backstop.
+- **App at or past Homebrew's version:** reported as `self-updated`. aiup skips the Homebrew download and never downgrades a newer app bundle.
+- **App older than Homebrew's version:** Homebrew upgrades it normally.
+- **Version could not be confirmed:** deferred so an unchecked upgrade does not run.
 
-Homebrew keeps the Caskroom record at the version it installed and offers no supported way to reconcile that record without reinstalling, so aiup leaves it unchanged; `aiup explain <tool>` shows both the app version and the record.
+`aiup explain TOOL` shows the live version and Homebrew's recorded version.
 
 ## Open apps are never replaced
 
-`brew upgrade` quits a running app before replacing it. aiup checks for any process running from inside the app bundle first and, if the app is open, reports the update as `deferred`: quit the app, then run `aiup resume` (or `aiup retry`). `aiup check`, `aiup plan` and `aiup explain` say when an open app is holding an update.
+`brew upgrade` quits a running app before replacing it. aiup checks whether a process is running from inside the app bundle first. If the app is open, aiup defers that update until you close the app and run `aiup resume` (or `aiup`).
 
-## What a scan reads
+## Cleanup boundaries
 
-- `brew list --cask` / `brew list --formula`
-- `/Applications` and `~/Applications`
-- `command -v` for recommended formulae
+aiup keeps Homebrew removal and cleanup narrowly scoped:
+
+- `aiup remove TOOL` runs Homebrew's standard `brew uninstall` without `--zap`.
+- `aiup cleanup homebrew` is **bulk preview only**. It lists observed Homebrew casks whose app bundle is missing from disk. Bulk `--apply` is not supported.
+- Applying cleanup is **single `bc:<name> --apply` only** (for example `aiup cleanup bc:alt-tab --apply`), which re-checks before finishing the Homebrew uninstall without `--zap`.
+- aiup never passes `--zap` and never deletes files in `~/Library`.
+- `aiup cleanup history` reads recorded cleanups from retained run history and does not take `--apply`.
+- `aiup list` and `aiup check` never remove anything.

@@ -1,10 +1,10 @@
 # aiup managed catalog manifest
-# aiup-runtime-version: 2026.12.12-01
+# aiup-runtime-version: 2026.12.17-01
 # id<TAB>category<TAB>kind<TAB>lifecycle<TAB>label<TAB>official documentation URL<TAB>package target (optional)<TAB>official update metadata endpoint template (optional)
 brew	infra	special	active	Homebrew: required for formulae, casks, and Node/npm on this system (not removable)	https://github.com/Homebrew/brew
 npm	infra	special	active	Node/npm via Homebrew (infrastructure; update-only, not removable)	https://github.com/nodejs/node
 uv	infra	curl-installer	active	Astral uv/uvx: Python toolchain (also installs the uv-tool items)	https://github.com/astral-sh/uv
-fzf	infra	brew-formula	active	fzf fuzzy finder: required interactive catalog	https://github.com/junegunn/fzf	fzf
+fzf	infra	brew-formula	active	fzf: command-line fuzzy finder	https://github.com/junegunn/fzf	fzf
 gh	dev-utils	brew-formula	active	GitHub CLI	https://github.com/cli/cli	gh
 wrangler	dev-utils	aiup-npm	active	Cloudflare Workers CLI: official npm package (wrangler)	https://github.com/cloudflare/workers-sdk	wrangler
 deno	infra	brew-formula	active	Deno runtime	https://github.com/denoland/deno	deno
@@ -18,20 +18,20 @@ just	dev-utils	brew-formula	active	just project command runner	https://just.syst
 shellcheck	dev-utils	brew-formula	active	ShellCheck shell-script static analyzer	https://www.shellcheck.net/	shellcheck
 actionlint	dev-utils	brew-formula	active	actionlint GitHub Actions workflow checker	https://rhysd.github.io/actionlint/	actionlint
 claude	coding-agents	special	active	Claude Code: Anthropic native CLI	https://github.com/anthropics/claude-code
-copilot	coding-agents	special	active	GitHub Copilot CLI: @github/copilot	https://github.com/github/copilot-cli
-codex	coding-agents	special	active	OpenAI Codex CLI: @openai/codex	https://github.com/openai/codex
+copilot	coding-agents	aiup-npm	active	GitHub Copilot CLI: @github/copilot	https://github.com/github/copilot-cli	@github/copilot
+codex	coding-agents	aiup-npm	active	OpenAI Codex CLI: @openai/codex	https://github.com/openai/codex	@openai/codex
 antigravity	coding-agents	special	active	Google Antigravity CLI (agy)	https://antigravity.google/
 grok	coding-agents	special	active	Grok Build: xAI official CLI	https://x.ai/build
-gemini	coding-agents	special	sunset	Google Gemini CLI: enterprise and API key accounts only; personal accounts moved to Antigravity CLI	https://github.com/google-gemini/gemini-cli
-pi	community-agents	special	active	Pi coding agent: @earendil-works/pi-coding-agent	https://github.com/earendil-works/pi
-kilo	community-agents	special	active	Kilo Code CLI: @kilocode/cli	https://github.com/Kilo-Org/kilocode
+gemini	coding-agents	aiup-npm	sunset	Google Gemini CLI: enterprise and API key accounts only; personal accounts moved to Antigravity CLI	https://github.com/google-gemini/gemini-cli	@google/gemini-cli
+pi	community-agents	aiup-npm	active	Pi coding agent: @earendil-works/pi-coding-agent	https://github.com/earendil-works/pi	@earendil-works/pi-coding-agent
+kilo	community-agents	aiup-npm	active	Kilo Code CLI: @kilocode/cli	https://github.com/Kilo-Org/kilocode	@kilocode/cli
 opencode	community-agents	special	active	OpenCode 2: official installer	https://github.com/anomalyco/opencode
 hermes	automation	special	active	Hermes Agent: Nous Research	https://github.com/NousResearch/hermes-agent
 warp	coding-agents	special	active	Warp Agent CLI (warp)	https://github.com/warpdotdev/warp
 aider	community-agents	special	active	Aider: git-native pair programming CLI	https://github.com/Aider-AI/aider
 goose	community-agents	special	active	Goose: open-source agent CLI	https://github.com/aaif-goose/goose
 cursor	coding-agents	special	active	Cursor CLI (agent; legacy cursor-agent)	https://cursor.com/docs/cli/overview
-qwen	coding-agents	special	active	Qwen Code: @qwen-code/qwen-code	https://github.com/QwenLM/qwen-code
+qwen	coding-agents	aiup-npm	active	Qwen Code: @qwen-code/qwen-code	https://github.com/QwenLM/qwen-code	@qwen-code/qwen-code
 crush	community-agents	aiup-npm	active	Crush: Charm agentic TUI (@charmland/crush)	https://github.com/charmbracelet/crush	@charmland/crush
 amp	coding-agents	curl-installer	active	Amp: frontier coding agent CLI	https://ampcode.com/
 kiro	coding-agents	brew-cask	active	Kiro CLI: Amazon Q Developer CLI successor	https://kiro.dev/docs/cli/	kiro-cli

@@ -120,13 +120,34 @@ pub fn use_ascii(ascii_env: bool) -> bool {
     if std::env::var("AIUP_ASCII").ok().as_deref() == Some("1") {
         return true;
     }
-    if std::env::var("TERM").ok().as_deref() == Some("linux") {
+    if matches!(
+        std::env::var("TERM").ok().as_deref(),
+        Some("linux" | "dumb")
+    ) {
+        return true;
+    }
+    if non_utf8_locale() {
         return true;
     }
     #[cfg(windows)]
     {
         if is_tty_stdout() && is_legacy_windows_console() {
             return true;
+        }
+    }
+    false
+}
+
+/// Returns true when POSIX locale environment variables explicitly request a
+/// non-UTF-8 encoding (such as `C` or `POSIX`).
+fn non_utf8_locale() -> bool {
+    for key in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Ok(value) = std::env::var(key) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                let lower = trimmed.to_ascii_lowercase();
+                return !lower.contains("utf-8") && !lower.contains("utf8");
+            }
         }
     }
     false
@@ -146,6 +167,60 @@ fn is_legacy_windows_console() -> bool {
         }
     }
     true
+}
+
+/// Theme-respecting standard ANSI colors that keep contrast on both dark and
+/// light terminal backgrounds (avoiding dark-on-black blue and pale 256-color
+/// pastels).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnsiColor {
+    Default,
+    Red,
+    Green,
+    Yellow,
+    Magenta,
+    Cyan,
+}
+
+/// Maps a catalog category to a theme-safe ANSI color.
+pub fn category_color(cat: &str) -> AnsiColor {
+    if let Some(color) = exact_category_color(cat) {
+        return color;
+    }
+    if let Some((parent, _)) = cat.split_once('/') {
+        if let Some(color) = exact_category_color(parent) {
+            return color;
+        }
+    }
+    AnsiColor::Default
+}
+
+fn exact_category_color(cat: &str) -> Option<AnsiColor> {
+    let color = match cat {
+        "updates" => AnsiColor::Green,
+        "infra" | "editors" | "terminals" | "sandboxes" | "dev-utils" => AnsiColor::Cyan,
+        "coding-agents"
+        | "community-agents"
+        | "agent-tools"
+        | "workspaces"
+        | "orchestrators"
+        | "mcp" => AnsiColor::Magenta,
+        "chat" | "browsers" | "local-apps" | "local-ai" => AnsiColor::Green,
+        "voice" | "image-gen" | "media" | "media-tools" => AnsiColor::Red,
+        "automation"
+        | "llm-utils"
+        | "adapters"
+        | "packages"
+        | "homebrew"
+        | "homebrew/casks"
+        | "homebrew/fonts"
+        | "homebrew/formulae"
+        | "homebrew/libraries"
+        | "homebrew/recommended" => AnsiColor::Yellow,
+        "detected" => AnsiColor::Default,
+        _ => return None,
+    };
+    Some(color)
 }
 
 /// Exact v1 256-color palette per category (matching `macos/aiup` `catalog_ansi`

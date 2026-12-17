@@ -1,8 +1,8 @@
 //! App Store updates, Apple software updates and the Screenpipe DMG updater.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 use walkdir::{DirEntry, WalkDir};
@@ -22,6 +22,8 @@ use crate::redact::sanitize_terminal_text;
 use crate::versions::version_cmp;
 
 const SOFTWAREUPDATE: &str = "/usr/sbin/softwareupdate";
+const SOFTWAREUPDATE_PLANNED_RESTART_KEY: &str = "softwareupdate:planned_restart";
+const SOFTWAREUPDATE_UNEXECUTED_KEY: &str = "provider:softwareupdate:planned_unexecuted";
 const SCREENPIPE_APP: &str = "/Applications/screenpipe.app";
 const SCREENPIPE_ID: &str = "screenpi.pe";
 const SYSTEM_LIST_LIMIT: usize = 1024 * 1024;
@@ -140,15 +142,22 @@ fn app_name_matches(value: Option<&str>, name: &str) -> bool {
     })
 }
 
-fn find_mas_app(name: &str) -> Option<(PathBuf, String)> {
-    if name.trim().is_empty() {
-        return None;
-    }
+#[derive(Clone)]
+struct MasAppBundle {
+    path: PathBuf,
+    version: String,
+    file_stem: Option<String>,
+    display_name: Option<String>,
+    name: Option<String>,
+    bundle_id: Option<String>,
+}
+
+fn scan_mas_app_bundles() -> Vec<MasAppBundle> {
     let mut roots = vec![PathBuf::from("/Applications")];
     if let Ok(home) = crate::paths::home_dir() {
         roots.push(home.join("Applications"));
     }
-    let mut matches = Vec::new();
+    let mut bundles = Vec::new();
     for root in roots {
         for entry in WalkDir::new(root).min_depth(1).max_depth(3).into_iter().filter_map(|entry| entry.ok()) {
             if !app_directory(&entry) {
@@ -161,17 +170,46 @@ fn find_mas_app(name: &str) -> Option<(PathBuf, String)> {
                 continue;
             }
             let Ok(info) = read_app_info(path) else { continue };
-            let Some(version) = info.best_version() else { continue };
-            if app_name_matches(path.file_stem().and_then(|stem| stem.to_str()), name)
-                || app_name_matches(info.display_name.as_deref(), name)
-                || app_name_matches(info.name.as_deref(), name)
-                || app_name_matches(info.bundle_id.as_deref(), name)
-            {
-                matches.push((path.to_path_buf(), version.to_owned()));
-            }
+            let Some(version) = info.best_version().map(str::to_owned) else { continue };
+            bundles.push(MasAppBundle {
+                path: path.to_path_buf(),
+                version,
+                file_stem: path.file_stem().and_then(|stem| stem.to_str()).map(str::to_owned),
+                display_name: info.display_name,
+                name: info.name,
+                bundle_id: info.bundle_id,
+            });
         }
     }
-    if matches.len() == 1 { matches.pop() } else { None }
+    bundles
+}
+
+async fn mas_app_bundles(ctx: &ProviderContext) -> Result<Arc<Vec<MasAppBundle>>> {
+    ctx.memo.get_or_try_init("provider:mas:app_bundles", || async {
+        tokio::task::spawn_blocking(scan_mas_app_bundles)
+            .await
+            .map_err(|err| AiupError::Other(format!("Could not scan App Store bundles: {err}")))
+    }).await
+}
+
+fn find_mas_app(bundles: &[MasAppBundle], name: &str) -> Option<(PathBuf, String)> {
+    if name.trim().is_empty() {
+        return None;
+    }
+    let mut found = None;
+    for bundle in bundles {
+        if app_name_matches(bundle.file_stem.as_deref(), name)
+            || app_name_matches(bundle.display_name.as_deref(), name)
+            || app_name_matches(bundle.name.as_deref(), name)
+            || app_name_matches(bundle.bundle_id.as_deref(), name)
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((bundle.path.clone(), bundle.version.clone()));
+        }
+    }
+    found
 }
 
 fn mas_installed(version: String, path: Option<PathBuf>, detail: &str) -> Installed {
@@ -193,23 +231,37 @@ async fn resolve_mas_install(
         ctx.memo.invalidate(&path_key).await;
     }
 
-    let rows = mas_rows(ctx, false).await;
-    let row = rows.as_ref().ok().and_then(|rows| rows.iter().find(|row| row.id == id));
-    let name = row.map_or(known_name, |row| row.name.as_str());
-    let bundle = find_mas_app(name).or_else(|| {
-        if name != known_name {
-            find_mas_app(known_name)
-        } else {
-            None
+    match mas_rows(ctx, false).await {
+        Ok(rows) => {
+            let Some(row) = rows.iter().find(|row| row.id == id) else {
+                return Ok(None);
+            };
+            let bundles = mas_app_bundles(ctx).await.ok();
+            let bundle = bundles.as_deref().and_then(|bundles| {
+                find_mas_app(bundles, &row.name).or_else(|| {
+                    if row.name != known_name {
+                        find_mas_app(bundles, known_name)
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some((path, version)) = bundle {
+                ctx.memo.insert(path_key, path.clone()).await;
+                return Ok(Some(mas_installed(version, Some(path), "App bundle")));
+            }
+            Ok(Some(mas_installed(row.version.clone(), None, "mas list")))
         }
-    });
-    if let Some((path, version)) = bundle {
-        ctx.memo.insert(path_key, path.clone()).await;
-        return Ok(Some(mas_installed(version, Some(path), "App bundle")));
+        Err(err) => {
+            if let Ok(bundles) = mas_app_bundles(ctx).await {
+                if let Some((path, version)) = find_mas_app(&bundles, known_name) {
+                    ctx.memo.insert(path_key, path.clone()).await;
+                    return Ok(Some(mas_installed(version, Some(path), "App bundle")));
+                }
+            }
+            Err(err)
+        }
     }
-    let installed = row.map(|row| mas_installed(row.version.clone(), None, "mas list"));
-    rows?;
-    Ok(installed)
 }
 
 impl Provider for MasProvider {
@@ -278,9 +330,11 @@ impl Provider for MasProvider {
             if rows.is_empty() {
                 return Ok(None);
             }
-            for row in rows.iter() {
-                if let Some((path, _)) = find_mas_app(&row.name) {
-                    ctx.memo.insert(format!("mas:app_path:{}", row.id), path).await;
+            if let Ok(bundles) = mas_app_bundles(ctx).await {
+                for row in rows.iter() {
+                    if let Some((path, _)) = find_mas_app(&bundles, &row.name) {
+                        ctx.memo.insert(format!("mas:app_path:{}", row.id), path).await;
+                    }
                 }
             }
             let target = system_target("mas", "App Store updates");
@@ -394,7 +448,7 @@ async fn apple_updates(ctx: &ProviderContext) -> Result<Arc<Vec<AppleUpdate>>> {
 }
 
 async fn macos_version(ctx: &ProviderContext) -> Option<Arc<String>> {
-    ctx.memo.get_or_try_init("provider:softwareupdate:macos_version", || async {
+    ctx.memo.get_or_try_init("softwareupdate:macos_version", || async {
         let output = run_read("/usr/bin/sw_vers", &["-productVersion"], 10, 4096).await?;
         let version = require_success("sw_vers", output)?.stdout.trim().to_owned();
         if os_major(&version).is_none() {
@@ -419,6 +473,47 @@ fn apple_action(ctx: &ProviderContext, target: &Target, labels: impl IntoIterato
 
 fn available_version(version: String, source: &str) -> Latest {
     Latest { version, source: source.into(), checked: true, ..Latest::default() }
+}
+
+async fn planned_restart_set(ctx: &ProviderContext) -> Result<Arc<Mutex<BTreeSet<String>>>> {
+    ctx.memo
+        .get_or_try_init(SOFTWAREUPDATE_PLANNED_RESTART_KEY, || async {
+            Ok(Mutex::new(BTreeSet::new()))
+        })
+        .await
+}
+
+async fn add_planned_restart(ctx: &ProviderContext, label: String) -> Result<()> {
+    let planned = planned_restart_set(ctx).await?;
+    {
+        let mut labels = planned.lock().unwrap_or_else(|err| err.into_inner());
+        labels.insert(label);
+    }
+    ctx.memo.insert(SOFTWAREUPDATE_UNEXECUTED_KEY, true).await;
+    Ok(())
+}
+
+async fn clear_planned_restart(ctx: &ProviderContext) {
+    if let Some(planned) = ctx.memo.get::<Mutex<BTreeSet<String>>>(SOFTWAREUPDATE_PLANNED_RESTART_KEY).await {
+        let mut labels = planned.lock().unwrap_or_else(|err| err.into_inner());
+        labels.clear();
+    }
+    ctx.memo.invalidate(SOFTWAREUPDATE_UNEXECUTED_KEY).await;
+}
+
+async fn replace_planned_restart(ctx: &ProviderContext, labels: Vec<String>) -> Result<()> {
+    if labels.is_empty() {
+        clear_planned_restart(ctx).await;
+        return Ok(());
+    }
+    let planned = planned_restart_set(ctx).await?;
+    {
+        let mut set = planned.lock().unwrap_or_else(|err| err.into_inner());
+        set.clear();
+        set.extend(labels);
+    }
+    ctx.memo.insert(SOFTWAREUPDATE_UNEXECUTED_KEY, true).await;
+    Ok(())
 }
 
 impl Provider for SoftwareUpdateProvider {
@@ -470,7 +565,11 @@ impl Provider for SoftwareUpdateProvider {
             if !row.can_install(current.as_deref().map(String::as_str)) {
                 return Ok(empty_action(target, "update", "Review this macOS upgrade in System Settings.", Some("skipped")));
             }
-            Ok(apple_action(ctx, target, [row.label.clone()]))
+            let action = apple_action(ctx, target, [row.label.clone()]);
+            if !action.steps.is_empty() && row.restart {
+                add_planned_restart(ctx, row.label.clone()).await?;
+            }
+            Ok(action)
         })
     }
 
@@ -478,25 +577,48 @@ impl Provider for SoftwareUpdateProvider {
         Box::pin(async move {
             let updates = apple_updates(ctx).await?;
             if updates.is_empty() {
+                clear_planned_restart(ctx).await;
                 return Ok(None);
             }
             let current = macos_version(ctx).await;
-            let labels: Vec<_> = updates.iter()
+            let installable: Vec<&AppleUpdate> = updates.iter()
                 .filter(|row| row.can_install(current.as_deref().map(String::as_str)))
-                .map(|row| row.label.clone())
                 .collect();
-            if labels.is_empty() {
+            if installable.is_empty() {
+                clear_planned_restart(ctx).await;
                 return Ok(None);
             }
             let target = system_target("softwareupdate", "Apple software updates");
-            Ok(Some(apple_action(ctx, &target, labels)))
+            let action = apple_action(ctx, &target, installable.iter().map(|row| row.label.clone()));
+            let restart_labels: Vec<String> = if action.steps.is_empty() {
+                Vec::new()
+            } else {
+                installable.iter().filter(|row| row.restart).map(|row| row.label.clone()).collect()
+            };
+            replace_planned_restart(ctx, restart_labels).await?;
+            Ok(Some(action))
         })
     }
 
     fn reboot_status<'a>(&'a self, ctx: &'a ProviderContext) -> BoxFuture<'a, Result<Option<RebootStatus>>> {
         Box::pin(async move {
-            let updates = apple_updates(ctx).await?;
-            Ok(updates.iter().any(|row| row.restart).then(|| RebootStatus {
+            let Some(planned_restart) = ctx.memo.get::<Mutex<BTreeSet<String>>>(SOFTWAREUPDATE_PLANNED_RESTART_KEY).await else {
+                return Ok(None);
+            };
+            if ctx.memo.get::<bool>(SOFTWAREUPDATE_UNEXECUTED_KEY).await.is_some() {
+                return Ok(None);
+            }
+            let planned_labels: Vec<String> = {
+                let labels = planned_restart.lock().unwrap_or_else(|err| err.into_inner());
+                if labels.is_empty() {
+                    return Ok(None);
+                }
+                labels.iter().cloned().collect()
+            };
+            let remaining = apple_updates(ctx).await?;
+            let installed_restart = planned_labels.iter()
+                .any(|label| !remaining.iter().any(|row| row.label == *label));
+            Ok(installed_restart.then(|| RebootStatus {
                 needed: true,
                 reason: "Reboot needed to finish macOS updates.".into(),
                 services: Vec::new(),
@@ -653,6 +775,30 @@ impl Provider for ScreenpipeDmgProvider {
                 }
             }
             Ok(version.map(|version| available_version(version.to_owned(), "Screenpipe stable updater")))
+        })
+    }
+
+    fn extras<'a>(&'a self, ctx: &'a ProviderContext) -> BoxFuture<'a, Result<Vec<PackageRecord>>> {
+        Box::pin(async move {
+            if !on_macos(ctx) {
+                return Ok(Vec::new());
+            }
+            let Some(info) = screenpipe_bundle()? else {
+                return Ok(Vec::new());
+            };
+            let Some(version) = info.best_version().map(str::to_owned) else {
+                return Ok(Vec::new());
+            };
+            let description = info.display_name.or(info.name).unwrap_or_default();
+            Ok(vec![PackageRecord {
+                manager: self.name().into(),
+                name: "screenpipe".into(),
+                version,
+                explicit: true,
+                path: Some(PathBuf::from(SCREENPIPE_APP)),
+                description,
+                ..PackageRecord::default()
+            }])
         })
     }
 

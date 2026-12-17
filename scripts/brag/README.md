@@ -2,7 +2,7 @@
 
 Up: [docs/media/README.md](../../docs/media/README.md).
 
-`film.py` renders `docs/media/aiup-brag.mp4` and its poster from real aiup
+`film.py` renders `site/media/aiup-brag.mp4` and its poster from real aiup
 output and the real Terminal screenshots. It needs Python 3 with Pillow and numpy, and ffmpeg.
 
 ```bash
@@ -11,11 +11,11 @@ python3 scripts/brag/film.py WORK full --fonts /path/to/fonts
 
 WORK needs an `assets/` folder with `lockup.png` (from `site/brand/derived`)
 and `aiup-list-collapsed.png`, `aiup-list-search.png` and `aiup-list-adopt.png`
-(from `docs/media`). The fonts folder needs `segoeuib.ttf`, `segoeui.ttf` and
+(from `site/media`). The fonts folder needs `segoeuib.ttf`, `segoeui.ttf` and
 `CascadiaMono.ttf`. `stills` writes review sheets instead of a video, and
 `audio` writes only the soundtrack. Copy `brag.mp4` and `brag.jpg` to
-`docs/media/aiup-brag.mp4` and `docs/media/aiup-brag-poster.jpg`, then run
-`scripts/sync-public-docs` to mirror them into `site/media`.
+`site/media/aiup-brag.mp4` and `site/media/aiup-brag-poster.jpg`, then update
+the video asset table in `docs/media/README.md`.
 
 ## The idea
 

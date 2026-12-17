@@ -121,6 +121,12 @@ impl NetClient {
             if attempt.url().scheme() != "https" {
                 return attempt.error("refused redirect away from https");
             }
+            if has_userinfo(attempt.url()) {
+                return attempt.error("refused redirect with userinfo");
+            }
+            if attempt.url().port().is_some() {
+                return attempt.error("refused redirect to non-default port");
+            }
             attempt.follow()
         });
 
@@ -241,6 +247,11 @@ impl NetClient {
         max_bytes: usize,
     ) -> Result<String> {
         let initial_url = parse_https_url(url)?;
+        if initial_url.port().is_some() {
+            return Err(AiupError::Http(format!(
+                "refused download from non-default port for {url}"
+            )));
+        }
         let initial_host = normalized_host(&initial_url)
             .ok_or_else(|| AiupError::Http(format!("URL has no host: {url}")))?;
         if !allowed_hosts.is_empty()
@@ -278,7 +289,7 @@ impl NetClient {
         let effective_timeout = timeout_secs.max(1);
         let timeout = Duration::from_secs(effective_timeout);
         let start = Instant::now();
-        let mut current_url = initial_url;
+        let mut current_url = initial_url.clone();
         let mut current_host = initial_host.clone();
         let mut hops = 0;
         let mut resp = loop {
@@ -329,10 +340,26 @@ impl NetClient {
                     "refused non-https download redirect for {url}"
                 )));
             }
+            if has_userinfo(&next_url) {
+                return Err(AiupError::Http(format!(
+                    "refused download redirect with userinfo for {url}"
+                )));
+            }
+            if next_url.port().is_some() {
+                return Err(AiupError::Http(format!(
+                    "refused download redirect to non-default port for {url}"
+                )));
+            }
             let next_host = normalized_host(&next_url).ok_or_else(|| {
                 AiupError::Http(format!("download redirect has no host for {url}"))
             })?;
-            if !download_host_allowed(&initial_host, &current_host, &next_host, allowed_hosts) {
+            if !download_host_allowed(
+                &initial_host,
+                &current_host,
+                &next_url,
+                &next_host,
+                allowed_hosts,
+            ) {
                 return Err(AiupError::Http(format!(
                     "refused download redirect from {current_host} to untrusted host {next_host}"
                 )));
@@ -1116,11 +1143,18 @@ fn is_valid_github_segment(segment: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+fn has_userinfo(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
 fn parse_https_url(url: &str) -> Result<Url> {
     let parsed = Url::parse(url)
         .map_err(|err| AiupError::Http(format!("invalid URL '{url}': {err}")))?;
     if parsed.scheme() != "https" {
         return Err(AiupError::Http(format!("refused non-https URL: {url}")));
+    }
+    if has_userinfo(&parsed) {
+        return Err(AiupError::Http("refused URL with userinfo".to_string()));
     }
     if parsed.host_str().is_none() {
         return Err(AiupError::Http(format!("URL has no host: {url}")));
@@ -1140,9 +1174,13 @@ fn normalized_host(url: &Url) -> Option<String> {
 fn download_host_allowed(
     initial_host: &str,
     previous_host: &str,
+    next_url: &Url,
     next_host: &str,
     allowed_hosts: &[&str],
 ) -> bool {
+    if next_url.scheme() != "https" || next_url.port().is_some() || has_userinfo(next_url) {
+        return false;
+    }
     (allowed_hosts.is_empty() && next_host == initial_host)
         || allowed_hosts
             .iter()

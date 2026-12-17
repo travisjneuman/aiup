@@ -65,10 +65,7 @@ pub fn remap_result(
 }
 
 pub fn is_quiet_unchanged(row: &ToolResult) -> bool {
-    let note = row.note.to_ascii_lowercase();
-    row.result == "unchanged" && !row.warning
-        && (row.system_covered || note.contains("covered by system") || note.contains("covered by the system")
-            || note.contains("covered by system:"))
+    !row.warning && matches!(row.result.as_str(), "unchanged" | "self-updated")
 }
 
 pub fn has_real_warning(output: &str) -> bool {
@@ -135,7 +132,12 @@ pub fn render_run_table(report: &RunReport, color: bool, show_unchanged: bool) -
 
 pub fn render_check_table(report: &CheckReport, color: bool, show_unchanged: bool) -> String {
     let rows = report.tools.iter()
-        .filter(|row| show_unchanged || row.result != "unchanged" || row.warning || row.hint.is_some())
+        .filter(|row| {
+            show_unchanged
+                || !matches!(row.result.as_str(), "unchanged" | "self-updated")
+                || row.warning
+                || row.hint.is_some()
+        })
         .map(|row| {
             let mut details = note(&row.note, row.warning);
             if let Some(hint) = &row.hint {
@@ -173,7 +175,7 @@ fn table(headers: [&str; 6], mut rows: Vec<[String; 6]>, color: bool) -> String 
                 match value {
                     "failed" | "downgraded" | "cancelled" => "31",
                     "deferred" | "unverified" | "pending" => "33",
-                    "updated" | "installed" | "removed" | "self-updated" | "available" => "32",
+                    "updated" | "installed" | "removed" | "cleaned" | "self-updated" | "available" => "32",
                     _ => "0",
                 }
             } else { "0" };
@@ -197,6 +199,11 @@ fn table(headers: [&str; 6], mut rows: Vec<[String; 6]>, color: bool) -> String 
 
 fn system_lines(text: &mut String, summaries: &[crate::model::SystemUpdateSummary]) {
     for summary in summaries {
+        if summary.count == 0 && !summary.note.is_empty() {
+            let _ = writeln!(text, "{}: system updates unknown. {}",
+                sanitize_and_redact(&summary.manager), sanitize_and_redact(&summary.note));
+            continue;
+        }
         let _ = writeln!(text, "{}: {} system updates. {}",
             sanitize_and_redact(&summary.manager), summary.count, sanitize_and_redact(&summary.note));
     }

@@ -5,7 +5,7 @@ The complete dated disposition record for the 83-entry starting catalog is [Cata
 This is the review log for expanding aiup's managed catalog. The catalog is deliberately split into two evidence lanes:
 
 - **Managed** entries have an official macOS installation/update path that aiup can execute and validate.
-- **Detected** entries are discovered from the local Mac but remain detected-only until their owning distribution method and update/removal contract are reviewed. App bundles may expose a separate exact-path cleanup preview; that is not an update contract and never broad-deletes `~/Library`.
+- **Detected** entries are discovered from the local machine and remain detected-only until their owning distribution method and update/removal contract are reviewed. aiup never passes `--zap` and never deletes files in `~/Library`.
 
 aiup does not turn a repository name into an updater automatically. A new managed entry must have a stable identifier, category, lifecycle, official documentation, dependency declaration, installer/updater, and remover. Package-manager entries inherit dependency resolution from Homebrew, npm, or uv; aiup does not attempt to reproduce those package managers' dependency solvers.
 

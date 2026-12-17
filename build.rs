@@ -11,6 +11,9 @@ use sha2::{Digest, Sha256};
 
 const VERSION_HEADER: &str = "# aiup-runtime-version:";
 const VALID_LIFECYCLES: &[&str] = &["active", "maintenance", "sunset", "archived"];
+const VALID_KINDS: &[&str] = &[
+    "brew-formula", "brew-cask", "aiup-npm", "uv-tool", "curl-installer", "app", "special",
+];
 const PSEUDO_CATEGORIES: &[&str] = &["updates", "packages", "detected"];
 
 #[derive(Serialize)]
@@ -53,12 +56,8 @@ fn main() {
         rel_tool_meta,
     );
 
-    let manifest_version = parse_version_header(&manifest).unwrap_or_else(|| {
-        panic!("{rel_manifest}: missing '{VERSION_HEADER}' header");
-    });
-    let platforms_version = parse_version_header(&platforms).unwrap_or_else(|| {
-        panic!("{rel_platforms}: missing '{VERSION_HEADER}' header");
-    });
+    let manifest_version = parse_version_header(&manifest, rel_manifest);
+    let platforms_version = parse_version_header(&platforms, rel_platforms);
     if manifest_version != platforms_version {
         panic!(
             "catalog version mismatch: {rel_manifest} has '{manifest_version}', \
@@ -120,16 +119,39 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn parse_version_header(text: &str) -> Option<String> {
-    for line in text.split('\n') {
+fn parse_version_header(text: &str, label: &str) -> String {
+    let mut found: Option<String> = None;
+    for (idx, line) in text.split('\n').enumerate() {
         if let Some(rest) = line.strip_prefix(VERSION_HEADER) {
-            let trimmed = rest.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+            if found.is_some() {
+                panic!(
+                    "{label} line {}: duplicate '{VERSION_HEADER}' header",
+                    idx + 1
+                );
             }
+            let trimmed = rest.trim();
+            if trimmed.is_empty() {
+                panic!("{label} line {}: empty '{VERSION_HEADER}' header", idx + 1);
+            }
+            if !is_valid_release_version(trimmed) {
+                panic!(
+                    "{label} line {}: invalid '{VERSION_HEADER}' version '{trimmed}'",
+                    idx + 1
+                );
+            }
+            found = Some(trimmed.to_string());
         }
     }
-    None
+    found.unwrap_or_else(|| panic!("{label}: missing '{VERSION_HEADER}' header"))
+}
+
+fn is_valid_release_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 64
+        && version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && version
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'))
 }
 
 fn data_rows(text: &str) -> impl Iterator<Item = (usize, Vec<&str>)> {
@@ -227,6 +249,9 @@ fn validate_manifest(
                 "{where_loc}: '{id}' has unknown or pseudo category '{category}'"
             );
         }
+        if !VALID_KINDS.contains(&kind) {
+            panic!("{where_loc}: '{id}' has invalid kind '{kind}'");
+        }
         if !VALID_LIFECYCLES.contains(&lifecycle) {
             panic!("{where_loc}: '{id}' has invalid lifecycle '{lifecycle}'");
         }
@@ -253,8 +278,8 @@ fn validate_platforms(text: &str, label: &str, manifest_ids: &HashSet<String>) {
             panic!("{where_loc}: duplicate id '{id}'");
         }
     }
-    if !seen.contains("fzf") {
-        panic!("{label}: missing required 'fzf' row");
+    if seen.is_empty() {
+        panic!("{label}: has no platform rows");
     }
 }
 

@@ -5,8 +5,16 @@ use crate::model::{CatalogEntry, CategoryDef, PlatformKind, PlatformTarget};
 
 pub const VERSION_HEADER: &str = "# aiup-runtime-version:";
 pub const LIFECYCLES: &[&str] = &["active", "maintenance", "sunset", "archived"];
+pub const KINDS: &[&str] = &[
+    "brew-formula",
+    "brew-cask",
+    "aiup-npm",
+    "uv-tool",
+    "curl-installer",
+    "app",
+    "special",
+];
 pub const PSEUDO_CATEGORIES: &[&str] = &["updates", "packages", "detected"];
-pub const REQUIRED_PLATFORM_TOOL: &str = "fzf";
 
 pub const LINUX_CHANNEL_ORDER: &[&str] = &[
     "vendor", "script", "npm", "uv", "pipx", "cargo", "go", "pacman", "aur", "apt", "dnf", "brew",
@@ -356,6 +364,11 @@ fn parse_manifest(
                 "{where_loc}: row for '{id}' needs a category, kind, label and docs URL"
             )));
         }
+        if !KINDS.contains(&kind) {
+            return Err(AiupError::Catalog(format!(
+                "{where_loc}: '{id}' has invalid kind '{kind}'"
+            )));
+        }
         if !docs.starts_with("https://") || docs.len() <= "https://".len() || docs.contains(' ') {
             return Err(AiupError::Catalog(format!(
                 "{where_loc}: '{id}' has invalid docs URL '{docs}'"
@@ -535,10 +548,8 @@ fn parse_platforms(
         );
     }
 
-    if !out.contains_key(REQUIRED_PLATFORM_TOOL) {
-        return Err(AiupError::Catalog(format!(
-            "{label} has no {REQUIRED_PLATFORM_TOOL} row; the picker needs it"
-        )));
+    if out.is_empty() {
+        return Err(AiupError::Catalog(format!("{label} has no platform rows")));
     }
     Ok(out)
 }

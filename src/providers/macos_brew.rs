@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value;
-use tokio::sync::OnceCell;
 
 use super::{
     BoxFuture, Provider, ProviderContext, empty_action, is_transport_last, make_step,
@@ -66,6 +65,7 @@ impl Package {
 #[derive(Default, Clone)]
 struct CaskArtifacts {
     apps: Vec<PathBuf>,
+    commands: Vec<String>,
     pkg_installer: bool,
 }
 
@@ -76,13 +76,6 @@ struct ApiPackage {
 }
 
 type ApiIndex = HashMap<String, ApiPackage>;
-
-async fn memo_cell<T: Send + Sync + 'static>(
-    ctx: &ProviderContext,
-    key: &str,
-) -> Result<Arc<OnceCell<T>>> {
-    ctx.memo.get_or_try_init(key, || async { Ok(OnceCell::new()) }).await
-}
 
 impl<const CASK: bool> BrewProvider<CASK> {
     const fn new() -> Self {
@@ -100,17 +93,15 @@ impl<const CASK: bool> BrewProvider<CASK> {
 
     async fn inventory(&self, ctx: &ProviderContext) -> Result<Arc<Vec<Package>>> {
         let key = format!("provider:{}:inventory", self.name());
-        ctx.memo
-            .get_or_try_init(&key, || async {
-                let (program, prefix) = brew_location()?;
-                if CASK {
-                    return match read_caskroom(&prefix) {
-                        Ok(packages) => Ok(packages),
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-                        Err(err) => Err(err.into()),
-                    };
+        ctx.memo.get_or_try_init(&key, || async {
+            let (program, prefix) = brew_location()?;
+            if CASK {
+                match read_caskroom(&prefix) {
+                    Ok(packages) => Ok(packages),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+                    Err(err) => Err(err.into()),
                 }
-
+            } else {
                 match read_cellar(&prefix) {
                     Ok(packages) => Ok(packages),
                     Err(_) => {
@@ -118,30 +109,29 @@ impl<const CASK: bool> BrewProvider<CASK> {
                         Ok(parse_formula_list(&output.stdout))
                     }
                 }
-            })
-            .await
+            }
+        }).await
     }
 
     async fn api(&self, ctx: &ProviderContext) -> Result<Arc<Option<ApiIndex>>> {
-        let key = if CASK { "provider:brew-cask:api_casks" } else { "provider:brew:api_formulae" };
-        let cell = memo_cell(ctx, key).await?;
+        // Upstream API indexes are independent of local installs and should survive
+        // provider invalidation after mutating brew steps in the same run.
+        let key = if CASK { "brew:api_casks" } else { "brew:api_formulae" };
         // Parallel checks share one request and one parsed index, including
         // when the API is unavailable and the CLI fallback is needed.
-        let index = cell.get_or_init(|| async {
+        ctx.memo.get_or_try_init(key, || async {
             let response = if CASK {
                 ctx.net.brew_casks_json().await
             } else {
                 ctx.net.brew_formulae_json().await
             };
-            Arc::new(response.ok().and_then(|value| build_api_index(&value, CASK)))
-        }).await;
-        Ok(Arc::clone(index))
+            Ok(response.ok().and_then(|value| build_api_index(&value, CASK)))
+        }).await
     }
 
     async fn cli_outdated(&self, ctx: &ProviderContext) -> Result<Arc<HashMap<String, String>>> {
         let key = format!("provider:{}:cli_outdated", self.name());
-        let cell = memo_cell(ctx, &key).await?;
-        let versions = cell.get_or_try_init(|| async {
+        ctx.memo.get_or_try_init(&key, || async {
             let (program, _) = brew_location()?;
             let output = brew_read(&program, &["outdated", "--json=v2", self.flag()]).await?;
             let json: Value = serde_json::from_str(&output.stdout)?;
@@ -158,9 +148,8 @@ impl<const CASK: bool> BrewProvider<CASK> {
                     }
                 }
             }
-            Ok::<_, AiupError>(Arc::new(result))
-        }).await?;
-        Ok(Arc::clone(versions))
+            Ok(result)
+        }).await
     }
 
     async fn target_latest(
@@ -203,14 +192,22 @@ impl<const CASK: bool> BrewProvider<CASK> {
         let artifacts = api.as_ref().as_ref()
             .and_then(|map| api_package(map, &name, true))
             .map(|package| &package.artifacts);
+        let paths = cask_apps(spec, installed, artifacts);
+        if ctx.force {
+            if app_is_open(ctx, &paths, &target.processes).await {
+                return Ok(Some(empty_action(
+                    target, "update", "Close the app and run aiup again.", Some("deferred"),
+                )));
+            }
+            return Ok(None);
+        }
         let latest = self.target_latest(ctx, spec, installed).await.ok().flatten();
         let caskroom_behind = latest.as_ref().zip(installed).map(|(latest, package)| {
             version_is_greater(&latest.version, &package.record.version)
         });
-        if !ctx.force && caskroom_behind == Some(false) {
+        if caskroom_behind == Some(false) {
             return Ok(Some(empty_action(target, "update", "", Some("unchanged"))));
         }
-        let paths = cask_apps(spec, installed, artifacts);
         let mut all_known = true;
         if !paths.is_empty() {
             let mut any_current = false;
@@ -232,7 +229,7 @@ impl<const CASK: bool> BrewProvider<CASK> {
                 )));
             }
         }
-        if app_is_open(&paths, &target.processes) {
+        if app_is_open(ctx, &paths, &target.processes).await {
             return Ok(Some(empty_action(
                 target, "update", "Close the app and run aiup again.", Some("deferred"),
             )));
@@ -285,8 +282,8 @@ impl<const CASK: bool> BrewProvider<CASK> {
                 // Only Homebrew's child installer may elevate. Brew itself must stay unprivileged.
                 privilege = Privilege::HelperSudo;
             }
-            args.push("--cask".into());
         }
+        args.push(self.flag().into());
         args.push(spec.into());
 
         let mut step = make_step(program, args, privilege, 1800, format!("Homebrew {kind} {spec}"));
@@ -511,15 +508,18 @@ async fn attestation_env(ctx: &ProviderContext) -> Result<BTreeMap<String, Strin
         env.insert("HOMEBREW_VERIFY_ATTESTATIONS".into(), "1".into());
         return Ok(env);
     }
-    let cell = memo_cell(ctx, "provider:brew:attestation_token").await?;
-    let token = cell.get_or_init(|| async {
-        platform::which("gh")?;
-        run_read("gh", &["auth", "token"], 10, 8 * 1024).await.ok()
-            .filter(|output| output.exit_code == 0 && !output.timed_out)
-            .map(|output| output.stdout.trim().to_owned())
-            .filter(|value| !value.is_empty() && !value.chars().any(char::is_whitespace))
-    }).await;
-    if let Some(token) = token {
+    let token: Arc<Option<String>> = ctx.memo.get_or_try_init("brew:attestation_token", || async {
+        let token = if platform::which("gh").is_some() {
+            run_read("gh", &["auth", "token"], 10, 8 * 1024).await.ok()
+                .filter(|output| output.exit_code == 0 && !output.timed_out)
+                .map(|output| output.stdout.trim().to_owned())
+                .filter(|value| !value.is_empty() && !value.chars().any(char::is_whitespace))
+        } else {
+            None
+        };
+        Ok(token)
+    }).await?;
+    if let Some(token) = token.as_ref() {
         env.insert("HOMEBREW_VERIFY_ATTESTATIONS".into(), "1".into());
         env.insert("HOMEBREW_GITHUB_API_TOKEN".into(), token.clone());
     }
@@ -639,6 +639,7 @@ fn read_caskroom(prefix: &Path) -> io::Result<Vec<Package>> {
                     let artifacts = cask_artifacts(&data);
                     package.pkg_installer |= artifacts.pkg_installer;
                     package.apps.extend(artifacts.apps);
+                    package.record.commands.extend(artifacts.commands);
                     if let Some(tap) = data["tap"].as_str().filter(|tap| !tap.is_empty()) {
                         package.tap = tap.into();
                     }
@@ -647,6 +648,7 @@ fn read_caskroom(prefix: &Path) -> io::Result<Vec<Package>> {
                 if let Some((artifacts, tap)) = read_ruby_cask(&receipts.join(format!("{token}.rb"))) {
                     package.pkg_installer |= artifacts.pkg_installer;
                     package.apps.extend(artifacts.apps);
+                    package.record.commands.extend(artifacts.commands);
                     if !tap.is_empty() {
                         package.tap = tap;
                     }
@@ -654,6 +656,8 @@ fn read_caskroom(prefix: &Path) -> io::Result<Vec<Package>> {
                 }
             }
         }
+        package.record.commands.sort_unstable();
+        package.record.commands.dedup();
         if let Some(app) = cask_apps(&token, Some(&package), None).into_iter().next() {
             package.record.path = Some(app);
         }
@@ -680,6 +684,13 @@ fn read_ruby_cask(path: &Path) -> Option<(CaskArtifacts, String)> {
                     artifacts.apps.push(PathBuf::from(value));
                 }
             }
+        } else if let Some(argument) = line.strip_prefix("binary ") {
+            let raw = argument.split_once("target:")
+                .and_then(|(_, target)| quoted_ruby_literal(target.trim_start()))
+                .or_else(|| quoted_ruby_literal(argument.trim_start()));
+            if let Some(command) = raw.and_then(binary_command_name) {
+                artifacts.commands.push(command);
+            }
         } else if line.starts_with("pkg ") || line.starts_with("installer ") || line.starts_with("uninstall ") {
             artifacts.pkg_installer |= !line.starts_with("uninstall ") || line.contains("pkgutil:");
         } else if let Some(comment) = line.strip_prefix("# tap: ") {
@@ -697,6 +708,40 @@ fn quoted_ruby_literal(argument: &str) -> Option<&str> {
     argument[1..].split_once(quote).map(|(value, _)| value)
 }
 
+fn binary_command_name(raw: &str) -> Option<String> {
+    let name = Path::new(raw.trim()).file_name()?.to_str()?;
+    (!matches!(name, "" | "." | "..")
+        && !name.starts_with('-')
+        && !name.contains("#{")
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.+".contains(&b)))
+        .then(|| name.to_owned())
+}
+
+fn extract_binary_commands(arguments: &[Value], out: &mut Vec<String>) {
+    if arguments.is_empty() {
+        return;
+    }
+    if arguments.iter().all(Value::is_array) {
+        for entry in arguments {
+            if let Some(inner) = entry.as_array() {
+                extract_binary_commands(inner, out);
+            }
+        }
+        return;
+    }
+    if let Some(target) = arguments.iter().find_map(|arg| arg.get("target").and_then(Value::as_str)) {
+        if let Some(command) = binary_command_name(target) {
+            out.push(command);
+        }
+        return;
+    }
+    for raw in arguments.iter().filter_map(Value::as_str) {
+        if let Some(command) = binary_command_name(raw) {
+            out.push(command);
+        }
+    }
+}
+
 fn cask_artifacts(data: &Value) -> CaskArtifacts {
     let mut found = CaskArtifacts::default();
     if let Some(artifacts) = data["artifacts"].as_array() {
@@ -707,6 +752,9 @@ fn cask_artifacts(data: &Value) -> CaskArtifacts {
                         found.apps.push(PathBuf::from(path));
                     }
                 }
+            }
+            if let Some(arguments) = artifact["binary"].as_array() {
+                extract_binary_commands(arguments, &mut found.commands);
             }
             found.pkg_installer |= !artifact["pkg"].is_null() || !artifact["installer"].is_null()
                 || artifact["uninstall"].as_array().is_some_and(|args| args.iter().any(|arg| !arg["pkgutil"].is_null()));
@@ -768,16 +816,46 @@ fn cask_apps(spec: &str, package: Option<&Package>, api: Option<&CaskArtifacts>)
     apps
 }
 
-fn app_is_open(apps: &[PathBuf], processes: &[String]) -> bool {
-    if !apps.is_empty() && platform::running_app_paths().into_iter().any(|path| {
-        let canonical = path.canonicalize().unwrap_or(path);
-        apps.iter().any(|app| canonical == *app || canonical.starts_with(app))
-    }) {
-        return true;
+async fn running_app_paths_cached(ctx: &ProviderContext) -> Arc<Vec<PathBuf>> {
+    let collect_paths = || {
+        platform::running_app_paths()
+            .into_iter()
+            .map(|path| path.canonicalize().unwrap_or(path))
+            .collect::<Vec<_>>()
+    };
+    ctx.memo
+        .get_or_try_init("provider:brew-cask:running_apps", || async { Ok(collect_paths()) })
+        .await
+        .unwrap_or_else(|_| Arc::new(collect_paths()))
+}
+
+async fn running_process_names_cached(ctx: &ProviderContext) -> Arc<Vec<String>> {
+    ctx.memo
+        .get_or_try_init("provider:brew-cask:running_processes", || async {
+            Ok(platform::running_process_names())
+        })
+        .await
+        .unwrap_or_else(|_| Arc::new(platform::running_process_names()))
+}
+
+async fn app_is_open(ctx: &ProviderContext, apps: &[PathBuf], processes: &[String]) -> bool {
+    if !apps.is_empty() {
+        let running = running_app_paths_cached(ctx).await;
+        if running.iter().any(|canonical| {
+            apps.iter().any(|app| canonical == app || canonical.starts_with(app))
+        }) {
+            return true;
+        }
     }
-    !processes.is_empty() && platform::running_process_names().iter().any(|running| {
-        processes.iter().any(|name| running.eq_ignore_ascii_case(name))
-    })
+    if !processes.is_empty() {
+        let running = running_process_names_cached(ctx).await;
+        if running.iter().any(|running| {
+            processes.iter().any(|name| running.eq_ignore_ascii_case(name))
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 fn cask_needs_admin(spec: &str, installed: Option<&Package>, entry: Option<&ApiPackage>) -> bool {

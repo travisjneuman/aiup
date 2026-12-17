@@ -33,7 +33,7 @@ const HINTS: &[&str] = &[
 fn url_userinfo_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\b([A-Za-z][A-Za-z0-9+.-]{0,31}://)[^\s/?#@]+@")
+        Regex::new(r#"\b([A-Za-z][A-Za-z0-9+.-]{0,31}://)[^\s/?#"'<>]+@"#)
             .expect("valid url userinfo regex")
     })
 }
@@ -41,8 +41,10 @@ fn url_userinfo_re() -> &'static Regex {
 fn authorization_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(authorization["']?\s*[:=]\s*)\S[^\r\n]*"#)
-            .expect("valid authorization regex")
+        Regex::new(
+            r#"(?i)\b(authorization["']?\s*[:=]\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|(\S[^\r\n]*))"#,
+        )
+        .expect("valid authorization regex")
     })
 }
 
@@ -116,16 +118,52 @@ fn redact_tokens(input: &str) -> String {
     out
 }
 
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let Some(&first) = needle_lower.first() else {
+        return true;
+    };
+    let len = needle_lower.len();
+    if haystack.len() < len {
+        return false;
+    }
+    let last = haystack.len() - len;
+    let first_upper = first.to_ascii_uppercase();
+    for i in 0..=last {
+        let b = haystack[i];
+        if (b == first || b == first_upper)
+            && haystack[i..i + len].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_secret_hint(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    HINTS
+        .iter()
+        .any(|hint| contains_ascii_ci(bytes, hint.as_bytes()))
+}
+
 /// Replaces URL credentials, Authorization headers, key-value secrets, and common
 /// API/provider tokens with `***`.
 pub fn redact_secrets(input: &str) -> String {
-    let lowered = input.to_ascii_lowercase();
-    if !HINTS.iter().any(|hint| lowered.contains(hint)) {
+    if !has_secret_hint(input) {
         return input.to_string();
     }
 
     let step1 = url_userinfo_re().replace_all(input, "${1}***@");
-    let step2 = authorization_re().replace_all(&step1, "${1}***");
+    let step2 = authorization_re().replace_all(&step1, |caps: &Captures<'_>| {
+        let prefix = caps.get(1).map_or("", |m| m.as_str());
+        if caps.get(2).is_some() {
+            format!("{prefix}\"{MASK}\"")
+        } else if caps.get(3).is_some() {
+            format!("{prefix}'{MASK}'")
+        } else {
+            format!("{prefix}{MASK}")
+        }
+    });
     let step3 = kv_secret_re().replace_all(&step2, |caps: &Captures<'_>| {
         let prefix = caps.get(1).map_or("", |m| m.as_str());
         if caps.get(2).is_some() {
@@ -151,9 +189,27 @@ fn is_forbidden_bidi_or_bom(ch: char) -> bool {
     )
 }
 
+fn needs_terminal_sanitization(input: &str) -> bool {
+    if input.is_ascii() {
+        return input
+            .bytes()
+            .any(|b| (b < 0x20 && b != b'\n' && b != b'\t') || b == 0x7F);
+    }
+    input.chars().any(|ch| {
+        if ch == '\n' || ch == '\t' {
+            return false;
+        }
+        let code = ch as u32;
+        code <= 0x1F || code == 0x7F || (0x80..=0x9F).contains(&code) || is_forbidden_bidi_or_bom(ch)
+    })
+}
+
 /// Strips ANSI CSI/OSC/DCS/APC/SOS/PM escape sequences, C0/C1 controls (keeping `\n` and `\t`),
 /// and Unicode bidi/override/BOM characters.
 pub fn sanitize_terminal_text(input: &str) -> String {
+    if !needs_terminal_sanitization(input) {
+        return input.to_string();
+    }
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
 
@@ -238,7 +294,11 @@ fn consume_string_terminated<I: Iterator<Item = char>>(
     chars: &mut std::iter::Peekable<I>,
     allow_bel: bool,
 ) {
-    while let Some(c) = chars.next() {
+    while let Some(c) = chars.peek().copied() {
+        if c == '\n' {
+            break;
+        }
+        chars.next();
         if (allow_bel && c == '\x07') || c == '\u{009C}' {
             break;
         }
@@ -251,6 +311,9 @@ fn consume_string_terminated<I: Iterator<Item = char>>(
 
 /// Sanitizes terminal escape/control sequences first, then redacts secrets.
 pub fn sanitize_and_redact(input: &str) -> String {
+    if !needs_terminal_sanitization(input) {
+        return redact_secrets(input);
+    }
     let clean = sanitize_terminal_text(input);
     redact_secrets(&clean)
 }

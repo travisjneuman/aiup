@@ -1,53 +1,47 @@
 # Contributing to aiup
 
-aiup accepts focused fixes, documentation improvements, and evidence-backed catalog/tool requests for the current macOS implementation and for the new Linux and Windows runtime in `runtime/` (new; so far run on Arch Linux, Windows 11 and Windows Server 2022). Tagged releases, packaged installers, CI architecture, and broad redesigns need separate project decisions before implementation.
+aiup accepts focused fixes, documentation improvements, and evidence-backed catalog/tool requests for the native Rust CLI and TUI across macOS, Linux, and Windows. Broad redesigns, new hosted services, and CI changes need a separate project decision before implementation.
 
 ## Before opening a pull request
 
 1. Open or reference an issue when the change alters catalog lifecycle behavior, adds a tool, or changes an installer/remover contract.
-2. Keep `macos/catalog/manifest.tsv` as the source of truth for catalog presentation, lifecycle, and macOS package targets. Keep tool-specific macOS execution adapters in `macos/aiup`. Linux and Windows install targets go in `catalog/platforms.tsv`, and aliases, command names and data paths in `catalog/tool-meta.tsv`. [docs/cross-platform-design.md](docs/cross-platform-design.md) is the build contract for `runtime/`.
-3. Treat unknown local detections as detected-only until an update/removal contract is reviewed.
-4. Never add telemetry, upload local inventory, pass Homebrew `--zap`, or promise universal settings preservation. On macOS, never invoke `sudo` directly. On Linux, use sudo only for the system package managers and let sudo ask for the password itself. On Windows, never elevate silently.
-5. Preserve exact-path, preview-first, confirmation-gated, Trash-recoverable behavior for app-bundle cleanup.
-6. Do not silently add or trust a new Homebrew tap. An already installed tap represents prior user approval; a missing required tap must prompt before addition.
+2. Keep the native Rust implementation in `src/` (embedded catalog build logic lives in `build.rs`). Keep `macos/catalog/manifest.tsv` as the source of truth for catalog categories, entries, lifecycle, and macOS targets; `catalog/platforms.tsv` for Linux and Windows targets; and `catalog/tool-meta.tsv` for aliases, command names, and metadata.
+3. Treat unknown local detections as detected-only until an update and removal contract is reviewed.
+4. Never add telemetry, upload local inventory, pass Homebrew `--zap`, delete files in `~/Library`, or promise universal settings preservation. On macOS and Linux, interactive runs may request `sudo` up front when privileged system updates are needed (`--no-sudo` skips them, and non-interactive/remote runs use `sudo -n`). On Windows, never elevate silently.
+5. Keep macOS app cleanup strictly bounded: `aiup cleanup homebrew` is bulk preview only, applying cleanup is single `bc:<name> --apply` only, and `~/Library` is never deleted.
 
-## Refresh facts and review the change
+## Refresh public catalog facts and review the change
 
-For a catalog source change, perform the real text refresh and review its diff:
+When catalog source files change, run the native sync command once from the repository root after edits finish and review its diff:
 
 ```bash
-scripts/sync-public-docs --skip-media
+aiup catalog --sync-docs
 git diff
 ```
 
-This writes public outputs. It is not a check, test, or dry run. Report what
-actually ran and keep evidence separate from source-review conclusions.
+This updates `docs/catalog.md`, `site/catalog.json`, and the `Catalog tools` metric in `showcase.json` from the local catalog source. Include the updated files in the same commit as the catalog edit. Do not hand-copy counts or run a second export just to re-check it. See [public catalog facts](docs/public-catalog-facts.md).
 
-When catalog producer inputs change, run `scripts/sync-public-docs --skip-media` once after edits finish and include its generated outputs, especially `showcase.json`, in the same commit. Review the diff instead of running another export just to check it. The default invocation also copies accepted canonical media; neither invocation generates media. Count-bearing social images need a separately authorized media task. See [public catalog facts](docs/public-catalog-facts.md). The project validates changes by review. Please describe what you reviewed in your pull request.
+The project validates changes by review. Describe what you changed and reviewed in your pull request, and keep source review separate from runtime evidence.
 
 ## Pull requests
 
-Keep the diff scoped and explain behavior, safety boundaries, validation, and any known limitations. Do not include personal paths, machine names, credentials, private logs, local inventory, or unrelated formatting changes.
+Keep the diff scoped and explain behavior, safety boundaries, and any known limitations. Do not include personal paths, machine names, credentials, private logs, local inventory, or unrelated formatting changes.
 
 For a bug, use the [bug report form](https://github.com/travisjneuman/aiup/issues/new?template=bug.yml). For a catalog candidate, use the [catalog/tool request form](https://github.com/travisjneuman/aiup/issues/new?template=catalog-tool.yml). Security vulnerabilities follow [`SECURITY.md`](SECURITY.md), not public issues.
 
 ## Catalog admission and coverage quality
 
-Before adding a managed tool, supply its official source, plain-language purpose, most appropriate category, supported OS/architecture, and installation owner. Review detection, version evidence, update, removal, app-close behavior and dependencies together. Detection alone is not an updater contract. Mark unsupported operations as manual or unavailable; never imply full lifecycle support from a name match. Avoid duplicate aliases for the same installation and distinguish project packages from global tools. Keep runtime/manifest versions paired and regenerate public catalog files with `scripts/sync-public-docs`. Add a focused check only when a concrete adapter issue warrants one.
+Before adding a managed tool, supply its official source, plain-language purpose, category, supported OS/architecture, and installation owner. Review detection, version evidence, update, removal, app-close behavior, and dependencies together. Detection alone is not an updater contract. Mark unsupported operations as manual or unavailable; never imply full lifecycle support from a name match. Avoid duplicate aliases for the same installation and distinguish project packages from global tools. Regenerate public catalog files once with `aiup catalog --sync-docs`.
 
-The catalog carries only maintained software. Remove an entry when its project is archived, declared unmaintained or end of life, or has shipped no release and no code change for more than a year; name a maintained successor when one exists. Prefer the channel that publishes new releases first when it is also official (for example a vendor's npm package over a Homebrew repackaging that trails it), and record the channel's live release source in `live_source_spec` when the tool does not install through Homebrew.
+The catalog carries only maintained software. Remove an entry when its project is archived, declared unmaintained or end of life, or has shipped no release and no code change for more than a year; name a maintained successor when one exists. Prefer the official channel that publishes new releases first when multiple official packages exist.
 
-Application cleanup must preserve ambiguous metadata, moved app identities and partially present multi-app installations. Keep destructive app-data purge separate from finishing an already-removed app's Homebrew uninstall. Ownership observations are local evidence, not permission to migrate or remove installations.
+Never add Playwright, `playwright-core`, Puppeteer, Selenium, or any tool whose install pulls them in. See [catalog research](docs/catalog-research.md).
 
 ## Releases (maintainers)
 
-Public launchers run only the commit named in `macos/release`, so pushing to `main` does not ship anything by itself. To release:
+Native binaries ship through GitHub Releases, signed with the maintainer's local Ed25519 key.
 
-1. Run `scripts/bump-version YYYY.MM.DD-NN`. It sets the four versions that must agree: `AIUP_VERSION` in `macos/aiup`, the `# aiup-runtime-version:` lines in `macos/catalog/manifest.tsv` and `catalog/platforms.tsv`, and `runtime/aiup/version.py`. Never edit them by hand.
-2. Move CHANGELOG Unreleased under the new version, and update `docs/status.md`.
-3. Run `scripts/stamp-runtime` to rewrite `runtime/FILES`, the file list the Linux and Windows launchers check. Never edit it by hand.
-4. Commit and push.
-5. Run `scripts/publish-release`. It reads the pushed `origin/main`, not the working tree. It stops if the versions disagree, if `runtime/FILES` names another version, if a listed file is missing or has the wrong size or SHA-256, or if a `.py` file under `runtime/aiup/` is not listed. Otherwise it writes `<version> <commit>` to `macos/release`.
-6. Commit and push `macos/release`. Launchers on all three systems pick it up within the raw CDN's five-minute cache.
-
-To roll back, point `macos/release` at an earlier release commit and push.
+1. Run `scripts/bump-version YYYY.MM.DD-NN`. It updates `# aiup-runtime-version:` in `macos/catalog/manifest.tsv` and `catalog/platforms.tsv`. `build.rs` verifies that both agree and embeds the version into the binary at compile time.
+2. Move `CHANGELOG.md` Unreleased entries under the new version, and update `docs/status.md` if product scope changed.
+3. Commit and push.
+4. Run `scripts/release-v2 --publish` to build stripped multi-architecture binaries locally (plus an optional configured Windows build host), write `release-v2.json` and `SHA256SUMS`, sign `SHA256SUMS.sig` with Ed25519, and publish the GitHub Release (`vYYYY.MM.DD-NN`).

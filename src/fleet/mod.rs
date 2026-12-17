@@ -9,9 +9,12 @@ pub use runner::*;
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use crate::config::Config;
 use crate::error::{AiupError, Result};
@@ -21,6 +24,7 @@ use crate::platform::{self, proc::run_read};
 
 const MAX_HOSTS: usize = 64;
 const MAX_HOST_FILE: u64 = 64 * 1024;
+const SSH_RESOLVE_CONCURRENCY: usize = 8;
 
 #[derive(Debug, Clone, Default)]
 pub struct FleetOptions {
@@ -206,12 +210,20 @@ fn node_names(node: &Value) -> impl Iterator<Item = &str> {
 
 pub async fn discover_tailscale_hosts(all_owners: bool) -> Result<Vec<String>> {
     let status = tailscale_status().await?;
-    let this = &status["Self"];
-    let own_user = this.get("UserID").filter(|id| !id.is_null() && id.as_u64() != Some(0));
-    let mut local_names = LocalNames::default();
-    for name in node_names(this) {
-        local_names.insert(name);
+    if let Some(state) = status["BackendState"].as_str() {
+        if !state.eq_ignore_ascii_case("running") {
+            return Err(AiupError::Other(format!("Tailscale is not running ({state})")));
+        }
     }
+    let this = &status["Self"];
+    let own_user = this.get("UserID").filter(|id| {
+        !id.is_null()
+            && id.as_u64() != Some(0)
+            && id.as_i64() != Some(0)
+            && id.as_str() != Some("")
+    });
+    let hostname = local_hostname().await;
+    let local_names = build_local_names(&hostname, Some(&status));
     let mut hosts = Vec::new();
     if let Some(peers) = status["Peer"].as_object() {
         for peer in peers.values() {
@@ -273,11 +285,63 @@ pub(super) struct FleetTarget {
 }
 
 fn selected(names: &[&str], only: &[String], exclude: &[String]) -> bool {
+    let normalize = |patterns: &[String]| -> Vec<String> {
+        patterns.iter()
+            .map(|pattern| pattern.trim().to_ascii_lowercase())
+            .filter(|pattern| !pattern.is_empty())
+            .collect()
+    };
+    let only = normalize(only);
+    let exclude = normalize(exclude);
     let any = |patterns: &[String]| patterns.iter().any(|pattern| {
-        let pattern = pattern.to_ascii_lowercase();
-        names.iter().any(|name| name.to_ascii_lowercase().contains(&pattern))
+        names.iter().any(|name| name.to_ascii_lowercase().contains(pattern))
     });
-    (only.is_empty() || any(only)) && !any(exclude)
+    (only.is_empty() || any(&only)) && !any(&exclude)
+}
+
+async fn local_hostname() -> String {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: `buf` is valid writable memory of length `buf.len()`.
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) } == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let name = String::from_utf8_lossy(&buf[..end]).trim().to_owned();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+        std::env::var("HOSTNAME")
+            .ok()
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_default()
+    }
+    #[cfg(not(unix))]
+    {
+        run_read("hostname", &[], 5, 1024)
+            .await
+            .ok()
+            .filter(|value| value.exit_code == 0)
+            .map(|value| value.stdout.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .or_else(|| std::env::var("COMPUTERNAME").ok())
+            .unwrap_or_default()
+    }
+}
+
+fn build_local_names(hostname: &str, tailnet: Option<&Value>) -> LocalNames {
+    let mut local = LocalNames::default();
+    local.insert(hostname);
+    if let Some(status) = tailnet {
+        for name in node_names(&status["Self"]) {
+            local.insert(name);
+        }
+        if let Some(ips) = status["Self"]["TailscaleIPs"].as_array() {
+            local.full.extend(ips.iter().filter_map(Value::as_str).map(str::to_ascii_lowercase));
+        }
+    }
+    local
 }
 
 async fn ssh_hostname(host: &str) -> Option<String> {
@@ -289,35 +353,84 @@ async fn ssh_hostname(host: &str) -> Option<String> {
         .map(str::trim).map(str::to_owned)
 }
 
+async fn resolve_ssh_hostnames(entries: &[String], local: &LocalNames) -> Vec<Option<String>> {
+    let mut resolved = vec![None; entries.len()];
+    let semaphore = Arc::new(Semaphore::new(SSH_RESOLVE_CONCURRENCY));
+    let mut jobs = JoinSet::new();
+    for (index, host) in entries.iter().enumerate() {
+        let destination = host.rsplit('@').next().unwrap_or(host);
+        if local.matches(destination) {
+            continue;
+        }
+        let host = host.clone();
+        let semaphore = Arc::clone(&semaphore);
+        jobs.spawn(async move {
+            let _permit = semaphore.acquire_owned().await.ok();
+            (index, ssh_hostname(&host).await)
+        });
+    }
+    while let Some(joined) = jobs.join_next().await {
+        if let Ok((index, name)) = joined {
+            resolved[index] = name;
+        }
+    }
+    resolved
+}
+
+pub(super) async fn resolve_local_hosts(
+    cfg: &Config, paths: &Paths, host: &str,
+) -> Result<Vec<String>> {
+    let entries = list_hosts(cfg, paths)?;
+    let (hostname, tailnet) = tokio::join!(
+        local_hostname(),
+        async { tailscale_status().await.ok() },
+    );
+    let local = build_local_names(&hostname, tailnet.as_ref());
+    let resolved_entries = resolve_ssh_hostnames(&entries, &local).await;
+    let mut local_labels = Vec::new();
+    for (entry_host, resolved) in entries.into_iter().zip(resolved_entries) {
+        let destination = entry_host.rsplit('@').next().unwrap_or(&entry_host);
+        if local.matches(destination) || resolved.as_deref().is_some_and(|name| local.matches(name)) {
+            local_labels.push(entry_host);
+        }
+    }
+    let default_label = short_name(&hostname).to_ascii_lowercase();
+    let default_label = if valid_host(&default_label) { default_label.as_str() } else { "localhost" };
+
+    let destination = host.rsplit('@').next().unwrap_or(host);
+    let exact_match = local.matches(destination)
+        || default_label.eq_ignore_ascii_case(host)
+        || local_labels.iter().any(|label| {
+            label.eq_ignore_ascii_case(host)
+                || label.rsplit('@').next().is_some_and(|dest| dest.eq_ignore_ascii_case(destination))
+        })
+        || ssh_hostname(host).await.as_deref().is_some_and(|name| local.matches(name));
+
+    if !exact_match {
+        return Ok(Vec::new());
+    }
+    let mut candidates = local_labels;
+    if !candidates.iter().any(|label| label.eq_ignore_ascii_case(default_label)) {
+        candidates.push(default_label.to_owned());
+    }
+    Ok(candidates)
+}
+
 pub(super) async fn targets(
     cfg: &Config, paths: &Paths, only: &[String], exclude: &[String],
 ) -> Result<Vec<FleetTarget>> {
     let entries = list_hosts(cfg, paths)?;
     let (hostname, tailnet) = tokio::join!(
-        run_read("hostname", &[], 5, 1024),
+        local_hostname(),
         async { if entries.is_empty() { None } else { tailscale_status().await.ok() } },
     );
-    let hostname = hostname.ok().filter(|value| value.exit_code == 0)
-        .map(|value| value.stdout.trim().to_owned())
-        .filter(|name| !name.is_empty())
-        .or_else(|| std::env::var("COMPUTERNAME").ok())
-        .unwrap_or_default();
-    let mut local = LocalNames::default();
-    local.insert(&hostname);
-    if let Some(status) = tailnet {
-        for name in node_names(&status["Self"]) {
-            local.insert(name);
-        }
-        if let Some(ips) = status["Self"]["TailscaleIPs"].as_array() {
-            local.full.extend(ips.iter().filter_map(Value::as_str).map(str::to_ascii_lowercase));
-        }
-    }
+    let local = build_local_names(&hostname, tailnet.as_ref());
+    let resolved_entries = resolve_ssh_hostnames(&entries, &local).await;
 
     let mut local_labels = Vec::new();
     let mut remote = Vec::new();
-    for host in entries {
+    for (host, resolved) in entries.into_iter().zip(resolved_entries) {
         let destination = host.rsplit('@').next().unwrap_or(&host);
-        let resolved = if local.matches(destination) { None } else { ssh_hostname(&host).await };
         if local.matches(destination) || resolved.as_deref().is_some_and(|name| local.matches(name)) {
             local_labels.push(host);
         } else if selected(&[&host, destination], only, exclude) {

@@ -1,19 +1,25 @@
 # aiup
 
-> A local-first macOS terminal catalog for reviewed AI and developer tools.
+> Local-first native Rust CLI and terminal catalog for managing AI and developer tools on macOS, Linux, and Windows.
 
-aiup scans local tool state, updates installed managed tools, and provides an fzf interface for deliberate install, remove, adoption, documentation, and catalog actions. Version 2026.11.28-05 contains 294 reviewed entries. macOS 14+, Bash 3+, Python 3, and curl are required; fzf is required infrastructure managed through Homebrew.
+aiup is a single native Rust binary with a built-in Ratatui and nucleo-matcher terminal catalog. It updates supported system packages and installed tools on one computer or across a fleet over SSH, previews updates with `aiup check` and `aiup plan`, checks PATH and setup health with `aiup doctor`, and updates itself with Ed25519-signed releases via `aiup self-update`. No Bash runtime, Python, or `fzf` is needed to run aiup.
 
-Local inventory is never uploaded. A normal run checks a small release pointer on GitHub, downloads the runtime and matching catalog only when a new release is published, and runs the last validated release when offline. Selected maintenance actions may contact GitHub, Homebrew, npm, uv, or the applicable vendor. On macOS, aiup does not invoke sudo itself, although upstream installers may request administrator authentication.
+Local inventory is never uploaded, and aiup runs no background daemon or telemetry. Normal runs do not fetch self-updates automatically; `aiup self-update` verifies the Ed25519 signature on `SHA256SUMS` and the SHA-256 digest of the matching release archive from GitHub Releases before replacing the binary. Update checks and package operations contact the relevant platform package managers, registries, or vendor endpoints.
 
-A Python version for Linux and Windows is new, and so far it has run on Arch Linux, Windows 11 and Windows Server 2022. It follows the same release pointer. On Linux it uses sudo only for the system package managers, and sudo asks for the password itself. On Windows it never elevates silently. There is no tagged 1.0 release or packaged installer.
+Interactive macOS and Linux runs can request `sudo` up front when privileged system steps are needed (`--no-sudo` skips them, and remote fleet runs use `sudo -n`). Windows runs never elevate silently. On macOS, `aiup cleanup homebrew` previews missing Homebrew casks, applying cleanup is limited to a single `bc:<name> --apply`, and aiup never passes `--zap` or deletes files in `~/Library`.
+
+For the current catalog entries, platform targets, and release versions, read `catalog.json`, `docs/catalog.md`, and GitHub Releases.
 
 - Site: https://aiup.neuman.dev/
+- Machine-readable catalog: https://aiup.neuman.dev/catalog.json
 - Source: https://github.com/travisjneuman/aiup
+- Releases: https://github.com/travisjneuman/aiup/releases
 - Install: https://github.com/travisjneuman/aiup/blob/main/docs/install.md
 - Linux install: https://github.com/travisjneuman/aiup/blob/main/linux/README.md
 - Windows install: https://github.com/travisjneuman/aiup/blob/main/windows/README.md
 - Catalog: https://github.com/travisjneuman/aiup/blob/main/docs/catalog.md
+- Fleet: https://github.com/travisjneuman/aiup/blob/main/docs/fleet.md
 - Status: https://github.com/travisjneuman/aiup/blob/main/docs/status.md
 - Privacy: https://github.com/travisjneuman/aiup/blob/main/docs/privacy.md
+- Security: https://github.com/travisjneuman/aiup/blob/main/SECURITY.md
 - License: MIT

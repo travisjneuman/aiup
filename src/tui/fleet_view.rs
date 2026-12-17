@@ -7,20 +7,34 @@ use std::time::Instant;
 use crossterm::event::{Event, KeyCode};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Line;
-use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::Frame;
 use tokio::sync::watch;
 
 use crate::error::Result;
 use crate::fleet::{FleetHostPhase, FleetHostState};
 
-use super::{TerminalGuard, next_event, progress_bar};
+use super::{
+    ACTIVE_POLL, IDLE_POLL, TerminalGuard, fg_style, muted_style, next_event, panel_block,
+    progress_bar, wrapped_line_count, wrapped_str_lines,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DashboardExit {
     Complete,
     Quit,
+}
+
+#[derive(Default)]
+struct LogViewState {
+    open: bool,
+    can_open: bool,
+    /// `None` pins the log drawer to the latest line (follow mode).
+    /// `Some(top)` pins the drawer to visual line `top` from the start.
+    top: Option<usize>,
+    max_scroll: usize,
+    inner_width: u16,
 }
 
 pub fn watch(
@@ -29,27 +43,55 @@ pub fn watch(
     ascii: bool,
     interrupted: &AtomicBool,
 ) -> Result<DashboardExit> {
-    let mut terminal = TerminalGuard::enter()?;
     let mut hosts = receiver.borrow_and_update().clone();
+    if !hosts.is_empty() && hosts.iter().all(|host| terminal_phase(host.phase)) {
+        return Ok(DashboardExit::Complete);
+    }
+
+    let mut terminal = TerminalGuard::enter()?;
     let mut selected = TableState::default();
     selected.select((!hosts.is_empty()).then_some(0));
-    let mut tail = false;
-    let mut scroll = 0usize;
+    let mut log = LogViewState::default();
     let started = Instant::now();
     let mut elapsed = BTreeMap::new();
     update_clocks(&mut elapsed, &hosts, started);
-    let mut spinner = 0;
+    let mut spinner = 0usize;
+    let mut last_sec = 0u64;
     let mut dirty = true;
+
     loop {
         let closed = match receiver.has_changed() {
             Ok(false) => false,
             change => {
-                let host = selected.selected().and_then(|index| hosts.get(index))
+                let selected_host = selected
+                    .selected()
+                    .and_then(|index| hosts.get(index))
                     .map(|host| host.host.clone());
+                let old_lines = selected_host
+                    .as_deref()
+                    .and_then(|name| hosts.iter().find(|item| item.host == name))
+                    .map(|item| item.log_lines.clone());
                 hosts = receiver.borrow_and_update().clone();
-                selected.select(host.as_deref()
-                    .and_then(|name| hosts.iter().position(|item| item.host == name))
-                    .or_else(|| (!hosts.is_empty()).then_some(0)));
+                selected.select(
+                    selected_host
+                        .as_deref()
+                        .and_then(|name| hosts.iter().position(|item| item.host == name))
+                        .or_else(|| (!hosts.is_empty()).then_some(0)),
+                );
+                if log.open {
+                    if let (Some(top), Some(old), Some(name)) =
+                        (log.top, old_lines.as_deref(), selected_host.as_deref())
+                    {
+                        if let Some(updated) = hosts.iter().find(|item| item.host == name) {
+                            log.top = Some(adjust_log_top(
+                                top,
+                                old,
+                                &updated.log_lines,
+                                log.inner_width,
+                            ));
+                        }
+                    }
+                }
                 update_clocks(&mut elapsed, &hosts, Instant::now());
                 dirty = true;
                 change.is_err()
@@ -59,35 +101,141 @@ pub fn watch(
             return Ok(DashboardExit::Complete);
         }
 
-        let tick = (started.elapsed().as_millis() / 90) as usize;
-        if dirty || tick != spinner {
+        let has_running = hosts
+            .iter()
+            .any(|host| host.phase == FleetHostPhase::Running);
+        let has_active = hosts.iter().any(|host| !terminal_phase(host.phase));
+        let now_elapsed = started.elapsed();
+        let tick = (now_elapsed.as_millis() / 90) as usize;
+        let sec = now_elapsed.as_secs();
+        let animate = (has_running && tick != spinner) || (has_active && sec != last_sec);
+
+        if dirty || animate {
             spinner = tick;
+            last_sec = sec;
             terminal.draw(|frame| {
-                draw(frame, &hosts, &mut selected, tail, &mut scroll, spinner,
-                    &elapsed, color, ascii);
+                draw(
+                    frame,
+                    &hosts,
+                    &mut selected,
+                    &mut log,
+                    spinner,
+                    &elapsed,
+                    color,
+                    ascii,
+                );
             })?;
             dirty = false;
         }
 
-        match next_event(interrupted)? {
+        let timeout = if has_running { ACTIVE_POLL } else { IDLE_POLL };
+        match next_event(interrupted, timeout)? {
             Some(Event::Key(key)) => {
                 let current = selected.selected();
                 match key.code {
                     KeyCode::Char('q' | 'Q') => return Ok(DashboardExit::Quit),
-                    KeyCode::Esc if tail => { tail = false; scroll = 0; }
+                    KeyCode::Esc if log.open => {
+                        log.open = false;
+                        log.top = None;
+                        dirty = true;
+                    }
                     KeyCode::Esc => return Ok(DashboardExit::Quit),
-                    KeyCode::Enter if current.is_some() => { tail = !tail; scroll = 0; }
-                    KeyCode::Up if tail => scroll = scroll.saturating_add(1),
-                    KeyCode::Down if tail => scroll = scroll.saturating_sub(1),
-                    KeyCode::PageUp if tail => scroll = scroll.saturating_add(10),
-                    KeyCode::PageDown if tail => scroll = scroll.saturating_sub(10),
-                    KeyCode::Home if tail => scroll = usize::MAX,
-                    KeyCode::End if tail => scroll = 0,
-                    KeyCode::Up => selected.select(current.map(|i| i.saturating_sub(1))),
-                    KeyCode::Down => selected.select(current.map(|i| (i + 1).min(hosts.len() - 1))),
+                    KeyCode::Enter if current.is_some() && log.can_open => {
+                        log.open = !log.open;
+                        log.top = None;
+                        dirty = true;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') if log.open => {
+                        if log.max_scroll > 0 {
+                            let next = match log.top {
+                                None => log.max_scroll.saturating_sub(1),
+                                Some(top) => top.saturating_sub(1),
+                            };
+                            if log.top != Some(next) {
+                                log.top = Some(next);
+                                dirty = true;
+                            }
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if log.open => {
+                        if let Some(top) = log.top {
+                            let next = top.saturating_add(1);
+                            log.top = if next >= log.max_scroll {
+                                None
+                            } else {
+                                Some(next)
+                            };
+                            dirty = true;
+                        }
+                    }
+                    KeyCode::PageUp if log.open => {
+                        if log.max_scroll > 0 {
+                            let next = match log.top {
+                                None => log.max_scroll.saturating_sub(10),
+                                Some(top) => top.saturating_sub(10),
+                            };
+                            if log.top != Some(next) {
+                                log.top = Some(next);
+                                dirty = true;
+                            }
+                        }
+                    }
+                    KeyCode::PageDown if log.open => {
+                        if let Some(top) = log.top {
+                            let next = top.saturating_add(10);
+                            log.top = if next >= log.max_scroll {
+                                None
+                            } else {
+                                Some(next)
+                            };
+                            dirty = true;
+                        }
+                    }
+                    KeyCode::Home | KeyCode::Char('g') if log.open => {
+                        if log.max_scroll > 0 && log.top != Some(0) {
+                            log.top = Some(0);
+                            dirty = true;
+                        }
+                    }
+                    KeyCode::End | KeyCode::Char('G') if log.open => {
+                        if log.top.is_some() {
+                            log.top = None;
+                            dirty = true;
+                        }
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if let Some(index) = current {
+                            let next = index.saturating_sub(1);
+                            if next != index {
+                                selected.select(Some(next));
+                                dirty = true;
+                            }
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if let Some(index) = current {
+                            let next = (index + 1).min(hosts.len().saturating_sub(1));
+                            if next != index {
+                                selected.select(Some(next));
+                                dirty = true;
+                            }
+                        }
+                    }
+                    KeyCode::Home | KeyCode::Char('g') => {
+                        if !hosts.is_empty() && current != Some(0) {
+                            selected.select(Some(0));
+                            dirty = true;
+                        }
+                    }
+                    KeyCode::End | KeyCode::Char('G') => {
+                        let last = hosts.len().saturating_sub(1);
+                        if !hosts.is_empty() && current != Some(last) {
+                            selected.select(Some(last));
+                            dirty = true;
+                        }
+                    }
                     _ => (),
                 }
-                dirty = true;
             }
             Some(Event::Resize(..)) => dirty = true,
             _ => (),
@@ -95,9 +243,30 @@ pub fn watch(
     }
 }
 
-fn update_clocks(clocks: &mut BTreeMap<String, (u64, Instant)>, hosts: &[FleetHostState], now: Instant) {
+fn adjust_log_top(top: usize, old_lines: &[String], new_lines: &[String], inner_width: u16) -> usize {
+    if old_lines.is_empty() || new_lines.starts_with(old_lines) {
+        return top;
+    }
+    let dropped_count = (1..=old_lines.len())
+        .find(|&offset| new_lines.starts_with(&old_lines[offset..]))
+        .unwrap_or(old_lines.len());
+    let max_width = usize::from(inner_width);
+    let dropped_visual: usize = old_lines[..dropped_count]
+        .iter()
+        .map(|line| wrapped_str_lines(line, max_width))
+        .sum();
+    top.saturating_sub(dropped_visual)
+}
+
+fn update_clocks(
+    clocks: &mut BTreeMap<String, (u64, Instant)>,
+    hosts: &[FleetHostState],
+    now: Instant,
+) {
     for host in hosts {
-        let clock = clocks.entry(host.host.clone()).or_insert((host.elapsed_secs, now));
+        let clock = clocks
+            .entry(host.host.clone())
+            .or_insert((host.elapsed_secs, now));
         if clock.0 != host.elapsed_secs {
             *clock = (host.elapsed_secs, now);
         }
@@ -105,25 +274,121 @@ fn update_clocks(clocks: &mut BTreeMap<String, (u64, Instant)>, hosts: &[FleetHo
 }
 
 fn terminal_phase(phase: FleetHostPhase) -> bool {
-    matches!(phase, FleetHostPhase::Done | FleetHostPhase::Failed
-        | FleetHostPhase::CouldNotConnect | FleetHostPhase::DisconnectedActive)
+    matches!(
+        phase,
+        FleetHostPhase::Done
+            | FleetHostPhase::Failed
+            | FleetHostPhase::CouldNotConnect
+            | FleetHostPhase::DisconnectedActive
+    )
 }
 
-fn phase_label(phase: FleetHostPhase, spinner: usize, ascii: bool) -> (&'static str, Color) {
-    let unicode = ["⠋ Running", "⠙ Running", "⠹ Running", "⠸ Running", "⠼ Running",
-        "⠴ Running", "⠦ Running", "⠧ Running", "⠇ Running", "⠏ Running"];
-    let text = ["| Running", "/ Running", "- Running", "\\ Running"];
+fn phase_label(
+    phase: FleetHostPhase,
+    spinner: usize,
+    ascii: bool,
+    compact: bool,
+) -> (&'static str, Color, bool) {
+    const UNICODE_RUN: [&str; 10] = [
+        "⠋ Running",
+        "⠙ Running",
+        "⠹ Running",
+        "⠸ Running",
+        "⠼ Running",
+        "⠴ Running",
+        "⠦ Running",
+        "⠧ Running",
+        "⠇ Running",
+        "⠏ Running",
+    ];
+    const UNICODE_RUN_SHORT: [&str; 10] = [
+        "⠋ Run", "⠙ Run", "⠹ Run", "⠸ Run", "⠼ Run", "⠴ Run", "⠦ Run", "⠧ Run", "⠇ Run", "⠏ Run",
+    ];
+    const ASCII_RUN: [&str; 4] = ["| Running", "/ Running", "- Running", "\\ Running"];
+    const ASCII_RUN_SHORT: [&str; 4] = ["| Run", "/ Run", "- Run", "\\ Run"];
+
     match phase {
-        FleetHostPhase::Connecting => ("Connecting", Color::Cyan),
-        FleetHostPhase::Running => {
-            let frames: &[_] = if ascii { &text } else { &unicode };
-            (frames[spinner % frames.len()], Color::Blue)
+        FleetHostPhase::Connecting => {
+            let label = match (ascii, compact) {
+                (false, false) => "… Connecting",
+                (true, false) => ".. Connecting",
+                (false, true) => "… Conn",
+                (true, true) => ".. Conn",
+            };
+            (label, Color::Cyan, false)
         }
-        FleetHostPhase::Reconnecting => ("Reconnecting", Color::Yellow),
-        FleetHostPhase::Done => ("Done", Color::Green),
-        FleetHostPhase::Failed => ("Failed", Color::Red),
-        FleetHostPhase::CouldNotConnect => ("Could not connect", Color::Red),
-        FleetHostPhase::DisconnectedActive => ("Disconnected", Color::Indexed(214)),
+        FleetHostPhase::Running => {
+            let frames: &[&str] = match (ascii, compact) {
+                (false, false) => &UNICODE_RUN,
+                (false, true) => &UNICODE_RUN_SHORT,
+                (true, false) => &ASCII_RUN,
+                (true, true) => &ASCII_RUN_SHORT,
+            };
+            (frames[spinner % frames.len()], Color::Cyan, true)
+        }
+        FleetHostPhase::Reconnecting => {
+            let label = match (ascii, compact) {
+                (false, false) => "↻ Reconnecting",
+                (true, false) => "~ Reconnecting",
+                (false, true) => "↻ Reconn",
+                (true, true) => "~ Reconn",
+            };
+            (label, Color::Yellow, false)
+        }
+        FleetHostPhase::Done => {
+            let label = if ascii { "* Done" } else { "✓ Done" };
+            (label, Color::Green, false)
+        }
+        FleetHostPhase::Failed => {
+            let label = if ascii { "X Failed" } else { "✗ Failed" };
+            (label, Color::Red, true)
+        }
+        FleetHostPhase::CouldNotConnect => {
+            let label = if ascii { "X No SSH" } else { "✗ No SSH" };
+            (label, Color::Red, true)
+        }
+        FleetHostPhase::DisconnectedActive => {
+            let label = if compact { "! Disconn" } else { "! Disconnected" };
+            (label, Color::Yellow, true)
+        }
+    }
+}
+
+fn fleet_title(hosts: &[FleetHostState], width: u16) -> String {
+    let mut active = 0usize;
+    let mut done = 0usize;
+    let mut failed = 0usize;
+    let mut disconnected = 0usize;
+    for host in hosts {
+        match host.phase {
+            FleetHostPhase::Connecting
+            | FleetHostPhase::Running
+            | FleetHostPhase::Reconnecting => active += 1,
+            FleetHostPhase::Done => done += 1,
+            FleetHostPhase::Failed | FleetHostPhase::CouldNotConnect => failed += 1,
+            FleetHostPhase::DisconnectedActive => disconnected += 1,
+        }
+    }
+    if width < 52 {
+        return format!(" Fleet | {active}a {done}d {failed}f ");
+    }
+    let mut parts = Vec::new();
+    if active > 0 {
+        parts.push(format!("{active} active"));
+    }
+    if done > 0 {
+        parts.push(format!("{done} done"));
+    }
+    if failed > 0 {
+        parts.push(format!("{failed} failed"));
+    }
+    if disconnected > 0 {
+        parts.push(format!("{disconnected} disconnected"));
+    }
+    if parts.is_empty() {
+        " Fleet ".into()
+    } else {
+        format!(" Fleet | {} ", parts.join(", "))
     }
 }
 
@@ -132,77 +397,251 @@ fn draw(
     frame: &mut Frame<'_>,
     hosts: &[FleetHostState],
     selected: &mut TableState,
-    tail: bool,
-    scroll: &mut usize,
+    log: &mut LogViewState,
     spinner: usize,
     clocks: &BTreeMap<String, (u64, Instant)>,
     color: bool,
     ascii: bool,
 ) {
-    let [body, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)])
-        .areas(frame.area());
-    let (table_area, tail_area) = if tail {
-        let [table, drawer] = Layout::vertical([Constraint::Percentage(58), Constraint::Percentage(42)]).areas(body);
+    let area = frame.area();
+    let [body, footer] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+    log.can_open = body.height >= 10;
+    if !log.can_open {
+        log.open = false;
+        log.top = None;
+    }
+    let (table_area, tail_area) = if log.open {
+        let [table, drawer] =
+            Layout::vertical([Constraint::Percentage(54), Constraint::Percentage(46)]).areas(body);
         (table, Some(drawer))
     } else {
         (body, None)
     };
-    let rows = hosts.iter().map(|host| {
-        let (label, phase_color) = phase_label(host.phase, spinner, ascii);
-        let state = if color { Cell::from(label).style(Style::default().fg(phase_color)) }
-            else { Cell::from(label) };
-        let detail = if !host.current_tool.is_empty() && !terminal_phase(host.phase) {
-            host.current_tool.as_str()
-        } else if !host.summary_note.is_empty() {
-            host.summary_note.as_str()
-        } else if host.phase == FleetHostPhase::DisconnectedActive {
-            "Remote run may still be active"
-        } else if host.phase == FleetHostPhase::Running {
-            host.log_lines.last().map_or("Starting", String::as_str)
-        } else {
-            ""
-        };
-        let bar = if host.total == 0 { String::new() }
-            else { progress_bar(host.idx, host.total, ascii) };
-        let elapsed = if terminal_phase(host.phase) {
-            host.elapsed_secs
-        } else {
-            let extra = clocks.get(&host.host).map_or(0, |(_, instant)| instant.elapsed().as_secs());
-            host.elapsed_secs.saturating_add(extra)
-        };
-        Row::new(vec![
-            Cell::from(host.host.as_str()),
-            state,
-            Cell::from(detail),
-            Cell::from(bar),
-            Cell::from(format!("{}:{:02}", elapsed / 60, elapsed % 60)),
-            Cell::from(format!("{} / {} / {} / {}", host.updated, host.warnings, host.failed, host.deferred)),
-        ])
-    });
-    let headings = Row::new(["Host", "State", "Phase / Current Tool", "Progress", "Elapsed", "Upd / Warn / Fail / Defer"])
-        .style(Style::default().add_modifier(Modifier::BOLD));
-    let table = Table::new(rows, [
-        Constraint::Fill(2), Constraint::Min(13), Constraint::Fill(3),
-        Constraint::Length(10), Constraint::Length(7), Constraint::Fill(2),
-    ]).header(headings)
-        .block(Block::bordered().title(" Fleet "))
-        .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+
+    let show_progress = table_area.width >= 96;
+    let show_elapsed = table_area.width >= 70;
+    let compact_state = table_area.width < 70;
+    let wide_counts = table_area.width >= 96;
+
+    let rows: Vec<Row<'_>> = hosts
+        .iter()
+        .map(|host| {
+            let (label, phase_color, bold) =
+                phase_label(host.phase, spinner, ascii, compact_state);
+            let mut state_style = fg_style(color, phase_color);
+            if bold {
+                state_style = state_style.add_modifier(Modifier::BOLD);
+            }
+            let state = Cell::from(label).style(state_style);
+
+            let base_detail = if !host.current_tool.is_empty() && !terminal_phase(host.phase) {
+                host.current_tool.as_str()
+            } else if !host.summary_note.is_empty() {
+                host.summary_note.as_str()
+            } else if host.phase == FleetHostPhase::CouldNotConnect {
+                "Could not connect over SSH"
+            } else if host.phase == FleetHostPhase::DisconnectedActive {
+                "Remote run may still be active"
+            } else if host.phase == FleetHostPhase::Running {
+                host.log_lines.last().map_or("Starting", String::as_str)
+            } else {
+                ""
+            };
+            let detail = if !show_progress && host.total > 0 && !terminal_phase(host.phase) {
+                if base_detail.is_empty() {
+                    format!("[{}/{}]", host.idx, host.total)
+                } else {
+                    format!("[{}/{}] {base_detail}", host.idx, host.total)
+                }
+            } else {
+                base_detail.to_owned()
+            };
+
+            let host_label = if host.is_local && table_area.width >= 76 {
+                format!("{} (local)", host.host)
+            } else if host.is_local {
+                format!("{}*", host.host)
+            } else {
+                host.host.clone()
+            };
+
+            let counts = if wide_counts {
+                format!(
+                    "{} / {} / {} / {}",
+                    host.updated, host.warnings, host.failed, host.deferred
+                )
+            } else {
+                format!(
+                    "{}/{}/{}/{}",
+                    host.updated, host.warnings, host.failed, host.deferred
+                )
+            };
+            let counts_cell = if color && host.failed > 0 {
+                Cell::from(counts).style(Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
+            } else if color && host.warnings > 0 {
+                Cell::from(counts).style(Style::default().fg(Color::Yellow))
+            } else {
+                Cell::from(counts)
+            };
+
+            let mut cells = vec![Cell::from(host_label), state, Cell::from(detail)];
+            if show_progress {
+                let bar = if host.total == 0 {
+                    String::new()
+                } else {
+                    progress_bar(host.idx, host.total, 10, ascii)
+                };
+                cells.push(Cell::from(bar));
+            }
+            if show_elapsed {
+                let elapsed = if terminal_phase(host.phase) {
+                    host.elapsed_secs
+                } else {
+                    let extra = clocks
+                        .get(&host.host)
+                        .map_or(0, |(_, instant)| instant.elapsed().as_secs());
+                    host.elapsed_secs.saturating_add(extra)
+                };
+                cells.push(Cell::from(format!("{}:{:02}", elapsed / 60, elapsed % 60)));
+            }
+            cells.push(counts_cell);
+            Row::new(cells)
+        })
+        .collect();
+
+    let (headings, widths): (Row<'_>, Vec<Constraint>) = if show_progress {
+        (
+            Row::new(["Host", "State", "Phase / Tool", "Progress", "Time", "U / W / F / D"]),
+            vec![
+                Constraint::Fill(2),
+                Constraint::Length(14),
+                Constraint::Fill(3),
+                Constraint::Length(10),
+                Constraint::Length(6),
+                Constraint::Length(13),
+            ],
+        )
+    } else if show_elapsed {
+        (
+            Row::new(["Host", "State", "Phase / Tool", "Time", "U/W/F/D"]),
+            vec![
+                Constraint::Fill(2),
+                Constraint::Length(14),
+                Constraint::Fill(3),
+                Constraint::Length(6),
+                Constraint::Length(11),
+            ],
+        )
+    } else {
+        (
+            Row::new(["Host", "State", "Detail", "U/W/F/D"]),
+            vec![
+                Constraint::Fill(2),
+                Constraint::Length(10),
+                Constraint::Fill(2),
+                Constraint::Length(9),
+            ],
+        )
+    };
+    let headings = headings.style(Style::default().add_modifier(Modifier::BOLD));
+
+    let title = fleet_title(hosts, table_area.width);
+    let table = Table::new(rows, widths)
+        .header(headings)
+        .block(panel_block(
+            Line::styled(title, Style::default().add_modifier(Modifier::BOLD)),
+            color,
+            ascii,
+            !log.open,
+        ))
+        .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD));
     frame.render_stateful_widget(table, table_area, selected);
 
-    if let Some(area) = tail_area {
+    if let Some(drawer_area) = tail_area {
         if let Some(host) = selected.selected().and_then(|index| hosts.get(index)) {
-            let height = area.height.saturating_sub(2) as usize;
-            let lines = &host.log_lines;
-            *scroll = (*scroll).min(lines.len().saturating_sub(height));
-            let end = lines.len().saturating_sub(*scroll);
-            let start = end.saturating_sub(height);
-            let text = if lines.is_empty() { vec![Line::from("Waiting for log output")] }
-                else { lines[start..end].iter().map(|line| Line::from(line.as_str())).collect() };
-            frame.render_widget(Paragraph::new(text)
-                .block(Block::bordered().title(format!(" {} | Log ", host.host))), area);
+            let inner_w = drawer_area.width.saturating_sub(2);
+            let inner_h = usize::from(drawer_area.height.saturating_sub(2));
+            let text: Vec<Line<'_>> = if host.log_lines.is_empty() {
+                vec![Line::styled("Waiting for log output...", muted_style(color))]
+            } else {
+                host.log_lines
+                    .iter()
+                    .map(|line| Line::from(line.as_str()))
+                    .collect()
+            };
+            let total_visual = wrapped_line_count(&text, inner_w);
+            let max_scroll = total_visual.saturating_sub(inner_h);
+            log.inner_width = inner_w;
+            log.max_scroll = max_scroll;
+            if max_scroll == 0 {
+                log.top = None;
+            } else if let Some(top) = log.top {
+                if top >= max_scroll {
+                    log.top = None;
+                }
+            }
+            let effective_top = log.top.unwrap_or(max_scroll);
+            let top_u16 = u16::try_from(effective_top).unwrap_or(u16::MAX);
+
+            let title_line = if log.top.is_some() {
+                let first = effective_top + 1;
+                let last = (effective_top + inner_h).min(total_visual);
+                Line::from(vec![
+                    Span::styled(
+                        format!(" {} | Log ({first}-{last}/{total_visual}) ", host.host),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "[PAUSED] ",
+                        fg_style(color, Color::Yellow).add_modifier(Modifier::BOLD),
+                    ),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled(
+                        format!(" {} | Log ({}) ", host.host, host.log_lines.len()),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "[FOLLOW] ",
+                        fg_style(color, Color::Green),
+                    ),
+                ])
+            };
+
+            frame.render_widget(
+                Paragraph::new(text)
+                    .block(panel_block(title_line, color, ascii, true))
+                    .wrap(Wrap { trim: false })
+                    .scroll((top_u16, 0)),
+                drawer_area,
+            );
         }
+    } else {
+        log.max_scroll = 0;
     }
-    let keys = if tail { "Up/Down Scroll | End Follow | Enter Close log | q Quit" }
-        else { "Up/Down Select | Enter Log | q Quit" };
+
+    let local_active = hosts
+        .iter()
+        .any(|host| host.is_local && !terminal_phase(host.phase));
+    let quit_word = if local_active { "Close view" } else { "Detach" };
+    let quit_short = if local_active { "Close" } else { "Detach" };
+    let w = footer.width;
+    let keys = if log.open {
+        if w >= 66 {
+            format!("Up/Down Scroll | PgUp/Dn Page | End Follow | Enter/Esc Close log | q {quit_word}")
+        } else if w >= 46 {
+            format!("Up/Dn Scroll | End Follow | Enter Log | q {quit_short}")
+        } else {
+            format!("Up/Dn | End | Enter | q {quit_short}")
+        }
+    } else if !log.can_open {
+        format!("Up/Dn Select | q {quit_short}")
+    } else if w >= 52 {
+        format!("Up/Down Select | Enter Open log | q {quit_word}")
+    } else {
+        format!("Up/Dn Sel | Enter Log | q {quit_short}")
+    };
     frame.render_widget(Paragraph::new(keys), footer);
 }

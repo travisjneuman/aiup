@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
-use tokio::sync::RwLock;
+use tokio::sync::OnceCell;
 
 use crate::config::Config;
 use crate::error::{AiupError, Result};
@@ -65,17 +65,44 @@ pub const OWNER_ORDER: &[&str] = &[
     "go",
     "gem",
     "vscode-ext",
+    "screenpipe-dmg",
     "vendor",
     "script",
     "recipe",
 ];
+
+type ErasedEntry = Arc<dyn Any + Send + Sync>;
+type MemoCell = Arc<OnceCell<ErasedEntry>>;
+
+struct EmptyCellGuard<'a> {
+    entries: &'a RwLock<HashMap<String, MemoCell>>,
+    key: &'a str,
+    cell: MemoCell,
+}
+
+impl Drop for EmptyCellGuard<'_> {
+    fn drop(&mut self) {
+        if self.cell.get().is_some() {
+            return;
+        }
+        let mut guard = self.entries.write().unwrap_or_else(|err| err.into_inner());
+        if guard
+            .get(self.key)
+            .is_some_and(|stored| Arc::ptr_eq(stored, &self.cell))
+            && self.cell.get().is_none()
+            && Arc::strong_count(&self.cell) == 2
+        {
+            guard.remove(self.key);
+        }
+    }
+}
 
 /// Thread-safe, type-erased memoization cache for read-only provider queries.
 ///
 /// Providers namespace keys as `"provider:<name>:<query>"` so mutating steps can
 /// invalidate all cached reads for a provider via [`ProviderContext::invalidate_provider`].
 pub struct ReadMemo {
-    entries: RwLock<HashMap<String, Arc<dyn Any + Send + Sync>>>,
+    entries: RwLock<HashMap<String, MemoCell>>,
 }
 
 impl Default for ReadMemo {
@@ -100,8 +127,10 @@ impl ReadMemo {
 
     /// Returns a cached entry for `key` if present and matching type `T`.
     pub async fn get<T: Send + Sync + 'static>(&self, key: &str) -> Option<Arc<T>> {
-        let guard = self.entries.read().await;
-        let entry = guard.get(key).cloned()?;
+        let entry = {
+            let guard = self.entries.read().unwrap_or_else(|err| err.into_inner());
+            guard.get(key).and_then(|cell| cell.get().cloned())
+        }?;
         entry.downcast::<T>().ok()
     }
 
@@ -112,55 +141,112 @@ impl ReadMemo {
         val: T,
     ) -> Arc<T> {
         let arc = Arc::new(val);
-        let erased: Arc<dyn Any + Send + Sync> = arc.clone();
-        let mut guard = self.entries.write().await;
-        guard.insert(key.into(), erased);
+        let erased: ErasedEntry = arc.clone();
+        let cell = OnceCell::new();
+        let _ = cell.set(erased);
+        let mut guard = self.entries.write().unwrap_or_else(|err| err.into_inner());
+        guard.insert(key.into(), Arc::new(cell));
         arc
     }
 
-    /// Returns the cached entry for `key`, or runs `init` without holding the lock and
-    /// stores the result on success.
+    /// Returns the cached entry for `key`, coalescing concurrent in-flight initializations
+    /// per key without holding the map lock across `init`. Safe under invalidation and
+    /// task cancellation: invalidation detaches any in-flight cell so stale writes cannot
+    /// repopulate the cache, and cancelling a leader releases the slot for waiting callers.
     pub async fn get_or_try_init<T, F, Fut>(&self, key: &str, init: F) -> Result<Arc<T>>
     where
         T: Send + Sync + 'static,
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        if let Some(existing) = self.get::<T>(key).await {
-            return Ok(existing);
-        }
+        let mut init = Some(init);
+        loop {
+            let existing_cell = {
+                let guard = self.entries.read().unwrap_or_else(|err| err.into_inner());
+                if let Some(cell) = guard.get(key) {
+                    if let Some(entry) = cell.get() {
+                        if let Ok(typed) = entry.clone().downcast::<T>() {
+                            return Ok(typed);
+                        }
+                        None
+                    } else {
+                        Some(Arc::clone(cell))
+                    }
+                } else {
+                    None
+                }
+            };
 
-        let value = init().await?;
-        let arc = Arc::new(value);
-        let erased: Arc<dyn Any + Send + Sync> = arc.clone();
+            let cell = match existing_cell {
+                Some(cell) => cell,
+                None => {
+                    let mut guard = self.entries.write().unwrap_or_else(|err| err.into_inner());
+                    match guard.get(key) {
+                        Some(cell) => {
+                            if let Some(entry) = cell.get() {
+                                if let Ok(typed) = entry.clone().downcast::<T>() {
+                                    return Ok(typed);
+                                }
+                                let fresh = Arc::new(OnceCell::new());
+                                guard.insert(key.to_owned(), Arc::clone(&fresh));
+                                fresh
+                            } else {
+                                Arc::clone(cell)
+                            }
+                        }
+                        None => {
+                            let fresh = Arc::new(OnceCell::new());
+                            guard.insert(key.to_owned(), Arc::clone(&fresh));
+                            fresh
+                        }
+                    }
+                }
+            };
 
-        let mut guard = self.entries.write().await;
-        if let Some(existing) = guard
-            .get(key)
-            .cloned()
-            .and_then(|entry| entry.downcast::<T>().ok())
-        {
-            return Ok(existing);
+            let cleanup = EmptyCellGuard {
+                entries: &self.entries,
+                key,
+                cell,
+            };
+            let init_slot = &mut init;
+            let erased = cleanup
+                .cell
+                .get_or_try_init(move || async move {
+                    let f = init_slot.take().ok_or_else(|| {
+                        AiupError::Other(format!("memo initializer already consumed for {key}"))
+                    })?;
+                    let value = f().await?;
+                    let erased: ErasedEntry = Arc::new(value);
+                    Ok::<ErasedEntry, AiupError>(erased)
+                })
+                .await?
+                .clone();
+
+            if let Ok(typed) = erased.downcast::<T>() {
+                return Ok(typed);
+            }
+            if init.is_none() {
+                return Err(AiupError::Other(format!("memo type mismatch for {key}")));
+            }
+            drop(cleanup);
         }
-        guard.insert(key.to_owned(), erased);
-        Ok(arc)
     }
 
     /// Removes a single cached key.
     pub async fn invalidate(&self, key: &str) {
-        let mut guard = self.entries.write().await;
+        let mut guard = self.entries.write().unwrap_or_else(|err| err.into_inner());
         guard.remove(key);
     }
 
     /// Removes every cached key starting with `prefix`.
     pub async fn invalidate_prefix(&self, prefix: &str) {
-        let mut guard = self.entries.write().await;
+        let mut guard = self.entries.write().unwrap_or_else(|err| err.into_inner());
         guard.retain(|k, _| !k.starts_with(prefix));
     }
 
     /// Drops every cached entry.
     pub async fn clear(&self) {
-        let mut guard = self.entries.write().await;
+        let mut guard = self.entries.write().unwrap_or_else(|err| err.into_inner());
         guard.clear();
     }
 }
@@ -192,8 +278,13 @@ impl ProviderContext {
     pub fn invalidate_provider(&self, provider_name: &str) -> BoxFuture<'_, ()> {
         let prefix = format!("provider:{provider_name}:");
         let also_pacman = provider_name == "aur";
+        let vendor_pair = matches!(provider_name, "script" | "vendor");
         Box::pin(async move {
             self.memo.invalidate_prefix(&prefix).await;
+            if vendor_pair {
+                let peer = if prefix == "provider:vendor:" { "script" } else { "vendor" };
+                self.memo.invalidate_prefix(&format!("provider:{peer}:installed:")).await;
+            }
             if also_pacman {
                 self.memo.invalidate_prefix("provider:pacman:").await;
             }

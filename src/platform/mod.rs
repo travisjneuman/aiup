@@ -10,11 +10,15 @@ pub mod unix;
 #[cfg(windows)]
 pub mod windows;
 
+use std::ffi::OsString;
 #[cfg(any(unix, windows))]
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::error::Result;
+
+static ORIGINAL_PATH: OnceLock<Option<OsString>> = OnceLock::new();
 
 #[cfg(unix)]
 pub use unix::SudoKeepalive;
@@ -56,10 +60,20 @@ impl SudoKeepalive {
     pub async fn stop(self) {}
 }
 
+/// Returns the process `PATH` captured before [`init_process`] prepends
+/// fallback Unix directories, or the current `PATH` if `init_process` was not
+/// called.
+pub fn original_path() -> Option<OsString> {
+    ORIGINAL_PATH
+        .get_or_init(|| std::env::var_os("PATH"))
+        .clone()
+}
+
 /// Initializes process-wide platform state at startup (single-threaded):
-/// raises `RLIMIT_NOFILE`, ensures user/Homebrew PATH entries on Unix, and
-/// initializes terminal VT/UTF-8 support.
+/// captures pre-init `PATH`, raises `RLIMIT_NOFILE`, ensures user/Homebrew PATH
+/// entries on Unix, and initializes terminal VT/UTF-8 support.
 pub fn init_process() {
+    let _ = ORIGINAL_PATH.get_or_init(|| std::env::var_os("PATH"));
     #[cfg(unix)]
     {
         unix::raise_nofile_limit();
@@ -236,7 +250,7 @@ pub fn is_ssh_session() -> bool {
         .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
 }
 
-/// Returns true when process `pid` is currently alive.
+/// Returns true when process `pid` is currently alive and accessible to this user.
 pub fn pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -250,6 +264,37 @@ pub fn pid_alive(pid: u32) -> bool {
     {
         let _ = pid;
         false
+    }
+}
+
+/// Returns the OS-recorded process start time in milliseconds since the Unix
+/// epoch, or `None` when `pid` is not running, inaccessible, or unsupported.
+pub fn process_started_ms(pid: u32) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        unix::process_started_ms(pid)
+    }
+    #[cfg(windows)]
+    {
+        windows::process_started_ms(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Returns true when `pid` is alive and its OS process creation time is within
+/// `tolerance_ms` of `started_ms`, guarding against recycled PIDs after crashes
+/// or reboots.
+pub fn pid_alive_since(pid: u32, started_ms: u64, tolerance_ms: u64) -> bool {
+    if !pid_alive(pid) {
+        return false;
+    }
+    match process_started_ms(pid) {
+        Some(actual_ms) => actual_ms.abs_diff(started_ms) <= tolerance_ms,
+        None => true,
     }
 }
 

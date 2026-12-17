@@ -124,13 +124,16 @@ impl Config {
                 &get,
                 "AIUP_AVAILABLE_VERSION_PROVIDER_TIMEOUT",
             )
+            .filter(|&v| v > 0)
             .unwrap_or(5),
             available_version_cache_limit: parse_ascii_usize(
                 &get,
                 "AIUP_AVAILABLE_VERSION_CACHE_LIMIT",
             )
             .unwrap_or(512),
-            run_provider_timeout: parse_ascii_u64(&get, "AIUP_RUN_PROVIDER_TIMEOUT").unwrap_or(60),
+            run_provider_timeout: parse_ascii_u64(&get, "AIUP_RUN_PROVIDER_TIMEOUT")
+                .filter(|&v| v > 0)
+                .unwrap_or(60),
             provider_max_bytes,
 
             state_dir: opt_path(&get, "AIUP_STATE_DIR"),
@@ -161,7 +164,10 @@ impl Config {
         if let Some(url) = &self.release_url {
             return url.clone();
         }
-        format!("{}/main/macos/release", self.effective_repo_raw())
+        format!(
+            "{}/main/macos/release",
+            self.effective_repo_raw().trim_end_matches('/')
+        )
     }
 }
 

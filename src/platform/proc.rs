@@ -13,7 +13,9 @@ use crate::error::Result;
 
 const PROMPT_GRACE_SECS: u64 = 5;
 const MAX_PENDING_LINE_BYTES: usize = 64 * 1024;
+const MAX_PARTIAL_PROMPT_BYTES: usize = 256;
 const POST_EXIT_DRAIN_MS: u64 = 250;
+const TERMINATE_WAIT_SECS: u64 = 2;
 
 #[cfg(unix)]
 struct UnixProcessGuard {
@@ -24,6 +26,16 @@ struct UnixProcessGuard {
 
 #[cfg(unix)]
 impl UnixProcessGuard {
+    fn new(pid: Option<u32>, is_pgroup_leader: bool) -> Self {
+        let terminating_tree =
+            pid.and_then(|p| super::unix::UnixProcessTree::new(p, is_pgroup_leader));
+        Self {
+            pid,
+            is_pgroup_leader,
+            terminating_tree,
+        }
+    }
+
     fn disarm(&mut self) {
         self.pid = None;
         self.terminating_tree = None;
@@ -34,9 +46,10 @@ impl UnixProcessGuard {
 impl Drop for UnixProcessGuard {
     fn drop(&mut self) {
         if let Some(pid) = self.pid {
-            let tree = self.terminating_tree.take().or_else(|| {
-                super::unix::UnixProcessTree::new(pid, self.is_pgroup_leader)
-            });
+            let tree = self
+                .terminating_tree
+                .take()
+                .or_else(|| super::unix::UnixProcessTree::new(pid, self.is_pgroup_leader));
             if let Some(mut tree) = tree {
                 tree.collect_descendants(true);
                 tree.signal(libc::SIGKILL, true);
@@ -45,7 +58,69 @@ impl Drop for UnixProcessGuard {
     }
 }
 
-const PROMPT_SIGNATURES: &[&str] = &[
+#[cfg(windows)]
+struct WindowsProcessGuard {
+    pid: Option<u32>,
+    root_creation: Option<u64>,
+    job: Option<super::windows::JobGuard>,
+}
+
+#[cfg(windows)]
+impl WindowsProcessGuard {
+    fn new(pid: Option<u32>) -> Self {
+        let root_creation = pid.and_then(super::windows::process_creation_ticks);
+        let job = pid.and_then(super::windows::attach_job_object);
+        Self {
+            pid,
+            root_creation,
+            job,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+        self.root_creation = None;
+        if let Some(ref mut job) = self.job {
+            job.disarm();
+        }
+        self.job = None;
+    }
+
+    fn terminate(&mut self) {
+        if let Some(ref job) = self.job {
+            job.terminate();
+        }
+        if let Some(pid) = self.pid {
+            super::windows::terminate_process_tree(pid, self.root_creation);
+        }
+    }
+
+    fn finish_terminated(&mut self) {
+        self.pid = None;
+        self.root_creation = None;
+        // Drop the job handle without disarming so `KILL_ON_JOB_CLOSE` stays active.
+        self.job = None;
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsProcessGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            if let Some(ref job) = self.job {
+                job.terminate();
+            }
+            super::windows::terminate_process_tree(pid, self.root_creation);
+        }
+    }
+}
+
+const HARD_PROMPT_SIGNATURES: &[&str] = &[
+    "sudo: a password is required",
+    "sudo: a terminal is required",
+];
+
+const PARTIAL_PROMPT_SIGNATURES: &[&str] = &[
     "password:",
     "password for ",
     "[y/n]",
@@ -54,8 +129,6 @@ const PROMPT_SIGNATURES: &[&str] = &[
     "gum confirm",
     "press any key",
     "proceed with installation?",
-    "sudo: a password is required",
-    "sudo: a terminal is required",
 ];
 
 /// Configuration for [`run_command`].
@@ -187,21 +260,17 @@ pub async fn run_command(
 
     let mut child = cmd.spawn()?;
     #[cfg(unix)]
-    let mut process_guard = UnixProcessGuard {
-        pid: child.id(),
-        is_pgroup_leader,
-        terminating_tree: None,
-    };
+    let mut process_guard = UnixProcessGuard::new(child.id(), is_pgroup_leader);
 
     #[cfg(windows)]
-    let job_guard = child.id().and_then(super::windows::attach_job_object);
+    let mut process_guard = WindowsProcessGuard::new(child.id());
 
     if opts.interactive {
         let mut timed_out = false;
         let exit_code = if opts.timeout_secs > 0 {
             match tokio::time::timeout(Duration::from_secs(opts.timeout_secs), child.wait()).await {
                 Ok(Ok(status)) => {
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     process_guard.disarm();
                     status.code().unwrap_or(-1)
                 }
@@ -213,7 +282,7 @@ pub async fn run_command(
                         #[cfg(unix)]
                         &mut process_guard,
                         #[cfg(windows)]
-                        job_guard.as_ref(),
+                        &mut process_guard,
                     )
                     .await;
                     -1
@@ -221,7 +290,7 @@ pub async fn run_command(
             }
         } else {
             let status = child.wait().await?;
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             process_guard.disarm();
             status.code().unwrap_or(-1)
         };
@@ -257,7 +326,9 @@ pub async fn run_command(
         .filter(|&s| s > 0)
         .map(Duration::from_secs);
     let mut last_activity = tokio::time::Instant::now();
-    let mut prompt_candidate: Option<(String, tokio::time::Instant)> = None;
+    let mut out_prompt: Option<(String, tokio::time::Instant)> = None;
+    let mut err_prompt: Option<(String, tokio::time::Instant)> = None;
+    let mut hard_prompt: Option<(String, tokio::time::Instant)> = None;
     let mut post_exit_deadline: Option<tokio::time::Instant> = None;
 
     let mut child_status: Option<std::process::ExitStatus> = None;
@@ -266,17 +337,25 @@ pub async fn run_command(
     let mut prompt_detected: Option<String> = None;
 
     loop {
-        if child_status.is_some() && stdout_pipe.is_none() && stderr_pipe.is_none() {
+        if child_status.is_some()
+            && ((stdout_pipe.is_none() && stderr_pipe.is_none())
+                || post_exit_deadline.is_some_and(|d| tokio::time::Instant::now() >= d))
+        {
             break;
         }
 
+        let active_total_deadline = if child_status.is_none() {
+            total_deadline
+        } else {
+            None
+        };
         let idle_deadline = if child_status.is_none() {
             idle_duration.map(|d| last_activity + d)
         } else {
             None
         };
         let prompt_deadline = if child_status.is_none() {
-            prompt_candidate.as_ref().map(|(_, d)| *d)
+            earliest_prompt_deadline(&hard_prompt, &out_prompt, &err_prompt)
         } else {
             None
         };
@@ -286,6 +365,7 @@ pub async fn run_command(
                 match res {
                     Ok(0) | Err(_) => {
                         flush_pending_line(&mut out_pending, false, &on_line);
+                        out_prompt = None;
                         stdout_pipe = None;
                     }
                     Ok(n) => {
@@ -299,7 +379,9 @@ pub async fn run_command(
                             &mut out_pending,
                             &on_line,
                             opts.detect_prompts,
-                            &mut prompt_candidate,
+                            &mut out_prompt,
+                            &mut err_prompt,
+                            &mut hard_prompt,
                         );
                     }
                 }
@@ -308,6 +390,7 @@ pub async fn run_command(
                 match res {
                     Ok(0) | Err(_) => {
                         flush_pending_line(&mut err_pending, true, &on_line);
+                        err_prompt = None;
                         stderr_pipe = None;
                     }
                     Ok(n) => {
@@ -321,22 +404,26 @@ pub async fn run_command(
                             &mut err_pending,
                             &on_line,
                             opts.detect_prompts,
-                            &mut prompt_candidate,
+                            &mut err_prompt,
+                            &mut out_prompt,
+                            &mut hard_prompt,
                         );
                     }
                 }
             }
             status = child.wait(), if child_status.is_none() => {
                 child_status = Some(status?);
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 process_guard.disarm();
-                prompt_candidate = None;
+                out_prompt = None;
+                err_prompt = None;
+                hard_prompt = None;
                 if stdout_pipe.is_some() || stderr_pipe.is_some() {
                     post_exit_deadline =
                         Some(tokio::time::Instant::now() + Duration::from_millis(POST_EXIT_DRAIN_MS));
                 }
             }
-            _ = sleep_until_opt(total_deadline), if total_deadline.is_some() => {
+            _ = sleep_until_opt(active_total_deadline), if active_total_deadline.is_some() => {
                 timed_out = true;
                 break;
             }
@@ -345,7 +432,8 @@ pub async fn run_command(
                 break;
             }
             _ = sleep_until_opt(prompt_deadline), if prompt_deadline.is_some() => {
-                prompt_detected = prompt_candidate.take().map(|(line, _)| line);
+                prompt_detected =
+                    take_earliest_prompt(&mut hard_prompt, &mut err_prompt, &mut out_prompt);
                 break;
             }
             _ = sleep_until_opt(post_exit_deadline), if post_exit_deadline.is_some() => {
@@ -356,6 +444,8 @@ pub async fn run_command(
 
     flush_pending_line(&mut out_pending, false, &on_line);
     flush_pending_line(&mut err_pending, true, &on_line);
+    drop(stdout_pipe);
+    drop(stderr_pipe);
 
     let killed = timed_out || idle_timed_out || prompt_detected.is_some();
     if killed {
@@ -364,7 +454,7 @@ pub async fn run_command(
             #[cfg(unix)]
             &mut process_guard,
             #[cfg(windows)]
-            job_guard.as_ref(),
+            &mut process_guard,
         )
         .await;
     }
@@ -377,9 +467,9 @@ pub async fn run_command(
 
     Ok(RunOutput {
         exit_code,
-        stdout: String::from_utf8_lossy(&stdout_acc).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr_acc).into_owned(),
-        combined: String::from_utf8_lossy(&combined_acc).into_owned(),
+        stdout: bytes_into_string_lossy(stdout_acc),
+        stderr: bytes_into_string_lossy(stderr_acc),
+        combined: bytes_into_string_lossy(combined_acc),
         timed_out,
         idle_timed_out,
         prompt_detected,
@@ -418,15 +508,17 @@ async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
 async fn terminate_child(
     child: &mut tokio::process::Child,
     #[cfg(unix)] process_guard: &mut UnixProcessGuard,
-    #[cfg(windows)] job_guard: Option<&super::windows::JobGuard>,
+    #[cfg(windows)] process_guard: &mut WindowsProcessGuard,
 ) {
     #[cfg(unix)]
     {
         let Some(pid) = process_guard.pid else {
             return;
         };
-        process_guard.terminating_tree =
-            super::unix::UnixProcessTree::new(pid, process_guard.is_pgroup_leader);
+        if process_guard.terminating_tree.is_none() {
+            process_guard.terminating_tree =
+                super::unix::UnixProcessTree::new(pid, process_guard.is_pgroup_leader);
+        }
         if let Some(tree) = &mut process_guard.terminating_tree {
             tree.collect_descendants(true);
             tree.signal(libc::SIGTERM, true);
@@ -445,77 +537,127 @@ async fn terminate_child(
             tree.signal(libc::SIGKILL, !exited);
         }
         if !exited {
-            if child.kill().await.is_ok() {
-                process_guard.disarm();
-            }
-            let _ = child.wait().await;
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(TERMINATE_WAIT_SECS), child.wait())
+                .await;
         }
         process_guard.disarm();
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        #[cfg(windows)]
-        if let Some(job) = job_guard {
-            job.terminate();
-        }
-        let _ = child.kill().await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        process_guard.terminate();
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(TERMINATE_WAIT_SECS), child.wait()).await;
+        process_guard.finish_terminated();
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(TERMINATE_WAIT_SECS), child.wait()).await;
     }
 }
 
 fn append_capped(dst: &mut Vec<u8>, src: &[u8], max_bytes: usize) {
-    if max_bytes == 0 || dst.len() >= max_bytes {
+    if max_bytes == 0 || dst.len() >= max_bytes || src.is_empty() {
         return;
     }
     let remaining = max_bytes - dst.len();
     let take = src.len().min(remaining);
+    if dst.capacity() < dst.len() + take {
+        let target_cap = dst
+            .capacity()
+            .saturating_mul(2)
+            .max(dst.len() + take)
+            .min(max_bytes);
+        dst.reserve_exact(target_cap - dst.len());
+    }
     dst.extend_from_slice(&src[..take]);
 }
 
+fn bytes_into_string_lossy(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }
+}
+
+fn earliest_prompt_deadline(
+    hard_prompt: &Option<(String, tokio::time::Instant)>,
+    out_prompt: &Option<(String, tokio::time::Instant)>,
+    err_prompt: &Option<(String, tokio::time::Instant)>,
+) -> Option<tokio::time::Instant> {
+    [hard_prompt, out_prompt, err_prompt]
+        .into_iter()
+        .flatten()
+        .map(|(_, deadline)| *deadline)
+        .min()
+}
+
+fn take_earliest_prompt(
+    hard_prompt: &mut Option<(String, tokio::time::Instant)>,
+    err_prompt: &mut Option<(String, tokio::time::Instant)>,
+    out_prompt: &mut Option<(String, tokio::time::Instant)>,
+) -> Option<String> {
+    let now = tokio::time::Instant::now();
+    if hard_prompt.as_ref().is_some_and(|(_, d)| *d <= now) {
+        return hard_prompt.take().map(|(line, _)| line);
+    }
+    let idx = [
+        hard_prompt.as_ref().map(|(_, d)| *d),
+        err_prompt.as_ref().map(|(_, d)| *d),
+        out_prompt.as_ref().map(|(_, d)| *d),
+    ]
+    .into_iter()
+    .enumerate()
+    .filter_map(|(i, d)| d.map(|instant| (i, instant)))
+    .min_by_key(|&(_, d)| d)
+    .map(|(i, _)| i)?;
+    match idx {
+        0 => hard_prompt.take().map(|(line, _)| line),
+        1 => err_prompt.take().map(|(line, _)| line),
+        _ => out_prompt.take().map(|(line, _)| line),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_stream_chunk(
     chunk: &[u8],
     is_stderr: bool,
     pending: &mut Vec<u8>,
     on_line: &Option<Arc<dyn Fn(&str, bool) + Send + Sync>>,
     detect_prompts: bool,
-    prompt_candidate: &mut Option<(String, tokio::time::Instant)>,
+    stream_prompt: &mut Option<(String, tokio::time::Instant)>,
+    other_prompt: &mut Option<(String, tokio::time::Instant)>,
+    hard_prompt: &mut Option<(String, tokio::time::Instant)>,
 ) {
-    // New output cancels any previous pending prompt timer; we then re-evaluate
-    // the newly arrived chunk and any open partial line.
-    *prompt_candidate = None;
-
     pending.extend_from_slice(chunk);
 
-    let mut last_complete_line: Option<String> = None;
-    let mut hard_sudo_prompt: Option<String> = None;
-
-    while let Some(nl_pos) = pending.iter().position(|&b| b == b'\n') {
-        let mut raw_line: Vec<u8> = pending.drain(..=nl_pos).collect();
-        if raw_line.last() == Some(&b'\n') {
-            raw_line.pop();
-        }
-        if raw_line.last() == Some(&b'\r') {
-            raw_line.pop();
-        }
-        let line = String::from_utf8_lossy(&raw_line).into_owned();
+    let mut cursor = 0usize;
+    while let Some(rel_nl) = pending[cursor..].iter().position(|&b| b == b'\n') {
+        let nl_pos = cursor + rel_nl;
+        let line_end = if nl_pos > cursor && pending[nl_pos - 1] == b'\r' {
+            nl_pos - 1
+        } else {
+            nl_pos
+        };
+        let line = String::from_utf8_lossy(&pending[cursor..line_end]);
         if let Some(cb) = on_line {
             cb(&line, is_stderr);
         }
-        if detect_prompts {
-            if let Some(matched) = match_prompt_line(&line) {
-                let lower = matched.to_ascii_lowercase();
-                if lower.contains("sudo: a password is required")
-                    || lower.contains("sudo: a terminal is required")
-                {
-                    hard_sudo_prompt = Some(matched);
-                } else {
-                    last_complete_line = Some(matched);
-                }
-            } else if !line.trim().is_empty() {
-                last_complete_line = None;
+        if detect_prompts && hard_prompt.is_none() {
+            if let Some(matched) = match_hard_prompt_line(&line) {
+                *hard_prompt = Some((
+                    matched,
+                    tokio::time::Instant::now() + Duration::from_secs(PROMPT_GRACE_SECS),
+                ));
             }
         }
+        cursor = nl_pos + 1;
+    }
+    if cursor > 0 {
+        pending.drain(..cursor);
     }
 
     if pending.len() > MAX_PENDING_LINE_BYTES {
@@ -523,21 +665,25 @@ fn process_stream_chunk(
     }
 
     if detect_prompts {
-        let partial_match = if !pending.is_empty() {
+        let grace_deadline = tokio::time::Instant::now() + Duration::from_secs(PROMPT_GRACE_SECS);
+        // Re-evaluate this stream's open partial line, and extend any pending
+        // partial prompt on the peer stream without clearing it or `hard_prompt`.
+        *stream_prompt = None;
+        if let Some((_, deadline)) = other_prompt.as_mut() {
+            *deadline = grace_deadline;
+        }
+
+        if !pending.is_empty() {
             let partial = String::from_utf8_lossy(pending);
             // If carriage-return redraws are present, check the active segment.
             let active = partial.rsplit('\r').next().unwrap_or(&partial);
-            match_prompt_line(active)
-        } else {
-            None
-        };
-
-        let matched = hard_sudo_prompt.or(partial_match).or(last_complete_line);
-        if let Some(line) = matched {
-            *prompt_candidate = Some((
-                line,
-                tokio::time::Instant::now() + Duration::from_secs(PROMPT_GRACE_SECS),
-            ));
+            if let Some(matched) = match_hard_prompt_line(active) {
+                if hard_prompt.is_none() {
+                    *hard_prompt = Some((matched, grace_deadline));
+                }
+            } else if let Some(matched) = match_partial_prompt_line(active) {
+                *stream_prompt = Some((matched, grace_deadline));
+            }
         }
     }
 }
@@ -553,21 +699,21 @@ fn flush_pending_line(
     if pending.last() == Some(&b'\r') {
         pending.pop();
     }
-    let line = String::from_utf8_lossy(pending).into_owned();
-    pending.clear();
     if let Some(cb) = on_line {
+        let line = String::from_utf8_lossy(pending);
         cb(&line, is_stderr);
     }
+    pending.clear();
 }
 
-fn match_prompt_line(raw: &str) -> Option<String> {
-    let cleaned = strip_ansi(raw);
+fn match_hard_prompt_line(raw: &str) -> Option<String> {
+    let cleaned = crate::redact::sanitize_terminal_text(raw);
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    for sig in PROMPT_SIGNATURES {
+    for sig in HARD_PROMPT_SIGNATURES {
         if lower.contains(sig) {
             return Some(trimmed.to_string());
         }
@@ -575,43 +721,17 @@ fn match_prompt_line(raw: &str) -> Option<String> {
     None
 }
 
-fn strip_ansi(input: &str) -> String {
-    if !input.contains('\x1b') {
-        return input.to_string();
+fn match_partial_prompt_line(raw: &str) -> Option<String> {
+    let cleaned = crate::redact::sanitize_terminal_text(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_PARTIAL_PROMPT_BYTES {
+        return None;
     }
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
-            }
-        } else {
-            out.push(ch);
+    let lower = trimmed.to_ascii_lowercase();
+    for sig in PARTIAL_PROMPT_SIGNATURES {
+        if lower.contains(sig) {
+            return Some(trimmed.to_string());
         }
     }
-    out
+    None
 }

@@ -10,7 +10,7 @@ body:
     attributes:
       label: aiup version
       description: Run `aiup version` and paste only the version.
-      placeholder: 2026.08.25-02
+      placeholder: YYYY.MM.DD-NN
     validations:
       required: true
   - type: dropdown
@@ -28,7 +28,7 @@ body:
     attributes:
       label: System version and architecture
       description: On Linux, include the distribution.
-      placeholder: macOS 14.7, Apple Silicon / Ubuntu 24.04, x86_64 / Windows 11 24H2, ARM64
+      placeholder: macOS 15, Apple Silicon / Ubuntu 24.04, x86_64 / Windows 11, x64
     validations:
       required: true
   - type: textarea

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -224,6 +225,90 @@ struct WingetProvider;
 
 const WINGET_READ_FLAGS: &[&str] = &["--accept-source-agreements", "--disable-interactivity"];
 const WINGET_EMPTY_CODES: &[i32] = &[0, 0x8A15_0014u32 as i32, 0x8A15_002Bu32 as i32];
+// Refreshing package lists cannot repair an inaccessible executable in this session.
+const WINGET_LAUNCH_ERROR_KEY: &str = "session:winget:launch_error";
+const WINGET_LAUNCH_GATE_KEY: &str = "session:winget:launch_gate";
+
+struct WingetLaunchGate {
+    ready: AtomicBool,
+    initial: tokio::sync::Mutex<()>,
+}
+
+impl WingetLaunchGate {
+    fn new() -> Self {
+        Self {
+            ready: AtomicBool::new(false),
+            initial: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
+async fn winget_launch_gate(ctx: &ProviderContext) -> Result<Arc<WingetLaunchGate>> {
+    ctx.memo
+        .get_or_try_init(WINGET_LAUNCH_GATE_KEY, || async { Ok(WingetLaunchGate::new()) })
+        .await
+}
+
+fn is_winget_launch_1920(err: &AiupError) -> bool {
+    matches!(err, AiupError::Io(io_err) if io_err.raw_os_error() == Some(1920))
+}
+
+fn winget_launch_1920_message(ctx: &ProviderContext, exe: &str) -> String {
+    let is_alias = exe.to_ascii_lowercase().contains("windowsapps");
+    match (is_alias, ctx.is_ssh()) {
+        (true, true) => "Windows could not start winget over SSH (os error 1920). The WindowsApps alias may be inaccessible in this session. Try a local terminal.".into(),
+        (true, false) => "Windows could not start winget (os error 1920). Check the WindowsApps alias and App Installer.".into(),
+        (false, _) => "Windows could not start winget.exe (os error 1920). Check the executable and App Installer.".into(),
+    }
+}
+
+async fn remembered_winget_launch_error(ctx: &ProviderContext) -> Option<AiupError> {
+    ctx.memo
+        .get::<String>(WINGET_LAUNCH_ERROR_KEY)
+        .await
+        .map(|message| AiupError::Other((*message).clone()))
+}
+
+async fn winget_read(
+    ctx: &ProviderContext,
+    exe: &str,
+    argv: &[&str],
+    description: &str,
+) -> Result<RunOutput> {
+    if let Some(err) = remembered_winget_launch_error(ctx).await {
+        return Err(err);
+    }
+    let gate = winget_launch_gate(ctx).await?;
+    let initial_guard = if gate.ready.load(Ordering::Acquire) {
+        None
+    } else {
+        let guard = gate.initial.lock().await;
+        if let Some(err) = remembered_winget_launch_error(ctx).await {
+            return Err(err);
+        }
+        if gate.ready.load(Ordering::Acquire) {
+            drop(guard);
+            None
+        } else {
+            Some(guard)
+        }
+    };
+    match run_read(exe, argv, READ_TIMEOUT, MAX_OUTPUT).await {
+        Ok(output) => {
+            read_status(&output, description, WINGET_EMPTY_CODES)?;
+            if initial_guard.is_some() {
+                gate.ready.store(true, Ordering::Release);
+            }
+            Ok(output)
+        }
+        Err(err) if is_winget_launch_1920(&err) => {
+            let message = winget_launch_1920_message(ctx, exe);
+            ctx.memo.insert(WINGET_LAUNCH_ERROR_KEY, message.clone()).await;
+            Err(AiupError::Other(message))
+        }
+        Err(err) => Err(err),
+    }
+}
 
 fn winget(ctx: &ProviderContext) -> Option<String> {
     if ctx.platform != PlatformKind::Windows {
@@ -381,6 +466,9 @@ fn parse_winget(output: &str, upgrades: bool) -> Vec<WingetRow> {
 
 impl WingetProvider {
     async fn rows(&self, ctx: &ProviderContext, upgrades: bool) -> Result<Arc<Vec<WingetRow>>> {
+        if let Some(err) = remembered_winget_launch_error(ctx).await {
+            return Err(err);
+        }
         let (key, verb) = if upgrades {
             ("provider:winget:outdated", "upgrade")
         } else {
@@ -390,13 +478,15 @@ impl WingetProvider {
             let Some(exe) = winget(ctx) else { return Ok(Vec::new()); };
             let mut argv = vec![verb, "--source", "winget"];
             argv.extend_from_slice(WINGET_READ_FLAGS);
-            let output = run_read(&exe, &argv, READ_TIMEOUT, MAX_OUTPUT).await?;
-            read_status(&output, "winget", WINGET_EMPTY_CODES)?;
+            let output = winget_read(ctx, &exe, &argv, "winget").await?;
             Ok(parse_winget(&output.stdout, upgrades))
         }).await
     }
 
-    fn action(&self, ctx: &ProviderContext, target: &Target, kind: &str, verb: &str) -> Result<Action> {
+    async fn action(&self, ctx: &ProviderContext, target: &Target, kind: &str, verb: &str) -> Result<Action> {
+        if let Some(err) = remembered_winget_launch_error(ctx).await {
+            return Err(err);
+        }
         let exe = winget(ctx).ok_or_else(|| AiupError::PlatformUnsupported("Winget is unavailable.".into()))?;
         let (source, id) = winget_spec(target)
             .ok_or_else(|| AiupError::Usage("Expected a Winget package ID or msstore:<ID>".into()))?;
@@ -476,16 +566,21 @@ impl Provider for WingetProvider {
                 }
             }
             // A narrow read also recovers IDs truncated in the bulk table.
-            let Some(exe) = winget(ctx) else { return Ok(None); };
-            let mut argv = vec!["list", "--id", id, "--exact", "--source", source];
-            argv.extend_from_slice(WINGET_READ_FLAGS);
-            let output = run_read(&exe, &argv, READ_TIMEOUT, MAX_OUTPUT).await?;
-            read_status(&output, "winget list", WINGET_EMPTY_CODES)?;
-            Ok(parse_winget(&output.stdout, false).into_iter()
-                .find(|row| !row.id_truncated && row.id.eq_ignore_ascii_case(id))
-                .map(|row| Installed {
-                    version: row.version, channel: self.name().into(), ..Installed::default()
-                }))
+            if let Some(err) = remembered_winget_launch_error(ctx).await {
+                return Err(err);
+            }
+            let key = format!("provider:winget:item:{source}:{}", id.to_ascii_lowercase());
+            let row = ctx.memo.get_or_try_init(&key, || async {
+                let Some(exe) = winget(ctx) else { return Ok(None); };
+                let mut argv = vec!["list", "--id", id, "--exact", "--source", source];
+                argv.extend_from_slice(WINGET_READ_FLAGS);
+                let output = winget_read(ctx, &exe, &argv, "winget list").await?;
+                Ok(parse_winget(&output.stdout, false).into_iter()
+                    .find(|row| !row.id_truncated && row.id.eq_ignore_ascii_case(id)))
+            }).await?;
+            Ok(row.as_ref().as_ref().map(|row| Installed {
+                version: row.version.clone(), channel: self.name().into(), ..Installed::default()
+            }))
         })
     }
 
@@ -529,19 +624,22 @@ impl Provider for WingetProvider {
     }
 
     fn install<'a>(&'a self, ctx: &'a ProviderContext, target: &'a Target) -> BoxFuture<'a, Result<Action>> {
-        Box::pin(async move { self.action(ctx, target, "install", "install") })
+        Box::pin(async move { self.action(ctx, target, "install", "install").await })
     }
 
     fn update<'a>(&'a self, ctx: &'a ProviderContext, target: &'a Target) -> BoxFuture<'a, Result<Action>> {
-        Box::pin(async move { self.action(ctx, target, "update", "upgrade") })
+        Box::pin(async move { self.action(ctx, target, "update", "upgrade").await })
     }
 
     fn remove<'a>(&'a self, ctx: &'a ProviderContext, target: &'a Target) -> BoxFuture<'a, Result<Action>> {
-        Box::pin(async move { self.action(ctx, target, "remove", "uninstall") })
+        Box::pin(async move { self.action(ctx, target, "remove", "uninstall").await })
     }
 
     fn system_upgrade<'a>(&'a self, ctx: &'a ProviderContext) -> BoxFuture<'a, Result<Option<Action>>> {
         Box::pin(async move {
+            if let Some(err) = remembered_winget_launch_error(ctx).await {
+                return Err(err);
+            }
             let Some(exe) = winget(ctx) else { return Ok(None); };
             let target = system_target(self.name());
             let outdated = self.outdated(ctx).await?;
@@ -598,7 +696,7 @@ struct ScoopApp {
     held: bool,
 }
 
-fn scoop_roots() -> (Option<PathBuf>, Option<PathBuf>) {
+pub(crate) fn scoop_roots() -> (Option<PathBuf>, Option<PathBuf>) {
     let home = env_path("USERPROFILE");
     let config = env_path("XDG_CONFIG_HOME")
         .or_else(|| home.as_ref().map(|path| path.join(".config")))
@@ -936,7 +1034,7 @@ impl Provider for ScoopProvider {
 
 struct ChocoProvider;
 
-fn choco_root() -> Option<PathBuf> {
+pub(crate) fn choco_root() -> Option<PathBuf> {
     env_path("ChocolateyInstall").or_else(|| env_path("ProgramData").map(|path| path.join("chocolatey")))
 }
 

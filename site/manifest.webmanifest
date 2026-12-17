@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "aiup | macOS AI and developer tool manager",
+  "name": "aiup | AI and developer tool manager",
   "short_name": "aiup",
-  "description": "aiup is a local-first terminal interface for scanning, updating, installing, removing, and browsing reviewed AI and developer tools on macOS, with new Linux and Windows versions.",
+  "description": "Single native Rust binary for scanning, updating, installing, removing, and browsing AI and developer tools on macOS, Linux, and Windows, with SSH fleet coordination.",
   "start_url": "/",
   "scope": "/",
   "display": "browser",

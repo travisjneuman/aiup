@@ -2,9 +2,10 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{oneshot, watch};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::config::Config;
 use crate::engine::{EngineContext, RunReport, RunRequest, history, run_update};
@@ -20,7 +21,11 @@ use crate::error::{AiupError, Result};
 use crate::paths::Paths;
 use crate::{platform, redact, timeutil};
 
-use super::protocol::{MAX_LINE, RunStream, open_regular, private_options, safe_text, saved_run};
+use super::protocol::{
+    BREAKAWAY_WARNING, MAX_LINE, RunStream, acquire_coordinator_lock, coordinator_lock_held,
+    is_link, open_regular, private_options, restore_original_path, safe_text, saved_run,
+    worker_alive,
+};
 use super::{FleetEvent, FleetHostPhase as Phase, FleetHostState, FleetOptions, FleetTarget};
 
 const SSH_FLAGS: &[&str] = &[
@@ -46,14 +51,19 @@ const SSH_OTHER_DIAGNOSTICS: &[&str] = &[
     "the fingerprint for", "host key for ",
 ];
 const RECONNECT_BACKOFF: [u64; 9] = [3, 5, 10, 15, 15, 15, 15, 15, 15];
+const MAX_TOTAL_RECONNECTS: usize = 24;
 const MAX_LOG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
-const HISTORY_MAX_AGE: u64 = 26 * 3600;
+const HISTORY_CLOCK_SKEW: u64 = 300;
 const LOG_LINE_LIMIT: usize = 200;
 const LIVE_LOG_BYTES: usize = 128 * 1024;
+const TUI_PUBLISH_INTERVAL: Duration = Duration::from_millis(75);
+const PENDING_STDERR_LIMIT: usize = 16;
 const LOG_FULL: &str = "[aiup fleet: this log reached 16 MiB; the rest is not saved]\n";
 const RUN_HEADER: &str = "aiup fleet run ";
+const RUN_FOLLOWUP: &str = "aiup fleet followup ";
 const RUN_RESULT: &str = "aiup fleet result ";
+const READONLY_LOG_SUFFIXES: &[&str] = &["dry-run", "check", "plan", "doctor", "attention", "version"];
 const TRANSPORT_DEFERRED: &str = "Deferred until remote hosts finish.";
 const LINE_CUT: &str = "[line cut, longer than 8 KiB]";
 
@@ -73,6 +83,24 @@ fn ssh_diagnostic(line: &str) -> bool {
         || SSH_PRE_ERR.iter().chain(SSH_OTHER_DIAGNOSTICS).any(|signature| line.contains(*signature))
 }
 
+fn is_benign_ssh_warning(lower: &str) -> bool {
+    [
+        "warning: permanently added",
+        "pseudo-terminal will not be allocated",
+        "warning: identity file",
+    ]
+    .iter()
+    .any(|signature| lower.contains(*signature))
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 fn clean_line(line: &str) -> String {
     let clean = safe_text(line).replace('\n', " ");
     cap_line(clean, MAX_LINE - 1)
@@ -90,9 +118,15 @@ fn display_line(line: &str) {
     let _ = writeln!(out, "{line}").and_then(|()| out.flush());
 }
 
-struct Reporter {
-    states: Mutex<Vec<FleetHostState>>,
+struct PublishState {
     tx: Option<watch::Sender<Vec<FleetHostState>>>,
+    last_sent: Instant,
+}
+
+struct Reporter {
+    states: Vec<Mutex<FleetHostState>>,
+    publish: Mutex<PublishState>,
+    dirty: AtomicBool,
     plain: bool,
 }
 
@@ -100,7 +134,7 @@ impl Reporter {
     fn new(
         targets: Vec<FleetTarget>, tx: Option<watch::Sender<Vec<FleetHostState>>>, plain: bool,
     ) -> Self {
-        let states: Vec<_> = targets.into_iter().map(|target| FleetHostState {
+        let initial: Vec<_> = targets.into_iter().map(|target| FleetHostState {
             host: target.host,
             is_local: target.is_local,
             run_id: timeutil::new_uuid_v4(),
@@ -121,58 +155,127 @@ impl Reporter {
             exit_code: None,
         }).collect();
         if let Some(tx) = &tx {
-            tx.send_replace(states.clone());
+            tx.send_replace(initial.clone());
         }
-        Self { states: Mutex::new(states), plain: plain || tx.is_none(), tx }
+        let plain = plain || tx.is_none();
+        let states = initial.into_iter().map(Mutex::new).collect();
+        Self {
+            states,
+            publish: Mutex::new(PublishState { tx, last_sent: Instant::now() }),
+            dirty: AtomicBool::new(false),
+            plain,
+        }
     }
 
     fn snapshot(&self) -> Vec<FleetHostState> {
-        self.states.lock().unwrap_or_else(|err| err.into_inner()).clone()
+        self.states
+            .iter()
+            .map(|slot| slot.lock().unwrap_or_else(|err| err.into_inner()).clone())
+            .collect()
+    }
+
+    fn host_snapshot(&self, index: usize) -> FleetHostState {
+        self.states[index].lock().unwrap_or_else(|err| err.into_inner()).clone()
+    }
+
+    fn publish_now(&self) {
+        let mut publish = self.publish.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(tx) = &publish.tx {
+            self.dirty.store(false, Ordering::Release);
+            tx.send_replace(self.snapshot());
+            publish.last_sent = Instant::now();
+        }
+    }
+
+    fn publish_if_due(&self) {
+        if self.plain {
+            return;
+        }
+        let Ok(mut publish) = self.publish.try_lock() else {
+            return;
+        };
+        if publish.tx.is_some()
+            && self.dirty.load(Ordering::Acquire)
+            && publish.last_sent.elapsed() >= TUI_PUBLISH_INTERVAL
+        {
+            self.dirty.store(false, Ordering::Release);
+            publish.last_sent = Instant::now();
+            if let Some(tx) = &publish.tx {
+                tx.send_replace(self.snapshot());
+            }
+        }
     }
 
     fn change(&self, index: usize, update: impl FnOnce(&mut FleetHostState)) {
-        let mut states = self.states.lock().unwrap_or_else(|err| err.into_inner());
-        update(&mut states[index]);
-        if let Some(tx) = &self.tx {
-            tx.send_replace(states.clone());
+        let phase_changed = {
+            let mut state = self.states[index].lock().unwrap_or_else(|err| err.into_inner());
+            let before = state.phase;
+            update(&mut state);
+            state.phase != before
+        };
+        if !self.plain {
+            if phase_changed {
+                self.publish_now();
+            } else {
+                self.dirty.store(true, Ordering::Release);
+                self.publish_if_due();
+            }
         }
     }
 }
 
-fn log_path(paths: &Paths, host: &str) -> PathBuf {
+fn log_stem(host: &str) -> String {
     let host = host.to_ascii_lowercase();
     let label: String = host.chars().take(64).map(|ch| {
         if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') { ch } else { '_' }
     }).collect();
     let hash = Sha256::digest(host.as_bytes());
-    paths.fleet_dir.join(format!("host-{label}-{:016x}.log",
-        u64::from_be_bytes([hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7]])))
+    format!(
+        "host-{label}-{:016x}",
+        u64::from_be_bytes([hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7]])
+    )
+}
+
+fn log_path(paths: &Paths, host: &str) -> PathBuf {
+    paths.fleet_dir.join(format!("{}.log", log_stem(host)))
+}
+
+fn log_path_for_mode(paths: &Paths, host: &str, mode: &str, dry_run: bool) -> PathBuf {
+    if mutates(mode) && !dry_run {
+        log_path(paths, host)
+    } else {
+        let suffix = if dry_run { "dry-run" } else { mode };
+        paths.fleet_dir.join(format!("{}-{suffix}.log", log_stem(host)))
+    }
 }
 
 struct FleetLog {
-    file: File,
+    file: BufWriter<File>,
     saved: usize,
     full: bool,
 }
 
 impl FleetLog {
-    fn create(paths: &Paths, host: &str, run_id: &str) -> Result<Self> {
-        let path = log_path(paths, host);
+    fn create(path: &Path, run_id: &str) -> Result<Self> {
         let next = path.with_extension(format!("{run_id}.next"));
         let mut file = private_options().write(true).create_new(true).open(&next)?;
         let header = format!("{RUN_HEADER}{run_id}\n");
         let result = file.write_all(header.as_bytes()).and_then(|()| file.flush());
         drop(file);
-        if let Err(err) = result.and_then(|()| fs::rename(&next, &path)) {
+        if let Err(err) = result.and_then(|()| fs::rename(&next, path)) {
             let _ = fs::remove_file(next);
             return Err(err.into());
         }
-        let file = private_options().append(true).open(&path)?;
-        Ok(Self { file, saved: header.len(), full: false })
+        let file = private_options().append(true).open(path)?;
+        Ok(Self {
+            file: BufWriter::with_capacity(16 * 1024, file),
+            saved: header.len(),
+            full: false,
+        })
     }
 
     fn append(&mut self, line: &str) -> io::Result<()> {
-        const FOOTER_RESERVE: usize = 96;
+        const FOOTER_RESERVE: usize = 192;
         if self.full {
             return Ok(());
         }
@@ -186,9 +289,47 @@ impl FleetLog {
         Ok(())
     }
 
-    fn finish(&mut self, phase: Phase) -> io::Result<()> {
-        writeln!(self.file, "{RUN_RESULT}{}", phase_text(phase))
+    fn record_followup(&mut self, followup_id: &str) -> io::Result<()> {
+        writeln!(self.file, "{RUN_FOLLOWUP}{followup_id}")?;
+        self.file.flush()
     }
+
+    fn finish(&mut self, phase: Phase) -> io::Result<()> {
+        writeln!(self.file, "{RUN_RESULT}{}", phase_text(phase))?;
+        self.file.flush()
+    }
+}
+
+impl Drop for FleetLog {
+    fn drop(&mut self) {
+        let _ = self.file.flush();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FollowupBaseline {
+    updated: usize,
+    warnings: usize,
+    failed: usize,
+    deferred: usize,
+    total: usize,
+}
+
+fn push_state_line(state: &mut FleetHostState, line: String, log_bytes: &mut usize) {
+    *log_bytes = log_bytes.saturating_add(line.len());
+    state.log_lines.push(line);
+    if state.log_lines.len() <= LOG_LINE_LIMIT && *log_bytes <= LIVE_LOG_BYTES {
+        return;
+    }
+    let mut bytes = 0;
+    let keep = state.log_lines.iter().rev().take(LOG_LINE_LIMIT)
+        .take_while(|line| {
+            bytes += line.len();
+            bytes <= LIVE_LOG_BYTES
+        }).count();
+    let excess = state.log_lines.len() - keep;
+    drop(state.log_lines.drain(..excess));
+    *log_bytes = state.log_lines.iter().map(String::len).sum();
 }
 
 struct HostRun {
@@ -200,14 +341,24 @@ struct HostRun {
     started_epoch: u64,
     raw_seen: usize,
     log: Option<FleetLog>,
+    log_bytes: usize,
+    seen_failed: usize,
+    seen_cancelled: usize,
+    breakaway_degraded: bool,
+    baseline: Option<FollowupBaseline>,
 }
 
 impl HostRun {
-    fn new(paths: &Paths, reporter: Arc<Reporter>, index: usize, state: FleetHostState) -> Self {
-        let log = FleetLog::create(paths, &state.host, &state.run_id);
+    fn new(
+        paths: &Paths, reporter: Arc<Reporter>, index: usize, state: FleetHostState,
+        mode: &str, dry_run: bool,
+    ) -> Self {
+        let path = log_path_for_mode(paths, &state.host, mode, dry_run);
+        let log = FleetLog::create(&path, &state.run_id);
         let mut run = Self {
             reporter, index, host: state.host, run_id: state.run_id, started: Instant::now(),
-            started_epoch: timeutil::unix_secs(), raw_seen: 0, log: None,
+            started_epoch: timeutil::unix_secs(), raw_seen: 0, log: None, log_bytes: 0,
+            seen_failed: 0, seen_cancelled: 0, breakaway_degraded: false, baseline: None,
         };
         match log {
             Ok(log) => run.log = Some(log),
@@ -223,24 +374,47 @@ impl HostRun {
         });
     }
 
-    fn line(&mut self, line: &str) {
-        let line = cap_line(clean_line(line), MAX_LINE - self.host.len() - 4);
-        let labelled = format!("[{}] {line}", self.host);
+    fn begin_followup(&mut self, followup_id: &str) {
+        let snapshot = self.reporter.host_snapshot(self.index);
+        self.baseline = Some(FollowupBaseline {
+            updated: snapshot.updated,
+            warnings: snapshot.warnings,
+            failed: snapshot.failed,
+            deferred: snapshot.deferred,
+            total: snapshot.total,
+        });
+        self.seen_failed = 0;
+        self.seen_cancelled = 0;
         if let Some(log) = &mut self.log {
-            if log.append(&labelled).is_err() {
+            if log.record_followup(followup_id).is_err() {
                 self.log = None;
             }
         }
-        self.change(|state| {
-            state.log_lines.push(line);
-            let mut bytes = 0;
-            let keep = state.log_lines.iter().rev().take(LOG_LINE_LIMIT)
-                .take_while(|line| {
-                    bytes += line.len();
-                    bytes <= LIVE_LOG_BYTES
-                }).count();
-            let excess = state.log_lines.len() - keep;
-            drop(state.log_lines.drain(..excess));
+    }
+
+    fn format_log_line(&self, cleaned: String) -> (String, String) {
+        let limit = MAX_LINE.saturating_sub(self.host.len() + 4).max(LINE_CUT.len() + 2);
+        let line = cap_line(cleaned, limit);
+        let labelled = format!("[{}] {line}", self.host);
+        (line, labelled)
+    }
+
+    fn append_file_log(&mut self, labelled: &str) {
+        if let Some(log) = &mut self.log {
+            if log.append(labelled).is_err() {
+                self.log = None;
+            }
+        }
+    }
+
+    fn line(&mut self, line: &str) {
+        let (line, labelled) = self.format_log_line(clean_line(line));
+        self.append_file_log(&labelled);
+        let elapsed = self.started.elapsed().as_secs();
+        let log_bytes = &mut self.log_bytes;
+        self.reporter.change(self.index, |state| {
+            state.elapsed_secs = elapsed.max(state.elapsed_secs);
+            push_state_line(state, line, log_bytes);
         });
         if self.reporter.plain {
             display_line(&labelled);
@@ -249,10 +423,18 @@ impl HostRun {
 
     fn finish(&mut self, phase: Phase, code: i32, note: &str) {
         let note = clean_line(note);
-        if !note.is_empty() {
-            self.line(&note);
+        let formatted = (!note.is_empty()).then(|| self.format_log_line(note.clone()));
+        if let Some((_, labelled)) = &formatted {
+            self.append_file_log(labelled);
         }
-        self.change(|state| {
+        let elapsed = self.started.elapsed().as_secs();
+        let log_bytes = &mut self.log_bytes;
+        let line_for_state = formatted.as_ref().map(|(line, _)| line.clone());
+        self.reporter.change(self.index, |state| {
+            state.elapsed_secs = elapsed.max(state.elapsed_secs);
+            if let Some(line) = line_for_state {
+                push_state_line(state, line, log_bytes);
+            }
             state.phase = phase;
             state.exit_code = Some(code);
             if !note.is_empty() {
@@ -260,6 +442,11 @@ impl HostRun {
             }
             state.current_tool.clear();
         });
+        if let Some((_, labelled)) = &formatted {
+            if self.reporter.plain {
+                display_line(labelled);
+            }
+        }
         if let Some(log) = &mut self.log {
             let _ = log.finish(phase);
         }
@@ -269,10 +456,67 @@ impl HostRun {
         self.finish(if code == 0 { Phase::Done } else { Phase::Failed }, code, note);
     }
 
+    fn heartbeat_reconnected(&self, elapsed_secs: Option<u64>) {
+        self.change(|state| {
+            state.reconnected = true;
+            if matches!(state.phase, Phase::Connecting | Phase::Reconnecting) {
+                state.phase = Phase::Running;
+            }
+            if let Some(elapsed) = elapsed_secs {
+                state.elapsed_secs = state.elapsed_secs.max(elapsed);
+            }
+        });
+    }
+
     fn event(&mut self, event: &FleetEvent, reconnected: bool) {
         let tool = event.tool.as_deref().map(clean_line);
         let message = event.message.as_deref().or(event.note.as_deref());
-        self.change(|state| {
+        if event.event_type == "log"
+            && event.level.as_deref() == Some("warning")
+            && message.is_some_and(|text| text.contains(BREAKAWAY_WARNING))
+        {
+            self.breakaway_degraded = true;
+        }
+        let raw_line = if let Some(msg) = message.or(event.reason.as_deref()).filter(|line| !line.is_empty()) {
+            Some(clean_line(msg))
+        } else {
+            match event.event_type.as_str() {
+                "run_started" => Some("run started".to_owned()),
+                "phase" => event.phase.as_deref().map(clean_line),
+                "tool_start" => tool.as_deref().map(|tool| {
+                    format!("[{}/{}] {tool}", event.idx.unwrap_or(0), event.total.unwrap_or(0))
+                }),
+                "tool_done" => match (&tool, &event.result) {
+                    (Some(tool), Some(result)) => Some(format!("{tool}: {}", clean_line(result))),
+                    _ => None,
+                },
+                "sudo_needed" => Some("deferred: sudo password".to_owned()),
+                "reboot_needed" => Some("reboot needed".to_owned()),
+                _ => None,
+            }
+        };
+        let formatted = raw_line.map(|line| self.format_log_line(line));
+        if let Some((_, labelled)) = &formatted {
+            self.append_file_log(labelled);
+        }
+
+        if event.event_type == "tool_done" {
+            match event.result.as_deref() {
+                Some("failed") => self.seen_failed = self.seen_failed.saturating_add(1),
+                Some("cancelled") => self.seen_cancelled = self.seen_cancelled.saturating_add(1),
+                _ => {}
+            }
+            if let Some(base) = &mut self.baseline {
+                base.deferred = base.deferred.saturating_sub(1);
+            }
+        }
+        let seen_failed_total = self.seen_failed.saturating_add(self.seen_cancelled);
+        let baseline = self.baseline;
+        let elapsed_now = self.started.elapsed().as_secs();
+        let line_for_state = formatted.as_ref().map(|(line, _)| line.clone());
+        let log_bytes = &mut self.log_bytes;
+        self.reporter.change(self.index, |state| {
+            state.elapsed_secs = elapsed_now.max(state.elapsed_secs);
             state.reconnected |= reconnected;
             if matches!(state.phase, Phase::Connecting | Phase::Reconnecting) {
                 state.phase = Phase::Running;
@@ -280,25 +524,56 @@ impl HostRun {
             if let Some(tool) = &tool {
                 state.current_tool.clone_from(tool);
             }
-            if let Some(idx) = event.idx { state.idx = idx; }
-            if let Some(total) = event.total { state.total = total; }
-            if let Some(elapsed) = event.elapsed_secs { state.elapsed_secs = state.elapsed_secs.max(elapsed); }
+            if let Some(base) = baseline {
+                if let Some(total) = event.total {
+                    state.total = base.total.max(total);
+                }
+                if let Some(idx) = event.idx {
+                    let sub_total = event.total.unwrap_or(idx).max(idx);
+                    state.idx = state.total.saturating_sub(sub_total.saturating_sub(idx));
+                }
+            } else {
+                if let Some(idx) = event.idx { state.idx = idx; }
+                if let Some(total) = event.total { state.total = total; }
+            }
+            if let Some(elapsed) = event.elapsed_secs {
+                state.elapsed_secs = state.elapsed_secs.max(elapsed);
+            }
             if event.event_type == "tool_done" {
                 let result = event.result.as_deref();
                 match result {
                     Some("updated" | "installed" | "self-updated") => state.updated += 1,
                     Some("failed" | "cancelled") => state.failed += 1,
-                    Some("deferred") => state.deferred += 1,
                     _ => {}
+                }
+                if let Some(base) = baseline {
+                    state.deferred = if result == Some("deferred") {
+                        base.deferred.saturating_add(1)
+                    } else {
+                        base.deferred
+                    };
+                } else if result == Some("deferred") {
+                    state.deferred += 1;
                 }
                 if event.warning == Some(true) || result == Some("warning") {
                     state.warnings += 1;
                 }
             }
-            if let Some(updated) = event.updated { state.updated = updated; }
-            if let Some(warnings) = event.warnings { state.warnings = warnings; }
-            if let Some(failed) = event.failed { state.failed = failed; }
-            if let Some(deferred) = event.deferred { state.deferred = deferred; }
+            if let Some(base) = baseline {
+                if let Some(updated) = event.updated { state.updated = base.updated.saturating_add(updated); }
+                if let Some(warnings) = event.warnings { state.warnings = base.warnings.saturating_add(warnings); }
+                if let Some(failed) = event.failed {
+                    state.failed = base.failed.saturating_add(failed.max(seen_failed_total));
+                }
+                if let Some(deferred) = event.deferred { state.deferred = base.deferred.saturating_add(deferred); }
+            } else {
+                if let Some(updated) = event.updated { state.updated = updated; }
+                if let Some(warnings) = event.warnings { state.warnings = warnings; }
+                if let Some(failed) = event.failed {
+                    state.failed = failed.max(seen_failed_total);
+                }
+                if let Some(deferred) = event.deferred { state.deferred = deferred; }
+            }
             if let Some(reboot_needed) = event.reboot_needed { state.reboot_needed |= reboot_needed; }
             if event.is_terminal() {
                 if let Some(message) = message.or(event.reason.as_deref()) {
@@ -320,28 +595,13 @@ impl HostRun {
                 }
                 _ => {}
             }
+            if let Some(line) = line_for_state {
+                push_state_line(state, line, log_bytes);
+            }
         });
-        if let Some(message) = message.or(event.reason.as_deref()).filter(|line| !line.is_empty()) {
-            self.line(message);
-        } else {
-            match event.event_type.as_str() {
-                "run_started" => self.line("run started"),
-                "phase" => {
-                    if let Some(phase) = &event.phase { self.line(phase); }
-                }
-                "tool_start" => {
-                    if let Some(tool) = &tool {
-                        self.line(&format!("[{}/{}] {tool}", event.idx.unwrap_or(0), event.total.unwrap_or(0)));
-                    }
-                }
-                "tool_done" => {
-                    if let (Some(tool), Some(result)) = (&tool, &event.result) {
-                        self.line(&format!("{tool}: {result}"));
-                    }
-                }
-                "sudo_needed" => self.line("deferred: sudo password"),
-                "reboot_needed" => self.line("reboot needed"),
-                _ => {}
+        if let Some((_, labelled)) = &formatted {
+            if self.reporter.plain {
+                display_line(labelled);
             }
         }
     }
@@ -358,11 +618,13 @@ fn push_reason(state: &mut FleetHostState, reason: &str) {
 
 fn remote_word(word: &str) -> Result<String> {
     // OpenSSH submits a single command string to the remote login shell.
-    // These characters are literal in POSIX shells, PowerShell, and cmd.exe.
-    let safe = |b: u8| b.is_ascii_alphanumeric() || b"._/:,@+=-".contains(&b);
-    if !word.is_empty() && word.bytes().all(safe) {
+    // Keep unquoted words to characters literal in POSIX shells, PowerShell, and cmd.exe,
+    // and double-quote words with spaces or PowerShell/cmd delimiters (`,`, `=`, `@`).
+    let unquoted = |b: u8| b.is_ascii_alphanumeric() || b"._/:+-".contains(&b);
+    let quotable = |b: u8| unquoted(b) || b" ,=@".contains(&b);
+    if !word.is_empty() && word.bytes().all(unquoted) {
         Ok(word.to_owned())
-    } else if word.bytes().all(|b| safe(b) || b == b' ') {
+    } else if word.bytes().all(quotable) {
         Ok(format!("\"{word}\""))
     } else {
         Err(AiupError::Usage("fleet argument contains unsupported shell characters".to_owned()))
@@ -461,6 +723,78 @@ enum ProcessEnd {
     TimedOut,
 }
 
+struct PumpProcessGuard {
+    #[cfg(unix)]
+    pgid: Option<libc::pid_t>,
+    #[cfg(windows)]
+    job: Option<platform::windows::JobGuard>,
+}
+
+impl PumpProcessGuard {
+    fn attach(child: &tokio::process::Child) -> Self {
+        #[cfg(unix)]
+        {
+            let pgid = child
+                .id()
+                .and_then(|pid| libc::pid_t::try_from(pid).ok())
+                .filter(|&pid| pid > 1 && pid as u32 != std::process::id());
+            Self { pgid }
+        }
+        #[cfg(windows)]
+        {
+            let job = child.id().and_then(platform::windows::attach_job_object);
+            Self { job }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = child;
+            Self {}
+        }
+    }
+
+    fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+        #[cfg(windows)]
+        if let Some(job) = &mut self.job {
+            job.disarm();
+        }
+    }
+
+    async fn terminate(&mut self, child: &mut tokio::process::Child) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            // SAFETY: The child created its own session/process group via `setsid()`.
+            let _ = unsafe { libc::killpg(pgid, libc::SIGTERM) };
+            if tokio::time::timeout(Duration::from_millis(400), child.wait()).await.is_ok() {
+                self.pgid = None;
+                return;
+            }
+            // SAFETY: Escalate to SIGKILL on the isolated process group.
+            let _ = unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            self.pgid = None;
+        }
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        let _ = child.kill().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    }
+}
+
+impl Drop for PumpProcessGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            // SAFETY: The child created its own session/process group via `setsid()`.
+            let _ = unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        }
+    }
+}
+
 async fn pump(
     mut command: Command,
     raw_seen: &mut usize,
@@ -468,7 +802,18 @@ async fn pump(
     mut on_line: impl FnMut(&[u8], bool),
 ) -> Result<ProcessEnd> {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    #[cfg(unix)]
+    // SAFETY: `setsid()` is async-signal-safe and isolates the child's process group/session.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let mut child = command.spawn()?;
+    let mut guard = PumpProcessGuard::attach(&child);
     let mut stdout = child.stdout.take().expect("stdout was piped");
     let mut stderr = child.stderr.take().expect("stderr was piped");
     let mut out_buf = [0; 4096];
@@ -489,6 +834,7 @@ async fn pump(
             }
             status = child.wait(), if exit.is_none() => {
                 exit = Some(status?.code().unwrap_or(1));
+                guard.disarm();
                 deadline = Some(tokio::time::Instant::now() + Duration::from_millis(500));
                 continue;
             }
@@ -498,7 +844,7 @@ async fn pump(
                 }
             }, if deadline.is_some() => {
                 if exit.is_none() {
-                    let _ = child.kill().await;
+                    guard.terminate(&mut child).await;
                     return Ok(ProcessEnd::TimedOut);
                 }
                 break;
@@ -512,7 +858,7 @@ async fn pump(
             Ok(count) => {
                 *raw_seen += count;
                 if *raw_seen > MAX_CAPTURE_BYTES {
-                    let _ = child.kill().await;
+                    guard.terminate(&mut child).await;
                     return Ok(ProcessEnd::TooMuchOutput);
                 }
                 if exit.is_none() {
@@ -538,27 +884,52 @@ enum Wire {
 #[derive(Default)]
 struct RemoteStream {
     wire: Wire,
+    expect_v2: bool,
     last_seq: u64,
+    saw_v2_activity: bool,
     terminal: Option<i32>,
+    terminal_aborted: bool,
     legacy_started: bool,
     legacy_explicit: bool,
     ssh_pre_failed: bool,
+    ssh_diag_this_call: bool,
     v2_rejected: bool,
     shell_without_aiup: bool,
+    pending_stderr: Vec<String>,
+    last_attach_ssh_err: Option<String>,
 }
 
 impl RemoteStream {
+    fn new(expect_v2: bool) -> Self {
+        Self { expect_v2, ..Self::default() }
+    }
+
+    fn flush_pending(&mut self, run: &mut HostRun) {
+        for line in self.pending_stderr.drain(..) {
+            run.line(&line);
+        }
+    }
+
     fn line(&mut self, run: &mut HostRun, bytes: &[u8], is_stderr: bool, attaching: bool) {
         if !is_stderr && !self.legacy_explicit && bytes.len() < MAX_LINE {
             if let Ok(event) = serde_json::from_slice::<FleetEvent>(bytes) {
                 if event.is_valid_for(&run.run_id) {
                     self.wire = Wire::V2;
+                    self.saw_v2_activity = true;
+                    self.pending_stderr.clear();
                     if event.seq > self.last_seq && self.terminal.is_none() {
                         self.last_seq = event.seq;
                         run.event(&event, attaching);
                         if event.is_terminal() {
                             self.terminal = Some(event.terminal_code());
+                            self.terminal_aborted = event.event_type == "run_aborted";
                         }
+                    } else if attaching
+                        && self.terminal.is_none()
+                        && event.seq == self.last_seq
+                        && event.event_type == "heartbeat"
+                    {
+                        run.heartbeat_reconnected(event.elapsed_secs);
                     }
                     return;
                 }
@@ -568,17 +939,27 @@ impl RemoteStream {
         let raw = String::from_utf8_lossy(bytes);
         let line = clean_line(&raw);
         let lower = line.trim().to_ascii_lowercase();
-        self.ssh_pre_failed |= SSH_PRE_ERR.iter().any(|signature| lower.contains(*signature));
-        if self.wire == Wire::Unknown && !lower.is_empty() && !ssh_diagnostic(&lower) {
+        let is_ssh_pre = SSH_PRE_ERR.iter().any(|signature| lower.contains(*signature));
+        let is_ssh_diag = ssh_diagnostic(&lower);
+        self.ssh_pre_failed |= is_ssh_pre;
+        self.ssh_diag_this_call |= is_ssh_diag;
+
+        if self.wire != Wire::V2 && !lower.is_empty() && !is_ssh_diag {
             let rejects_option = ["unknown", "unexpected", "unrecognized", "invalid", "unsupported", "no such"]
                 .iter().any(|word| lower.contains(*word));
             if rejects_option && (lower.contains("--events-jsonl") || lower.contains("--run-id")) {
                 self.v2_rejected = true;
-            } else if lower.contains("command not found") || lower.contains("not recognized as an internal or external command")
+            } else if lower.contains("command not found")
+                || lower.contains("not recognized as an internal or external command")
+                || (lower.contains("not recognized as") && lower.contains("cmdlet"))
                 || lower.contains("aiup: not found")
+                || (lower.contains("no such file or directory") && lower.contains("aiup"))
             {
                 self.shell_without_aiup = true;
-            } else if !attaching && !self.v2_rejected
+            } else if !self.expect_v2
+                && !attaching
+                && self.wire == Wire::Unknown
+                && !self.v2_rejected
                 && (legacy_run_line(&lower) || (!is_stderr && legacy_stdout(&lower)))
             {
                 self.wire = Wire::LegacyV1;
@@ -587,9 +968,24 @@ impl RemoteStream {
                 run.change(|state| state.phase = Phase::Running);
             }
         }
-        if self.wire == Wire::LegacyV1 && !ssh_diagnostic(&lower) {
+        if self.wire == Wire::LegacyV1 && !is_ssh_diag {
             self.legacy_explicit |= legacy_run_line(&lower);
-            legacy_progress(run, &line);
+            legacy_progress(run, &line, is_legacy_summary_line(&line));
+        }
+        if is_stderr && is_benign_ssh_warning(&lower) {
+            return;
+        }
+        if attaching && is_stderr && is_ssh_diag {
+            if self.last_attach_ssh_err.as_deref() == Some(line.as_str()) {
+                return;
+            }
+            self.last_attach_ssh_err = Some(line.clone());
+        }
+        if self.expect_v2 && self.wire == Wire::Unknown {
+            if !lower.is_empty() && self.pending_stderr.len() < PENDING_STDERR_LIMIT {
+                self.pending_stderr.push(line);
+            }
+            return;
         }
         run.line(&line);
     }
@@ -610,7 +1006,7 @@ fn legacy_stdout(line: &str) -> bool {
             .any(|prefix| line.starts_with(*prefix))
 }
 
-fn legacy_progress(run: &HostRun, line: &str) {
+fn legacy_progress(run: &HostRun, line: &str, is_summary: bool) {
     let trimmed = line.trim();
     let lower = trimmed.to_ascii_lowercase();
     run.change(|state| {
@@ -633,24 +1029,68 @@ fn legacy_progress(run: &HostRun, line: &str) {
         } else if lower.contains("deferred") && lower.contains("run aiup") {
             push_reason(state, trimmed);
         }
-        apply_legacy_counts(state, trimmed);
+        if is_summary {
+            apply_legacy_counts(state, trimmed);
+        }
     });
+}
+
+fn count_legacy_metric_pairs(summary: &str) -> usize {
+    let fields: Vec<_> = summary
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .filter(|word| !word.is_empty())
+        .collect();
+    fields.windows(2).filter(|pair| {
+        pair[0].parse::<usize>().is_ok()
+            && matches!(
+                pair[1].to_ascii_lowercase().as_str(),
+                "updated" | "warning" | "warnings" | "failed" | "cancelled" | "deferred"
+            )
+    }).count()
+}
+
+fn is_legacy_summary_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('[') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let has_summary_prefix = [
+        "summary:", "done", "complete", "completed", "finished", "interrupted", "aborted", "totals:",
+    ]
+    .iter()
+    .any(|prefix| {
+        lower.strip_prefix(*prefix).is_some_and(|rest| {
+            rest.is_empty() || !rest.as_bytes()[0].is_ascii_alphanumeric()
+        })
+    });
+    let has_sep = trimmed.contains('\u{00b7}') || trimmed.contains('\u{fffd}');
+    let pairs = count_legacy_metric_pairs(trimmed);
+    (has_summary_prefix && pairs >= 1) || (has_sep && pairs >= 2)
 }
 
 fn apply_legacy_counts(state: &mut FleetHostState, summary: &str) {
     // v1 separates counts with a middle dot, or the replacement character on old consoles.
     let fields: Vec<_> = summary.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
         .filter(|word| !word.is_empty()).collect();
+    let mut saw_failed = false;
+    let mut failed_total = 0usize;
     for pair in fields.windows(2) {
-        if let Ok(count) = pair[0].parse() {
+        if let Ok(count) = pair[0].parse::<usize>() {
             match pair[1].to_ascii_lowercase().as_str() {
                 "updated" => state.updated = count,
                 "warning" | "warnings" => state.warnings = count,
-                "failed" | "cancelled" => state.failed = state.failed.max(count),
+                "failed" | "cancelled" => {
+                    saw_failed = true;
+                    failed_total = failed_total.saturating_add(count);
+                }
                 "deferred" => state.deferred = count,
                 _ => {}
             }
         }
+    }
+    if saw_failed {
+        state.failed = failed_total;
     }
 }
 
@@ -658,9 +1098,12 @@ async fn stream_remote(
     run: &mut HostRun, stream: &mut RemoteStream, words: &[String], attach: bool,
 ) -> Result<ProcessEnd> {
     let command = ssh_command(&run.host, words)?;
+    stream.ssh_diag_this_call = false;
     let mut bytes_seen = run.raw_seen;
+    // Rely on OpenSSH ServerAliveInterval/ServerAliveCountMax instead of a fixed idle kill
+    // so quiet read-only runs and longer heartbeat intervals are not terminated.
     let result = pump(
-        command, &mut bytes_seen, attach.then_some(Duration::from_secs(60)),
+        command, &mut bytes_seen, None,
         |line, is_stderr| stream.line(run, line, is_stderr, attach),
     ).await;
     run.raw_seen = bytes_seen;
@@ -672,8 +1115,16 @@ fn capture_exhausted(run: &mut HostRun, connected: bool) {
     run.finish(phase, 1, "stopped: too much output");
 }
 
+fn post_drop_terminal_note(run: &HostRun, stream: &RemoteStream) -> &'static str {
+    if stream.terminal_aborted && run.breakaway_degraded {
+        "remote run stopped after SSH disconnect (Windows job breakaway unavailable)"
+    } else {
+        ""
+    }
+}
+
 async fn run_remote(run: &mut HostRun, opts: &FleetOptions, mode: &str) {
-    let mut stream = RemoteStream::default();
+    let mut stream = RemoteStream::new(true);
     let mut words = vec!["--events-jsonl".to_owned(), "--run-id".to_owned(), run.run_id.clone()];
     words.extend(fleet_words(opts, mode, false));
     let mut outcome = stream_remote(run, &mut stream, &words, false).await;
@@ -682,7 +1133,7 @@ async fn run_remote(run: &mut HostRun, opts: &FleetOptions, mode: &str) {
     {
         // An explicit parse failure proves the old executable did not start the run.
         run.line("remote aiup uses the v1 output format");
-        stream = RemoteStream::default();
+        stream = RemoteStream::new(false);
         outcome = stream_remote(run, &mut stream, &fleet_words(opts, mode, true), false).await;
     }
 
@@ -690,6 +1141,34 @@ async fn run_remote(run: &mut HostRun, opts: &FleetOptions, mode: &str) {
         run.complete(code, "");
         return;
     }
+
+    // If SSH dropped mid-session before the first v2 event arrived, probe attach once (read-only)
+    // without ever replaying the remote command.
+    if stream.expect_v2
+        && stream.wire == Wire::Unknown
+        && !stream.ssh_pre_failed
+        && !stream.shell_without_aiup
+        && !stream.v2_rejected
+        && matches!(outcome, Ok(ProcessEnd::Exit(255)))
+    {
+        let attach_words = vec![
+            "attach".to_owned(), run.run_id.clone(), "--from-seq".to_owned(),
+            "0".to_owned(), "--wait".to_owned(),
+        ];
+        stream.saw_v2_activity = false;
+        let probe = stream_remote(run, &mut stream, &attach_words, true).await;
+        if let Some(code) = stream.terminal {
+            run.complete(code, post_drop_terminal_note(run, &stream));
+            return;
+        }
+        if matches!(probe, Ok(ProcessEnd::TooMuchOutput)) {
+            capture_exhausted(run, true);
+            return;
+        }
+    }
+
+    stream.flush_pending(run);
+
     let connected = stream.wire == Wire::V2 || stream.legacy_explicit
         || (stream.legacy_started && !stream.ssh_pre_failed);
     match outcome {
@@ -702,8 +1181,18 @@ async fn run_remote(run: &mut HostRun, opts: &FleetOptions, mode: &str) {
             return;
         }
         Ok(ProcessEnd::Exit(code)) if stream.wire != Wire::V2 && code != 255 => {
-            let note = if stream.shell_without_aiup { "remote aiup is unavailable" } else { "" };
-            run.complete(code, note);
+            if stream.shell_without_aiup {
+                run.complete(if code == 0 { 1 } else { code }, "remote aiup is unavailable");
+                return;
+            }
+            if code == 0
+                && (stream.wire == Wire::Unknown
+                    || (!stream.legacy_explicit && mode != "version" && !stream.legacy_started))
+            {
+                run.complete(1, "remote aiup exited without reporting a result");
+                return;
+            }
+            run.complete(code, "");
             return;
         }
         _ if !connected => {
@@ -719,7 +1208,12 @@ async fn run_remote(run: &mut HostRun, opts: &FleetOptions, mode: &str) {
 
     run.line("SSH disconnected during the run; waiting to reconnect");
     let mut legacy_run_id = None;
-    for delay in RECONNECT_BACKOFF {
+    let mut consecutive = 0usize;
+    let mut total_attempts = 0usize;
+    while consecutive < RECONNECT_BACKOFF.len() && total_attempts < MAX_TOTAL_RECONNECTS {
+        let delay = RECONNECT_BACKOFF[consecutive];
+        consecutive += 1;
+        total_attempts += 1;
         run.change(|state| state.phase = Phase::Reconnecting);
         tokio::time::sleep(Duration::from_secs(delay)).await;
         if stream.wire == Wire::LegacyV1 {
@@ -734,7 +1228,9 @@ async fn run_remote(run: &mut HostRun, opts: &FleetOptions, mode: &str) {
                     let Some(entry) = parse_history(&history) else {
                         continue;
                     };
-                    if run.started_epoch.saturating_sub(entry.started) > HISTORY_MAX_AGE
+                    let now = timeutil::unix_secs();
+                    if run.started_epoch.saturating_sub(entry.started) > HISTORY_CLOCK_SKEW
+                        || entry.started > now.saturating_add(HISTORY_CLOCK_SKEW)
                         || legacy_run_id.as_ref().is_some_and(|id: &String| id != &entry.run_id)
                     {
                         continue;
@@ -742,7 +1238,7 @@ async fn run_remote(run: &mut HostRun, opts: &FleetOptions, mode: &str) {
                     legacy_run_id = Some(entry.run_id);
                     match entry.status {
                         "complete" | "done" => {
-                            legacy_progress(run, entry.summary);
+                            legacy_progress(run, entry.summary, true);
                             let mut failed = false;
                             run.change(|state| {
                                 state.reconnected = true;
@@ -770,22 +1266,47 @@ async fn run_remote(run: &mut HostRun, opts: &FleetOptions, mode: &str) {
                 "attach".to_owned(), run.run_id.clone(), "--from-seq".to_owned(),
                 stream.last_seq.to_string(), "--wait".to_owned(),
             ];
+            let seq_before = stream.last_seq;
+            stream.saw_v2_activity = false;
             let outcome = stream_remote(run, &mut stream, &words, true).await;
             if let Some(code) = stream.terminal {
-                run.complete(code, "");
+                run.complete(code, post_drop_terminal_note(run, &stream));
                 return;
             }
-            if matches!(outcome, Ok(ProcessEnd::TooMuchOutput)) {
-                capture_exhausted(run, true);
-                return;
+            match outcome {
+                Ok(ProcessEnd::TooMuchOutput) => {
+                    capture_exhausted(run, true);
+                    return;
+                }
+                Ok(ProcessEnd::Exit(code))
+                    if code != 0
+                        && code != 255
+                        && !(129..=192).contains(&code)
+                        && !stream.ssh_diag_this_call =>
+                {
+                    let note = if run.breakaway_degraded {
+                        "could not reattach after SSH disconnect (Windows job breakaway unavailable)"
+                    } else {
+                        "could not reattach to remote run"
+                    };
+                    run.complete(code, note);
+                    return;
+                }
+                _ => {}
+            }
+            if stream.last_seq > seq_before || stream.saw_v2_activity {
+                consecutive = 0;
+                stream.last_attach_ssh_err = None;
             }
         }
     }
     let elapsed = duration_label(run.started.elapsed().as_secs());
-    run.finish(
-        Phase::DisconnectedActive, 255,
-        &format!("disconnected at {elapsed} (run still active; check: aiup fleet status)"),
-    );
+    let note = if run.breakaway_degraded {
+        format!("disconnected at {elapsed} (Windows job breakaway was unavailable; check: aiup fleet status)")
+    } else {
+        format!("disconnected at {elapsed} (run still active; check: aiup fleet status)")
+    };
+    run.finish(Phase::DisconnectedActive, 255, &note);
 }
 
 enum HistoryProbe {
@@ -951,6 +1472,7 @@ async fn run_local(
         };
         let mut command = Command::new(exe);
         command.args(fleet_words(opts, mode, false)).env("NO_COLOR", "1");
+        restore_original_path(&mut command);
         let mut seen = 0;
         match pump(command, &mut seen, None,
             |line, _| run.line(&String::from_utf8_lossy(line))).await
@@ -963,6 +1485,9 @@ async fn run_local(
         return;
     }
 
+    let _coordinator_lock = (!ctx.provider_ctx.dry_run)
+        .then(|| acquire_coordinator_lock(&ctx.paths, &run.run_id))
+        .flatten();
     let remotes_running = !matches!(remote_barrier.try_recv(), Ok(()));
     ctx.provider_ctx.fleet_coordinator = remotes_running;
     ctx.provider_ctx.interactive = false;
@@ -1012,10 +1537,12 @@ async fn run_local(
                 if remote_barrier.await.is_ok() {
                     run.line("remote sessions ended; continuing the Tailscale update");
                     ctx.provider_ctx.fleet_coordinator = false;
+                    let followup_id = timeutil::new_uuid_v4();
+                    run.begin_followup(&followup_id);
                     let followup = RunRequest {
                         mode: "only".to_owned(),
                         tools: deferred,
-                        run_id: Some(timeutil::new_uuid_v4()),
+                        run_id: Some(followup_id),
                         defer_transport_last: false,
                         ..request
                     };
@@ -1132,12 +1659,24 @@ pub async fn run_fleet(
         local_ctx.provider_ctx.config = Arc::clone(&local_ctx.config);
     }
     let reporter = Arc::new(Reporter::new(targets, state_tx, opts.plain));
+    let _flusher = (!reporter.plain).then(|| {
+        let reporter = Arc::clone(&reporter);
+        AbortOnDrop(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(90));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                reporter.publish_if_due();
+            }
+        }))
+    });
     let states = reporter.snapshot();
     let mut local = None;
     let mut remotes = JoinSet::new();
+    let log_dry_run = opts.dry_run || ctx.provider_ctx.dry_run;
     for (index, state) in states.into_iter().enumerate() {
         let is_local = state.is_local;
-        let mut run = HostRun::new(&paths, Arc::clone(&reporter), index, state);
+        let mut run = HostRun::new(&paths, Arc::clone(&reporter), index, state, mode, log_dry_run);
         if is_local {
             local = Some(run);
         } else {
@@ -1173,6 +1712,7 @@ pub async fn run_fleet(
         keepalive.stop().await;
     }
     result?;
+    reporter.publish_now();
     let states = reporter.snapshot();
     if reporter.plain {
         Ok(summary(&paths, &states))
@@ -1183,25 +1723,88 @@ pub async fn run_fleet(
 
 struct SavedFleetLog {
     id: String,
+    followup_id: Option<String>,
     result: Option<String>,
 }
 
-fn saved_fleet_log(paths: &Paths, host: &str) -> Result<SavedFleetLog> {
-    let mut reader = BufReader::new(open_regular(&log_path(paths, host))?);
+fn parse_followup_line(line: &str) -> Option<String> {
+    let candidate = line.strip_prefix(RUN_FOLLOWUP)?.trim();
+    super::validate_run_id(candidate).ok()?;
+    Some(candidate.to_owned())
+}
+
+fn saved_fleet_log(paths: &Paths, host: &str, is_local: bool) -> Result<SavedFleetLog> {
+    let mut file = open_regular(&log_path(paths, host))?;
+    let mut reader = BufReader::new(&mut file);
     let mut header = String::new();
-    (&mut reader).take(MAX_LINE as u64).read_line(&mut header)?;
+    let header_len = (&mut reader).take(MAX_LINE as u64).read_line(&mut header)? as u64;
     let id = header.trim_end().strip_prefix(RUN_HEADER)
         .ok_or_else(|| AiupError::Other("fleet log has no run ID".to_owned()))?;
     super::validate_run_id(id)?;
-    let end = reader.seek(SeekFrom::End(0))?;
-    reader.seek(SeekFrom::Start(end.saturating_sub((MAX_LINE * 2) as u64)))?;
+    drop(reader);
+
+    let end = file.seek(SeekFrom::End(0))?;
+    let tail_window = (MAX_LINE * 2) as u64;
+    let tail_start = end.saturating_sub(tail_window);
+    let seek_start = tail_start.saturating_sub(1);
+    file.seek(SeekFrom::Start(seek_start))?;
     let mut tail = Vec::new();
-    reader.take((MAX_LINE * 2) as u64).read_to_end(&mut tail)?;
-    let result = String::from_utf8_lossy(&tail).lines().last()
+    (&mut file).take(end.saturating_sub(seek_start)).read_to_end(&mut tail)?;
+    let tail_slice = if tail_start > 0 {
+        match tail.iter().position(|&byte| byte == b'\n') {
+            Some(pos) => &tail[pos + 1..],
+            None => &[],
+        }
+    } else {
+        &tail[..]
+    };
+    let tail_text = String::from_utf8_lossy(tail_slice);
+    let mut followup_id = tail_text.lines().rev().find_map(parse_followup_line);
+    let result = tail_text.lines().last()
         .and_then(|line| line.strip_prefix(RUN_RESULT))
         .filter(|phase| ["done", "failed", "could not connect over SSH", "disconnected while run was active"].contains(phase))
         .map(str::to_owned);
-    Ok(SavedFleetLog { id: id.to_owned(), result })
+
+    // Only the local coordinator can append a separate Tailscale pass.
+    if is_local && result.is_none() && followup_id.is_none() && tail_start > 0 {
+        let scan_start = end.saturating_sub(MAX_LOG_BYTES as u64).max(header_len);
+        let partial = scan_start > header_len;
+        let read_start = if partial { scan_start.saturating_sub(1) } else { scan_start };
+        file.seek(SeekFrom::Start(read_start))?;
+        let mut frame = Frame::default();
+        let mut buffer = [0u8; 8192];
+        let mut remaining = end.saturating_sub(read_start) as usize;
+        let mut need_newline = partial;
+        let mut check_line = |line: &[u8]| {
+            if let Ok(text) = std::str::from_utf8(line) {
+                if let Some(found) = parse_followup_line(text) {
+                    followup_id = Some(found);
+                }
+            }
+        };
+        while remaining != 0 {
+            let limit = remaining.min(buffer.len());
+            let n = file.read(&mut buffer[..limit])?;
+            if n == 0 {
+                break;
+            }
+            remaining -= n;
+            let slice = if need_newline {
+                if let Some(pos) = buffer[..n].iter().position(|&byte| byte == b'\n') {
+                    need_newline = false;
+                    &buffer[pos + 1..n]
+                } else {
+                    continue;
+                }
+            } else {
+                &buffer[..n]
+            };
+            frame.feed(slice, &mut check_line);
+        }
+        frame.finish(&mut check_line);
+    }
+
+    Ok(SavedFleetLog { id: id.to_owned(), followup_id, result })
 }
 
 async fn remote_status(host: &str, saved: Option<&SavedFleetLog>) -> String {
@@ -1227,6 +1830,11 @@ async fn remote_status(host: &str, saved: Option<&SavedFleetLog>) -> String {
             if let Some(event) = terminal {
                 let status = if event.terminal_code() == 0 { "done" } else { "failed" };
                 let mut result = format!("{status} ({})", saved.id);
+                if event.event_type == "run_aborted" {
+                    if let Some(note) = event.message.as_deref().map(clean_line).filter(|msg| !msg.is_empty()) {
+                        result.push_str(&format!(": {note}"));
+                    }
+                }
                 if event.reboot_needed == Some(true) {
                     result.push_str(", reboot needed");
                 }
@@ -1258,13 +1866,26 @@ pub async fn fleet_status(cfg: &Config, paths: &Paths, only: &[String], exclude:
     let mut statuses = vec![(String::new(), String::new()); targets.len()];
     let mut probes = JoinSet::new();
     for (index, target) in targets.into_iter().enumerate() {
-        let saved = saved_fleet_log(paths, &target.host).ok();
+        let saved = saved_fleet_log(paths, &target.host, target.is_local).ok();
         if target.is_local {
             let status = saved.map(|saved| {
                 if let Some(result) = saved.result {
                     format!("{result} ({})", saved.id)
+                } else if coordinator_lock_held(paths, &saved.id) {
+                    let active_id = saved.followup_id.as_deref().unwrap_or(&saved.id);
+                    format!("running ({active_id})")
+                } else if let Some(followup_id) = saved.followup_id.as_deref() {
+                    if let Ok(meta) = saved_run(paths, followup_id) {
+                        if meta.finished_ms.is_none() && worker_alive(paths, followup_id, &meta) {
+                            format!("running ({followup_id})")
+                        } else {
+                            format!("final fleet result unavailable ({})", saved.id)
+                        }
+                    } else {
+                        format!("final fleet result unavailable ({})", saved.id)
+                    }
                 } else if let Ok(meta) = saved_run(paths, &saved.id) {
-                    if meta.finished_ms.is_none() && platform::pid_alive(meta.pid) {
+                    if meta.finished_ms.is_none() && worker_alive(paths, &saved.id, &meta) {
                         format!("running ({})", saved.id)
                     } else {
                         format!("final fleet result unavailable ({})", saved.id)
@@ -1294,20 +1915,55 @@ pub async fn fleet_status(cfg: &Config, paths: &Paths, only: &[String], exclude:
     Ok(text)
 }
 
+fn open_host_log(paths: &Paths, host: &str) -> Result<Option<File>> {
+    let stem = log_stem(host);
+    let mut candidates = Vec::with_capacity(1 + READONLY_LOG_SUFFIXES.len());
+    candidates.push(log_path(paths, host));
+    for suffix in READONLY_LOG_SUFFIXES {
+        candidates.push(paths.fleet_dir.join(format!("{stem}-{suffix}.log")));
+    }
+    let mut regular: Vec<(std::time::SystemTime, usize, PathBuf)> = Vec::new();
+    for (order, candidate) in candidates.into_iter().enumerate() {
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if !meta.is_file() || is_link(&meta) {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        regular.push((mtime, order, candidate));
+    }
+    regular.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, _, path) in regular {
+        match open_regular(&path) {
+            Ok(file) => return Ok(Some(file)),
+            Err(AiupError::Io(err)) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(None)
+}
+
 pub async fn fleet_tail(cfg: &Config, paths: &Paths, host: &str) -> Result<i32> {
     let host = host.trim();
     super::check_host(host)?;
-    let path = log_path(paths, host);
-    let mut file = match open_regular(&path) {
-        Ok(file) => file,
-        Err(AiupError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
-            let filters = [host.to_owned()];
-            let local = super::targets(cfg, paths, &filters, &[]).await?.into_iter()
-                .find(|target| target.is_local && target.host != host)
-                .ok_or_else(|| AiupError::Other(format!("no saved fleet log for {host}")))?;
-            open_regular(&log_path(paths, &local.host))?
+    let mut file = match open_host_log(paths, host)? {
+        Some(file) => file,
+        None => {
+            let mut found = None;
+            for candidate in super::resolve_local_hosts(cfg, paths, host).await? {
+                if candidate.eq_ignore_ascii_case(host) {
+                    continue;
+                }
+                if let Some(file) = open_host_log(paths, &candidate)? {
+                    found = Some(file);
+                    break;
+                }
+            }
+            found.ok_or_else(|| AiupError::Other(format!("no saved fleet log for {host}")))?
         }
-        Err(err) => return Err(err),
     };
     let end = file.seek(SeekFrom::End(0))?.min(MAX_LOG_BYTES as u64);
     let start = end.saturating_sub((MAX_LINE * (LOG_LINE_LIMIT + 1)) as u64);

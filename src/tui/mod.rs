@@ -12,12 +12,27 @@ use crossterm::cursor::Show;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols;
+use ratatui::text::Line;
+use ratatui::widgets::Block;
 use ratatui::{Frame, Terminal, backend::CrosstermBackend};
 
 use crate::error::{AiupError, Result};
 use crate::platform::term;
 
-const FRAME_INTERVAL: Duration = Duration::from_micros(8_334);
+const ACTIVE_POLL: Duration = Duration::from_millis(80);
+const IDLE_POLL: Duration = Duration::from_millis(250);
+const ASCII_BORDER: symbols::border::Set = symbols::border::Set {
+    top_left: "+",
+    top_right: "+",
+    bottom_left: "+",
+    bottom_right: "+",
+    vertical_left: "|",
+    vertical_right: "|",
+    horizontal_top: "-",
+    horizontal_bottom: "-",
+};
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static INSTALL_PANIC_HOOK: Once = Once::new();
 
@@ -98,13 +113,13 @@ pub(crate) async fn run_terminal<T: Send + 'static>(
     result.map_err(|error| AiupError::Other(format!("terminal view stopped: {error}")))?
 }
 
-/// Wait for input for at most one frame, so background data can be picked up
-/// without redrawing a static screen on every poll.
-fn next_event(interrupted: &AtomicBool) -> Result<Option<Event>> {
+/// Wait for input for at most `timeout`, so active background streams stay
+/// responsive while idle views avoid busy-polling.
+fn next_event(interrupted: &AtomicBool, timeout: Duration) -> Result<Option<Event>> {
     if interrupted.load(Ordering::Acquire) {
         return Err(AiupError::Interrupted);
     }
-    if !event::poll(FRAME_INTERVAL)? {
+    if !event::poll(timeout)? {
         return Ok(None);
     }
     match event::read()? {
@@ -120,12 +135,119 @@ fn ctrl(key: KeyEvent, ch: char) -> bool {
         && matches!(key.code, KeyCode::Char(value) if value.eq_ignore_ascii_case(&ch))
 }
 
-fn progress_bar(current: usize, total: usize, ascii: bool) -> String {
-    let filled = if total == 0 {
+fn progress_bar(current: usize, total: usize, width: usize, ascii: bool) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let filled = if total == 0 || current == 0 {
+        0
+    } else if current >= total {
+        width
+    } else if width == 1 {
         0
     } else {
-        (current.min(total) as u128 * 10).div_ceil(total as u128) as usize
+        let scaled = ((current as u128) * (width as u128)) / (total as u128);
+        (scaled as usize).clamp(1, width - 1)
     };
     let (full, empty) = if ascii { ("#", ".") } else { ("█", "░") };
-    format!("{}{}", full.repeat(filled), empty.repeat(10 - filled))
+    format!("{}{}", full.repeat(filled), empty.repeat(width - filled))
+}
+
+fn ansi_color(color: term::AnsiColor) -> Color {
+    match color {
+        term::AnsiColor::Default => Color::Reset,
+        term::AnsiColor::Red => Color::Red,
+        term::AnsiColor::Green => Color::Green,
+        term::AnsiColor::Yellow => Color::Yellow,
+        term::AnsiColor::Magenta => Color::Magenta,
+        term::AnsiColor::Cyan => Color::Cyan,
+    }
+}
+
+fn fg_style(color: bool, c: Color) -> Style {
+    if color {
+        Style::default().fg(c)
+    } else {
+        Style::default()
+    }
+}
+
+fn muted_style(color: bool) -> Style {
+    if color {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default()
+    }
+}
+
+fn panel_block<'a>(title: impl Into<Line<'a>>, color: bool, ascii: bool, focused: bool) -> Block<'a> {
+    let border_set = if ascii {
+        ASCII_BORDER
+    } else {
+        symbols::border::ROUNDED
+    };
+    let border_style = if !color {
+        Style::default()
+    } else if focused {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().add_modifier(Modifier::DIM)
+    };
+    Block::bordered()
+        .border_set(border_set)
+        .border_style(border_style)
+        .title(title)
+}
+
+fn wrapped_str_lines(text: &str, max_width: usize) -> usize {
+    if max_width == 0 || text.is_empty() {
+        return 1;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut rows = 1usize;
+    let mut row_len = 0usize;
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let is_ws = chars[idx].is_whitespace();
+        let start = idx;
+        while idx < chars.len() && chars[idx].is_whitespace() == is_ws {
+            idx += 1;
+        }
+        let token_len = idx - start;
+        if is_ws && row_len > 0 && row_len + token_len > max_width {
+            rows += 1;
+            row_len = 0;
+        } else if token_len > max_width {
+            if row_len > 0 {
+                rows += 1;
+            }
+            rows += (token_len - 1) / max_width;
+            row_len = ((token_len - 1) % max_width) + 1;
+        } else if row_len + token_len > max_width {
+            rows += 1;
+            row_len = token_len;
+        } else {
+            row_len += token_len;
+        }
+    }
+    rows
+}
+
+fn wrapped_line_count(lines: &[Line<'_>], inner_width: u16) -> usize {
+    let max_width = usize::from(inner_width);
+    if max_width == 0 {
+        return lines.len();
+    }
+    lines
+        .iter()
+        .map(|line| {
+            let mut text = String::new();
+            for span in &line.spans {
+                text.push_str(span.content.as_ref());
+            }
+            let by_words = wrapped_str_lines(&text, max_width);
+            let by_display = line.width().div_ceil(max_width).max(1);
+            by_words.max(by_display)
+        })
+        .sum()
 }

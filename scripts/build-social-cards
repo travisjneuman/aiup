@@ -2,7 +2,7 @@
 """Compose aiup's Open Graph and GitHub social preview cards from real product media.
 
 Each card puts the brand lockup and tagline next to the real collapsed catalog
-screenshot from docs/media. The cards carry no counts, so they do not go stale
+screenshot from site/media. The cards carry no counts, so they do not go stale
 when the catalog grows.
 
 Usage:
@@ -140,7 +140,7 @@ def main() -> int:
         shot_path = args.assets / "aiup-list-collapsed.png"
     else:
         lockup_path = ROOT / "site" / "brand" / "derived" / "lockup.png"
-        shot_path = ROOT / "docs" / "media" / "aiup-list-collapsed.png"
+        shot_path = ROOT / "site" / "media" / "aiup-list-collapsed.png"
     bold = pick_font(args.font_bold, BOLD_CANDIDATES)
     regular = pick_font(args.font_regular, REGULAR_CANDIDATES)
     args.out.mkdir(parents=True, exist_ok=True)

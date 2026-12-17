@@ -231,6 +231,43 @@ fn extract_all_numbers(s: &str) -> Vec<String> {
     out
 }
 
+fn is_hex_commit(s: &str) -> bool {
+    s.len() >= 7 && s.len() <= 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Matches Tailscale's commit-stamped release metadata suffix (`-t<hex>` or
+/// `-t<hex>-g<hex>`), which identifies a release's build commits rather than
+/// a pre-release tag.
+fn is_tailscale_commit_suffix(rest: &str) -> bool {
+    let Some(after_t) = rest
+        .strip_prefix("-t")
+        .or_else(|| rest.strip_prefix("-T"))
+    else {
+        return false;
+    };
+    if let Some(idx) = after_t.find("-g").or_else(|| after_t.find("-G")) {
+        let t_hash = &after_t[..idx];
+        let g_hash = &after_t[idx + 2..];
+        is_hex_commit(t_hash) && is_hex_commit(g_hash)
+    } else {
+        is_hex_commit(after_t)
+    }
+}
+
+fn strip_tailscale_commit_tag(text: &str) -> &str {
+    let Some((start, end)) = find_first_dotted_numbers(text) else {
+        return text;
+    };
+    if start != 0 && !(start == 1 && matches!(text.as_bytes()[0], b'v' | b'V')) {
+        return text;
+    }
+    if is_tailscale_commit_suffix(&text[end..]) {
+        &text[..end]
+    } else {
+        text
+    }
+}
+
 fn parse_version_key(value: &str) -> Option<VersionKey> {
     let text = strip_leading_v(value.trim());
     let (main_text, suffix) = match text.split_once(',') {
@@ -246,6 +283,11 @@ fn parse_version_key(value: &str) -> Option<VersionKey> {
     let rest = match rest_full.split_once('+') {
         Some((head, _)) => head,
         None => rest_full,
+    };
+    let rest = if is_tailscale_commit_suffix(rest) {
+        ""
+    } else {
+        rest
     };
 
     let (pre, revision) = if let Some(letter) = match_letter_patch(rest) {
@@ -778,6 +820,7 @@ pub fn upstream_version(value: &str, channel: &str) -> String {
         text = split_head_if_nonempty(text, '+');
     }
 
+    text = strip_tailscale_commit_tag(text);
     text.trim().to_string()
 }
 

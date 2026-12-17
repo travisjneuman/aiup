@@ -1,89 +1,123 @@
 # Install
 
-On macOS, aiup is a Bash application with a small launcher that runs the latest published release. There is no packaged macOS artifact; the helper below installs the launcher. The rest of this page covers macOS.
+aiup v2 is a single native Rust binary for macOS, Linux, and Windows. The interactive catalog and platform install targets are built in, and releases are published as Ed25519-signed archives on [GitHub Releases](https://github.com/travisjneuman/aiup/releases).
 
-## Linux and Windows
+You do not need Bash, Python, or `fzf` to install or run aiup itself.
 
-aiup on Linux and Windows is new, and so far it has run on Arch Linux, Windows 11 and Windows Server 2022. It is a Python 3.9+ program with its own launcher and installer. Each install guide covers prerequisites, PATH, uninstall, privileges, state and updates:
+## Quick install
 
-- [Linux](../linux/README.md): `curl -fsSL https://raw.githubusercontent.com/travisjneuman/aiup/main/linux/install-aiup | sh`
-- [Windows](../windows/README.md): `irm https://raw.githubusercontent.com/travisjneuman/aiup/main/windows/install-aiup.ps1 | iex`
+macOS:
 
-All three systems follow the same release pointer, `main/macos/release`, so they move to a new release together.
-
-## Supported configuration and prerequisites (macOS)
-
-The current public support baseline is macOS 14 Sonoma or newer on Apple Silicon or 64-bit Intel. This follows the supported Homebrew baseline because fzf is required and managed through Homebrew.
-
-Before installing, verify the three bootstrap commands that aiup cannot install for itself:
-
-```bash
-command -v bash
-command -v curl
-command -v python3
-bash --version
-python3 --version
-```
-
-aiup requires Bash 3 or newer, curl, and a working Python 3. Do not assume those commands exist merely because the machine runs macOS. If any is missing, install or restore it first through Apple or the upstream project; the curl-based command below cannot bootstrap a missing shell, downloader, or Python runtime.
-
-Homebrew and fzf do not need to be present before installation. When a selected action first needs them, aiup uses Homebrew's official installer and then the fzf formula. A supported Homebrew configuration requires current Xcode Command Line Tools; install them first with `xcode-select --install` if `xcode-select -p` fails. Homebrew's installer may request administrator authentication. aiup itself uses `sudo` for Apple software updates and for recipes that ask for it; without a terminal it uses `sudo -n`, which never asks for a password.
-
-## Install and persist PATH (macOS)
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/travisjneuman/aiup/main/macos/install-aiup | bash
+```sh
+curl -fsSL https://raw.githubusercontent.com/travisjneuman/aiup/main/macos/install-aiup | sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-The small installer downloads the launcher to a size-bounded temporary file beside the destination, verifies non-empty content, the expected shebang and launcher markers, and Bash syntax, sets mode `700`, then atomically replaces `~/.local/bin/aiup`. A failed, empty, invalid, or partial download leaves an existing launcher unchanged. It adds one marked PATH block to `~/.zprofile`; repeated installs do not duplicate it. The `export` activates the path in the current session. If you deliberately use another login shell, add `$HOME/.local/bin` through that shell's supported profile mechanism instead.
+Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/travisjneuman/aiup/main/linux/install-aiup | sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Windows PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/travisjneuman/aiup/main/windows/install-aiup.ps1 | iex
+```
+
+Platform guides cover prerequisites, PATH, privileges, system updates, state locations, and uninstall steps:
+
+- [Linux](../linux/README.md)
+- [Windows](../windows/README.md)
+
+The rest of this page covers macOS.
+
+## Supported platforms
+
+| Platform | Support baseline |
+| --- | --- |
+| macOS | macOS 14 Sonoma or newer on Apple Silicon (`aarch64`) and 64-bit Intel (`x86_64`) |
+| Linux | glibc 2.31 or newer on `x86_64` and `aarch64` (musl is not supported by prebuilt releases) |
+| Windows | 64-bit Windows (`x86_64`; Windows 11 ARM64 uses x64 emulation unless a native ARM64 archive is published) |
+
+## What the macOS installer does
+
+The installer needs `curl`, `tar`, `awk`, a SHA-256 tool (`shasum`, `sha256sum`, or `openssl`), and an Ed25519 verifier (OpenSSL 3 with `pkeyutl -rawin` or OpenSSH `ssh-keygen -Y verify`). Stock macOS includes `curl`, `tar`, `awk`, `shasum`, and OpenSSH `ssh-keygen`, so no Homebrew or Xcode Command Line Tools are needed to install aiup.
+
+When you run the installer:
+
+1. It downloads `release-v2.json` over HTTPS and resolves the release version to its immutable `/releases/download/v<version>/` URL.
+2. It downloads `SHA256SUMS` and the matching signature from that versioned URL (`SHA256SUMS.sig` for OpenSSL 3, or `SHA256SUMS.sshsig` in the `aiup` namespace for `ssh-keygen -Y verify`) and verifies the Ed25519 signature against the pinned public key. Older releases published before `SHA256SUMS.sshsig` require OpenSSL 3 to verify `SHA256SUMS.sig`.
+3. It checks the SHA-256 of `release-v2.json` and the matching macOS archive (`aiup-aarch64-apple-darwin.tar.gz` or `aiup-x86_64-apple-darwin.tar.gz`) against the signed `SHA256SUMS`.
+4. It verifies that the archive contains only a single safe `aiup` entry, extracts it to a bounded staging file beside the destination, and runs `aiup version` on the staged binary to confirm it runs and matches the signed version before replacing `~/.local/bin/aiup`.
+5. It refuses to run as root unless `AIUP_ALLOW_ROOT=1` is set, and refuses to overwrite an unrecognized non-aiup file or symbolic link at the destination.
+6. It runs `aiup setup-path` (unless `AIUP_NO_MODIFY_PATH=1`) to add a marked `# >>> aiup PATH >>>` block to your shell startup files.
+
+Environment variables:
+
+| Variable | What it does |
+| --- | --- |
+| `AIUP_LOCAL_BIN=/path/to/bin` | Install `aiup` into this directory instead of `~/.local/bin`. |
+| `AIUP_NO_MODIFY_PATH=1` | Leave shell startup files unchanged. |
+| `AIUP_ALLOW_ROOT=1` | Allow installing as root (for containers or system directories). |
+| `AIUP_RELEASE_BASE=https://...` | Override the HTTPS release download base URL. |
+
+## Manual install
+
+Download `release-v2.json`, `SHA256SUMS`, `SHA256SUMS.sig` (or `SHA256SUMS.sshsig`), and the archive for your OS and CPU from [GitHub Releases](https://github.com/travisjneuman/aiup/releases). Verify the signature and checksum, extract the `aiup` binary into a directory on your PATH, and run `aiup version`.
 
 ## First run
 
-```bash
+```sh
 aiup version
-aiup only fzf
+aiup check
 aiup list
 ```
 
-`aiup only fzf` is the explicit bootstrap action for Homebrew and the required picker. `aiup` with no arguments then scans the machine and updates installed catalog tools; it does not install other optional tools that are absent.
+Everyday commands:
 
-```bash
-aiup              # refresh aiup, then update whatever is already installed
-aiup list         # refresh aiup, then browse/install/remove
-aiup only grok    # refresh aiup, then install or update one selected tool
-aiup doctor       # refresh aiup, then show local detection details
+```sh
+aiup              # update macOS software and installed catalog tools
+aiup list         # browse, install, or remove tools in the built-in catalog
+aiup only grok    # install or update one selected tool
+aiup doctor       # show PATH conflicts and setup warnings
+aiup self-update  # install the latest signed aiup release
 ```
 
-Normal update/install subprocesses are unattended, including Homebrew's package confirmations. The initial Homebrew bootstrap is the exception: aiup starts Homebrew's official installer in an interactive terminal so it can request confirmation and any administrator authentication. A Homebrew tap already installed on the Mac is treated as prior user approval and trusted automatically. A missing tap required by a selected tool still prompts before it is added. Explicit uninstall and on-disk app-switch confirmations also require approval. A run also asks before installing an npm release that lost its provenance record (see the README); without a terminal it leaves that tool alone and reports it.
+Homebrew does not need to be installed beforehand. When a selected macOS action needs Homebrew, aiup runs Homebrew's official installer interactively in a terminal so it can ask for confirmation and administrator access. A supported Homebrew setup requires current Xcode Command Line Tools (`xcode-select --install` if `xcode-select -p` fails).
 
-## Online, offline, and local development behavior
+Normal package updates run unattended. A Homebrew tap already installed on the Mac is trusted automatically; a missing tap required by a selected tool asks before it is added. Explicit uninstall, app-adoption, and npm provenance-loss prompts also require confirmation. In an interactive update run, aiup asks for `sudo` up front when needed; pass `--no-sudo` to skip privileged steps. Remote and non-interactive runs use `sudo -n`.
 
-For a normal public installation, each invocation first fetches the release pointer, `main/macos/release`, from `raw.githubusercontent.com` (at most 4 KB, 10 seconds). Its first non-comment line is `<version> <commit>`. The launcher then fetches `macos/aiup` and `macos/catalog/manifest.tsv` at exactly that commit. Content addressed by a commit is immutable, so the runtime and catalog always come from the same published release, and changes that land on `main` between releases never reach public installs. When the pointer names the release already installed, the launcher runs it without downloading anything.
+## Updates, offline use, and state (macOS)
 
-A new release is validated (script shape, Bash syntax, manifest structure, and matching versions, including the version named by the pointer) before it is staged under `~/.local/share/aiup/generations/`. Downloads and hidden `.staging-*` directories may overlap, but generation finalization, pointer replacement, and retention cleanup share one Bash 3-compatible activation lock. A live lock is never reclaimed; a lock whose recorded process no longer exists is recovered through an exact aiup-owned reaper path.
+Run `aiup self-update --check` to see whether a newer signed release is available, or `aiup self-update` to install it. Self-update verifies the Ed25519 signature on `SHA256SUMS`, checks `release-v2.json` and the archive SHA-256, extracts with size limits, and atomically replaces the installed binary.
 
-One atomically replaced `current-generation` pointer selects a complete validated pair, and `previous-generation` records which pair was active before; it is metadata only. Retention keeps the current generation plus any generation less than a day old, because an open picker may still re-run it. Earlier releases are not kept as a fallback. Older generations are removed only when they contain nothing but aiup's own files; unfamiliar contents are left in place. Hidden temporary files and staging directories that an interrupted launch left behind are removed after an hour.
+You can open `aiup list`, `aiup version`, `aiup history`, and `aiup logs` offline. Version checks, release notes, and package managers use the network when needed.
 
-If the pointer cannot be fetched, or a new release fails to download or validate, the launcher prints the reason and runs the last validated release, so aiup keeps working offline. The installed release is revalidated on every run; if it is damaged, the launcher downloads it again. Only a first run with no validated release stops when GitHub is unreachable. Install and update actions may still need Homebrew or vendor access.
+On macOS, aiup stores its preferences, logs, fleet data, and caches under `~/.local/share/aiup` (or `AIUP_STATE_DIR` when set). See [privacy.md](privacy.md) for what each file holds.
 
-Local repository development is an explicit opt-in that runs a checkout instead of the published release:
+## Migrating from aiup v1
 
-```bash
-AIUP_SOURCE_PATH="/path/to/your/aiup/macos/aiup" aiup version
-```
+Running the v2 installer automatically replaces an existing v1 `~/.local/bin/aiup` launcher with the native binary. The old v1 `--system` and `--uninstall` installer flags were removed in v2. If you previously installed a shared v1 shim in `/usr/local/bin/aiup`, the installer warns you and prints the cleanup command.
 
-`AIUP_SOURCE_PATH` is used only when deliberately set to a non-empty file path. The launcher never guesses or probes a checkout. A missing or invalid explicit source fails instead of silently falling back to the published release. Running `./macos/aiup` from a checkout is equivalent and uses that checkout's adjacent catalog manifest.
+Old v1 runtime generations in `~/.local/share/aiup/generations` are no longer used by v2 and can be removed whenever you like.
 
-## Uninstall aiup (macOS)
+## Uninstall (macOS)
 
-These commands remove the launcher, aiup-owned state, and the marked PATH blocks. They do not uninstall catalog tools or remove unrelated files:
+Remove the binary, any marked `# >>> aiup PATH >>>` blocks in your shell startup files, and optionally your local aiup state folder. This does not uninstall any catalog tools or unrelated files:
 
-```bash
-rm -f ~/.local/bin/aiup
-rm -rf ~/.local/share/aiup
-for profile in ~/.zprofile ~/.zshrc; do
+```sh
+rm -f "${AIUP_LOCAL_BIN:-$HOME/.local/bin}/aiup"
+for profile in ~/.zshrc ~/.zprofile ~/.zshenv ~/.bashrc ~/.profile; do
   [ -f "$profile" ] || continue
   sed -i '' '/# >>> aiup PATH >>>/,/# <<< aiup PATH <<</d' "$profile"
 done
+rm -f ~/.config/fish/conf.d/aiup.fish
+```
+
+To also remove saved preferences, history, logs, and caches:
+
+```sh
+rm -rf ~/.local/share/aiup
 ```

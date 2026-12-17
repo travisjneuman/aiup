@@ -156,6 +156,13 @@ pub struct CheckRow {
 }
 
 pub async fn coverage_diff(ctx: &EngineContext, save: bool) -> Result<CoverageDiff> {
+    Ok(coverage_diff_with_incomplete(ctx, save).await?.0)
+}
+
+pub(crate) async fn coverage_diff_with_incomplete(
+    ctx: &EngineContext,
+    save: bool,
+) -> Result<(CoverageDiff, Vec<String>)> {
     let path = ctx.paths.inventory_seen_file();
     let platform = ctx.provider_ctx.platform.as_str();
     let prior = prefs::read_bounded(&path)?
@@ -164,17 +171,38 @@ pub async fn coverage_diff(ctx: &EngineContext, save: bool) -> Result<CoverageDi
             value.get("schema").and_then(Value::as_str) == Some("aiup-seen-v1")
                 || value.get("platform").and_then(Value::as_str) == Some(platform)
         });
+    // Run provider target discovery first so session-level launch diagnostics
+    // (such as winget os error 1920) populate ctx.memo before detection runs.
+    let (targets, mut failed_providers, mut unknown_failure) =
+        plan::installed_targets_with_errors(ctx).await?;
+    let (inventory, detect_warnings) = crate::detect::collect_inventory_with_warnings(
+        &ctx.provider_ctx,
+        &ctx.catalog,
+        &ctx.registry,
+        ctx.provider_ctx.refresh,
+    )
+    .await?;
+    for warning in &detect_warnings {
+        if let Some(provider) = warning
+            .strip_prefix("Could not read ")
+            .and_then(|rest| rest.split(" inventory.").next())
+            .filter(|name| !name.is_empty() && !name.chars().any(char::is_whitespace))
+        {
+            failed_providers.insert(provider.to_owned());
+        } else {
+            unknown_failure = true;
+        }
+    }
+    let incomplete = !failed_providers.is_empty() || unknown_failure || !detect_warnings.is_empty();
+
     let mut current = BTreeMap::new();
-    for (target, installed) in plan::installed_targets(ctx).await? {
+    for (target, installed) in targets {
         current.insert(target.id.clone(), json!({
             "id": target.id, "source": target.channel, "label": target.label,
             "population": if target.id.starts_with("pkg:") { "packages" } else { "managed" },
             "version": installed.version,
         }));
     }
-    let inventory = crate::detect::collect_inventory(
-        &ctx.provider_ctx, &ctx.catalog, &ctx.registry, ctx.provider_ctx.refresh,
-    ).await?;
     for item in inventory.items.into_iter().filter(|item| item.kind == "detected") {
         let kind = if item.id.starts_with("detected:app:") { "app" } else { "command" };
         let name = crate::redact::sanitize_and_redact(&item.name);
@@ -193,29 +221,106 @@ pub async fn coverage_diff(ctx: &EngineContext, save: bool) -> Result<CoverageDi
         }
     }
 
-    let saved = crate::timeutil::iso_utc_now();
+    let since = prior.as_ref().and_then(|value| value.get("saved")).and_then(|value| {
+        value.as_str().map(str::to_owned).or_else(|| value.as_u64().map(crate::timeutil::format_iso_utc))
+    });
+    let now = crate::timeutil::iso_utc_now();
     let new = if prior.is_some() {
         current.iter().filter(|(id, _)| !old.contains_key(*id)).map(|(_, item)| item.clone()).collect()
     } else {
         Vec::new()
     };
-    let gone = old.iter().filter(|(id, _)| !current.contains_key(*id)).map(|(_, item)| item.clone()).collect();
-    if save {
+    let gone = old
+        .iter()
+        .filter(|(id, item)| {
+            !current.contains_key(*id)
+                && !affected_by_failed_providers(
+                    id,
+                    item,
+                    &failed_providers,
+                    unknown_failure,
+                    &ctx.catalog,
+                    ctx.provider_ctx.platform,
+                )
+        })
+        .map(|(_, item)| item.clone())
+        .collect();
+    if save && !incomplete {
         let data = serde_json::to_vec(&json!({
-            "schema": "aiup-inventory-seen-v1", "platform": platform, "saved": saved, "items": current,
+            "schema": "aiup-inventory-seen-v1", "platform": platform, "saved": &now, "items": current,
         }))?;
         if data.len() > prefs::MAX_STATE_BYTES {
             return Err(AiupError::Config("Coverage inventory exceeds 1 MiB.".into()));
         }
         Paths::write_private_atomic(&path, &data)?;
     }
-    let since = prior.as_ref().and_then(|value| value.get("saved")).and_then(|value| {
-        value.as_str().map(str::to_owned).or_else(|| value.as_u64().map(crate::timeutil::format_iso_utc))
-    });
-    Ok(CoverageDiff {
-        schema: "aiup-coverage-new-v1".into(), platform: platform.into(), first: prior.is_none(), since,
-        saved, new, gone,
-    })
+    let saved = if save && incomplete {
+        since.clone().unwrap_or_default()
+    } else {
+        now
+    };
+    let incomplete_providers = if !failed_providers.is_empty() {
+        failed_providers.into_iter().collect()
+    } else if incomplete {
+        vec!["inventory".into()]
+    } else {
+        Vec::new()
+    };
+    Ok((
+        CoverageDiff {
+            schema: "aiup-coverage-new-v1".into(),
+            platform: platform.into(),
+            first: prior.is_none(),
+            since,
+            saved,
+            new,
+            gone,
+        },
+        incomplete_providers,
+    ))
+}
+
+fn affected_by_failed_providers(
+    id: &str,
+    item: &Value,
+    failed_providers: &BTreeSet<String>,
+    unknown_failure: bool,
+    catalog: &Catalog,
+    platform: PlatformKind,
+) -> bool {
+    if unknown_failure {
+        return true;
+    }
+    if failed_providers.is_empty() {
+        return false;
+    }
+    if let Some(source) = item.get("source").and_then(Value::as_str) {
+        if failed_providers.contains(source) {
+            return true;
+        }
+    } else {
+        // Legacy `ids`-only entries carry no source metadata.
+        return true;
+    }
+    if let Some((manager, _)) = plan::package_id(id) {
+        if failed_providers.contains(manager) {
+            return true;
+        }
+    }
+    for (prefix, manager) in [("bc:", "brew-cask"), ("bf:", "brew"), ("mas:", "mas")] {
+        if id.starts_with(prefix) && failed_providers.contains(manager) {
+            return true;
+        }
+    }
+    if let Some(entry) = catalog.get(id) {
+        if channels::entry_targets(entry, platform)
+            .iter()
+            .any(|target| failed_providers.contains(&target.channel))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub async fn export_state(ctx: &EngineContext, dest: Option<&Path>) -> Result<String> {
@@ -296,9 +401,7 @@ pub async fn import_state(ctx: &mut EngineContext, src: &Path, dry_run: bool) ->
         prefs::exclude_tool(&mut merged, id)?;
     }
     for (id, date) in imported.holds.iter().filter(|(id, _)| portable_id(id, platform)) {
-        if merged.holds.get(id).is_none_or(|previous| date > previous) {
-            prefs::hold_tool(&mut merged, id, date)?;
-        }
+        prefs::merge_hold(&mut merged, id, date)?;
     }
     for (name, members) in imported.groups {
         let members: Vec<_> = members.into_iter().filter(|id| portable_id(id, platform)).collect();

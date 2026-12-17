@@ -3,14 +3,15 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>aiup | AI tool manager for macOS, Linux and Windows</title>
-  <meta name="description" content="aiup is a local-first terminal interface for scanning, updating, installing, removing, and browsing reviewed AI and developer tools on macOS, with new Linux and Windows versions." />
+  <title>aiup | Native AI and developer tool manager for macOS, Linux, and Windows</title>
+  <meta name="description" content="aiup is a single native Rust binary for macOS, Linux, and Windows. Update installed AI and developer tools, run updates across your fleet over SSH, and browse the built-in terminal catalog while your inventory stays local." />
   <meta name="robots" content="index, follow, max-image-preview:large" />
   <meta name="author" content="Travis J. Neuman" />
   <meta name="theme-color" content="#0b0c23" />
   <meta name="color-scheme" content="dark" />
   <link rel="canonical" href="https://aiup.neuman.dev/" />
   <link rel="alternate" type="text/plain" href="https://aiup.neuman.dev/llms.txt" title="aiup overview for language models" />
+  <link rel="alternate" type="application/json" href="https://aiup.neuman.dev/catalog.json" title="aiup machine-readable catalog" />
 
   <link rel="icon" type="image/svg+xml" href="/brand/derived/favicon.svg?v=20261014-04" />
   <link rel="icon" href="/favicon.ico?v=20261014-04" sizes="16x16 32x32 48x48" />
@@ -19,13 +20,13 @@
   <link rel="icon" type="image/png" sizes="48x48" href="/favicon-48.png?v=20261014-04" />
   <link rel="icon" type="image/png" sizes="192x192" href="/brand/derived/favicon-192.png?v=20261014-04" />
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=20261014-04" />
-  <link rel="manifest" href="/manifest.webmanifest?v=20261014-04" />
+  <link rel="manifest" href="/manifest.webmanifest" />
 
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="aiup" />
   <meta property="og:locale" content="en_US" />
-  <meta property="og:title" content="aiup | AI tool manager for macOS, Linux and Windows" />
-  <meta property="og:description" content="aiup is a local-first terminal interface for scanning, updating, installing, removing, and browsing reviewed AI and developer tools on macOS, with new Linux and Windows versions." />
+  <meta property="og:title" content="aiup | Native AI and developer tool manager for macOS, Linux, and Windows" />
+  <meta property="og:description" content="Single native Rust binary for updating AI and developer tools, coordinating fleet updates over SSH, and browsing the built-in terminal catalog with local-only inventory." />
   <meta property="og:url" content="https://aiup.neuman.dev/" />
   <meta property="og:image" content="https://aiup.neuman.dev/brand/derived/og.png?v=20261014-04" />
   <meta property="og:image:secure_url" content="https://aiup.neuman.dev/brand/derived/og.png?v=20261014-04" />
@@ -36,109 +37,301 @@
   <link rel="image_src" href="https://aiup.neuman.dev/brand/derived/og.png?v=20261014-04" />
 
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="aiup | AI tool manager for macOS, Linux and Windows" />
-  <meta name="twitter:description" content="aiup is a local-first terminal interface for scanning, updating, installing, removing, and browsing reviewed AI and developer tools on macOS, with new Linux and Windows versions." />
+  <meta name="twitter:title" content="aiup | Native AI and developer tool manager for macOS, Linux, and Windows" />
+  <meta name="twitter:description" content="Single native Rust binary for updating AI and developer tools, coordinating fleet updates over SSH, and browsing the built-in terminal catalog with local-only inventory." />
   <meta name="twitter:image" content="https://aiup.neuman.dev/brand/derived/og.png?v=20261014-04" />
   <meta name="twitter:image:alt" content="aiup logo and the words Your tool stack. One list. next to the aiup catalog list in macOS Terminal." />
 
-  <link rel="stylesheet" href="/styles.css?v=20261014-04" />
+  <link rel="stylesheet" href="/styles.css" />
 
   <script type="application/ld+json">
   {
-  "@context": "https://schema.org",
-  "@graph": [
-    {
-      "@type": "WebSite",
-      "@id": "https://aiup.neuman.dev/#website",
-      "url": "https://aiup.neuman.dev/",
-      "name": "aiup",
-      "description": "aiup is a local-first terminal interface for scanning, updating, installing, removing, and browsing reviewed AI and developer tools on macOS, with new Linux and Windows versions.",
-      "inLanguage": "en-US",
-      "author": {
-        "@id": "https://aiup.neuman.dev/#author"
-      }
-    },
-    {
-      "@type": "SoftwareApplication",
-      "@id": "https://aiup.neuman.dev/#software",
-      "name": "aiup",
-      "url": "https://aiup.neuman.dev/",
-      "image": "https://aiup.neuman.dev/brand/derived/og.png?v=20261014-04",
-      "logo": "https://aiup.neuman.dev/brand/derived/icon-512.png?v=20261014-04",
-      "description": "A local-first terminal interface for scanning, maintaining, installing, removing, and browsing reviewed AI and developer tools on macOS, Linux and Windows.",
-      "softwareVersion": "2026.11.28-05",
-      "applicationCategory": "DeveloperApplication",
-      "applicationSubCategory": "Software management",
-      "operatingSystem": "macOS 14 or later, Linux, Windows",
-      "requirements": "macOS 14+, Bash 3+, Python 3, and curl. Homebrew manages the required fzf interface. Linux and Windows: Python 3.9+ and fzf 0.73+.",
-      "isAccessibleForFree": true,
-      "license": "https://github.com/travisjneuman/aiup/blob/main/LICENSE",
-      "codeRepository": "https://github.com/travisjneuman/aiup",
-      "downloadUrl": "https://github.com/travisjneuman/aiup",
-      "softwareHelp": "https://github.com/travisjneuman/aiup#readme",
-      "author": {
-        "@id": "https://aiup.neuman.dev/#author"
-      },
-      "offers": {
-        "@type": "Offer",
-        "price": "0",
-        "priceCurrency": "USD"
-      },
-      "additionalProperty": [
-        {
-          "@type": "PropertyValue",
-          "propertyID": "catalog-tools",
-          "name": "Catalog tools",
-          "value": 294,
-          "description": "Curated manifest entries; not installed tools or Homebrew recommendations."
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebSite",
+        "@id": "https://aiup.neuman.dev/#website",
+        "url": "https://aiup.neuman.dev/",
+        "name": "aiup",
+        "description": "Local-first terminal manager for AI and developer tools on macOS, Linux, and Windows.",
+        "inLanguage": "en-US",
+        "author": {
+          "@id": "https://aiup.neuman.dev/#author"
         }
-      ]
-    },
-    {
-      "@type": "Person",
-      "@id": "https://aiup.neuman.dev/#author",
-      "name": "Travis J. Neuman",
-      "url": "https://github.com/travisjneuman"
-    }
-  ]
-}
+      },
+      {
+        "@type": "SoftwareApplication",
+        "@id": "https://aiup.neuman.dev/#software",
+        "name": "aiup",
+        "url": "https://aiup.neuman.dev/",
+        "image": "https://aiup.neuman.dev/brand/derived/og.png?v=20261014-04",
+        "logo": "https://aiup.neuman.dev/brand/derived/icon-512.png?v=20261014-04",
+        "description": "A single native Rust binary for scanning, updating, installing, removing, and browsing AI and developer tools on one computer or across a fleet over SSH.",
+        "applicationCategory": "DeveloperApplication",
+        "applicationSubCategory": "Software management",
+        "operatingSystem": "macOS 14 or later, Linux (glibc 2.31 or later), Windows x64",
+        "requirements": "Single native binary with a built-in terminal catalog. Uses existing platform package managers for updates and SSH for fleet runs.",
+        "isAccessibleForFree": true,
+        "license": "https://github.com/travisjneuman/aiup/blob/main/LICENSE",
+        "codeRepository": "https://github.com/travisjneuman/aiup",
+        "downloadUrl": "https://github.com/travisjneuman/aiup/releases",
+        "softwareHelp": "https://github.com/travisjneuman/aiup/blob/main/docs/README.md",
+        "author": {
+          "@id": "https://aiup.neuman.dev/#author"
+        },
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      },
+      {
+        "@type": "Person",
+        "@id": "https://aiup.neuman.dev/#author",
+        "name": "Travis J. Neuman",
+        "url": "https://github.com/travisjneuman"
+      }
+    ]
+  }
   </script>
 </head>
 <body>
-  <a class="skip-link" href="#aiup-video">Skip to the aiup video</a>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
 
-  <main class="stage" id="main-content">
-    <header class="identity">
-      <h1>
-        <img class="lockup" src="/brand/derived/lockup.svg?v=20261014-04" width="1280" height="480" alt="aiup" />
-      </h1>
-      <picture class="tui" id="primary-tui">
-        <source media="(prefers-reduced-motion: reduce)" srcset="/media/aiup-list-poster.png?v=20261014-04" />
-        <img src="/media/aiup-list.gif?v=20261014-04" alt="The real aiup catalog in macOS Terminal: overview, Gemini update, expanded Homebrew recommendations, Raycast switch context, and a cancelled safety confirmation" width="1020" height="618" decoding="async" />
-      </picture>
-    </header>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-home" href="/">
+        <img src="/brand/derived/mark.svg?v=20261014-04" width="32" height="32" alt="" aria-hidden="true" />
+        <span>aiup</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="#install">Install</a>
+        <a href="#commands">Commands</a>
+        <a href="#preview">Catalog</a>
+        <a href="https://github.com/travisjneuman/aiup/blob/main/docs/README.md">Docs</a>
+        <a href="https://github.com/travisjneuman/aiup">GitHub</a>
+      </nav>
+    </div>
+  </header>
 
-    <figure class="film">
-      <video class="brag" id="aiup-video" controls autoplay muted playsinline width="1920" height="1080" poster="/media/aiup-brag-poster.jpg?v=20261014-04" aria-label="A 32 second video about aiup. It starts muted and has music. Run aiup to update every tool you have installed, or run aiup list to browse, search and switch tools in one list.">
-        <source src="/media/aiup-brag.mp4?v=20261014-04" type="video/mp4" />
-      </video>
-    </figure>
+  <main id="main-content">
+    <section class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <img class="lockup" src="/brand/derived/lockup.svg?v=20261014-04" width="1280" height="480" alt="aiup terminal mark and wordmark" />
+          <h1>Update your developer tools from the terminal</h1>
+          <p class="lead">
+            aiup is a single native Rust binary for macOS, Linux, and Windows. It updates your installed AI and developer tools, coordinates updates across your computers over SSH, and includes a built-in terminal catalog. Your inventory stays on your computer.
+          </p>
+          <div class="hero-actions">
+            <a class="button button-primary" href="#install">Install aiup</a>
+            <a class="button button-secondary" href="https://github.com/travisjneuman/aiup">View source on GitHub</a>
+          </div>
+          <ul class="platform-list" aria-label="Supported platforms and release details">
+            <li>macOS 14+ (Apple silicon and Intel)</li>
+            <li>Linux (glibc 2.31+, ARM64 and x86-64)</li>
+            <li>Windows x64</li>
+            <li>MIT license</li>
+          </ul>
+        </div>
+
+        <figure class="media-card">
+          <video class="hero-video" id="aiup-video" controls playsinline preload="metadata" width="1920" height="1080" poster="/media/aiup-brag-poster.jpg?v=20261014-04" aria-label="A 32-second overview video of aiup with music. Press play to watch.">
+            <source src="/media/aiup-brag.mp4?v=20261014-04" type="video/mp4" />
+          </video>
+          <figcaption class="media-caption">
+            32-second overview with audio (press play to start). Recorded on macOS in October 2026, before the Rust v2 release.
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section" id="install" aria-labelledby="install-heading">
+      <div class="container">
+        <div class="section-header">
+          <h2 id="install-heading">Install aiup</h2>
+          <p>
+            Each installer downloads the matching release archive from GitHub Releases and checks its SHA-256 checksum. No Bash runtime, Python, or fzf is needed to run aiup.
+          </p>
+        </div>
+
+        <div class="install-grid">
+          <article class="card install-card">
+            <h3>macOS</h3>
+            <pre tabindex="0"><code>curl -fsSL https://raw.githubusercontent.com/travisjneuman/aiup/main/macos/install-aiup | sh
+export PATH="$HOME/.local/bin:$PATH"</code></pre>
+            <p class="card-note">Apple silicon and Intel builds for macOS 14 or newer.</p>
+          </article>
+
+          <article class="card install-card">
+            <h3>Linux</h3>
+            <pre tabindex="0"><code>curl -fsSL https://raw.githubusercontent.com/travisjneuman/aiup/main/linux/install-aiup | sh
+export PATH="$HOME/.local/bin:$PATH"</code></pre>
+            <p class="card-note">ARM64 and x86-64 builds for Linux with glibc 2.31 or newer.</p>
+          </article>
+
+          <article class="card install-card">
+            <h3>Windows (PowerShell)</h3>
+            <pre tabindex="0"><code>irm https://raw.githubusercontent.com/travisjneuman/aiup/main/windows/install-aiup.ps1 | iex</code></pre>
+            <p class="card-note">Open a new terminal after install so the user PATH update takes effect.</p>
+          </article>
+        </div>
+
+        <p class="section-footnote">
+          Prefer a manual download? Extract <code>aiup</code> or <code>aiup.exe</code> from <a href="https://github.com/travisjneuman/aiup/releases">GitHub Releases</a> onto your PATH, or read the <a href="https://github.com/travisjneuman/aiup/blob/main/docs/install.md">full install guide</a>.
+        </p>
+      </div>
+    </section>
+
+    <section class="section" id="commands" aria-labelledby="commands-heading">
+      <div class="container">
+        <div class="section-header">
+          <h2 id="commands-heading">Everyday commands</h2>
+          <p>
+            Use the built-in catalog when you want to browse, or run direct commands in your terminal and scripts.
+          </p>
+        </div>
+
+        <dl class="command-grid">
+          <div class="card command-card">
+            <dt><code>aiup</code></dt>
+            <dd>Update supported system packages and installed tools on this computer. Removed catalog tools stay removed.</dd>
+          </div>
+          <div class="card command-card">
+            <dt><code>aiup list</code></dt>
+            <dd>Open the built-in interactive catalog with fuzzy search to browse, install, update, or remove managed tools.</dd>
+          </div>
+          <div class="card command-card">
+            <dt><code>aiup check</code> / <code>aiup plan</code></dt>
+            <dd>See available updates or preview what aiup would do before installing anything. Both commands support <code>--json</code>.</dd>
+          </div>
+          <div class="card command-card">
+            <dt><code>aiup fleet update</code></dt>
+            <dd>Run updates across your computers over SSH with a live dashboard, detached remote runs, and automatic reconnect.</dd>
+          </div>
+          <div class="card command-card">
+            <dt><code>aiup doctor</code></dt>
+            <dd>Check for PATH conflicts, duplicate copies, and setup warnings. Add <code>--sudo-setup</code> for a sudoers snippet.</dd>
+          </div>
+          <div class="card command-card">
+            <dt><code>aiup self-update</code></dt>
+            <dd>Verify the Ed25519 signature on <code>SHA256SUMS</code>, check the archive hash, and replace the installed binary.</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+
+    <section class="section" id="boundaries" aria-labelledby="boundaries-heading">
+      <div class="container">
+        <div class="section-header">
+          <h2 id="boundaries-heading">Clear local boundaries</h2>
+        </div>
+
+        <div class="principles-grid">
+          <article class="card">
+            <h3>Inventory stays local</h3>
+            <p>
+              PATH scans, installed package lists, and run logs stay on your computer. aiup has no telemetry, no user account, and no background daemon.
+            </p>
+            <p class="card-link">
+              <a href="https://github.com/travisjneuman/aiup/blob/main/docs/privacy.md">Privacy and network boundaries</a>
+            </p>
+          </article>
+
+          <article class="card">
+            <h3>Careful defaults</h3>
+            <p>
+              Open apps are deferred until you close them. aiup never passes Homebrew <code>--zap</code> and never deletes files from <code>~/Library</code>.
+            </p>
+            <p class="card-link">
+              <a href="https://github.com/travisjneuman/aiup/blob/main/docs/homebrew.md">Homebrew and cleanup boundaries</a>
+            </p>
+          </article>
+
+          <article class="card">
+            <h3>Signed releases</h3>
+            <p>
+              Release checksums are signed with Ed25519 and verified before <code>aiup self-update</code> replaces the binary. The installed catalog opens offline.
+            </p>
+            <p class="card-link">
+              <a href="https://github.com/travisjneuman/aiup/blob/main/SECURITY.md">Security policy</a>
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="preview" aria-labelledby="preview-heading">
+      <div class="container">
+        <div class="section-header">
+          <h2 id="preview-heading">Built-in catalog</h2>
+          <p>
+            The catalog covers coding agents, editors, terminals, MCP tools, sandboxes, local model runtimes, voice tools, and developer utilities across macOS, Linux, and Windows.
+          </p>
+        </div>
+
+        <div class="preview-layout">
+          <figure class="media-card">
+            <img src="/media/aiup-list-collapsed.png?v=20261014-04" width="1020" height="618" loading="lazy" decoding="async" alt="aiup terminal catalog overview showing collapsed categories, installed counts, and a preview pane on macOS" />
+            <figcaption class="media-caption">
+              Catalog overview recorded on macOS in October 2026, before the Rust v2 cutover. The native v2 catalog keeps collapsed categories, fuzzy search, and a live preview pane.
+            </figcaption>
+          </figure>
+
+          <div class="preview-details">
+            <h3>Browse the current catalog</h3>
+            <p>
+              Read the generated category tables on GitHub or inspect the machine-readable catalog JSON published directly from the repository.
+            </p>
+            <div class="preview-links">
+              <a class="button button-primary" href="https://github.com/travisjneuman/aiup/blob/main/docs/catalog.md">Catalog on GitHub</a>
+              <a class="button button-secondary" href="/catalog.json">catalog.json</a>
+            </div>
+
+            <details class="motion-toggle">
+              <summary>Show animated catalog walkthrough (GIF)</summary>
+              <div class="motion-toggle-body">
+                <picture class="tui" id="primary-tui">
+                  <source media="(prefers-reduced-motion: reduce)" srcset="/media/aiup-list-poster.png?v=20261014-04" />
+                  <img src="/media/aiup-list.gif?v=20261014-04" width="1020" height="618" loading="lazy" decoding="async" alt="Animated October 2026 macOS Terminal walkthrough of aiup list showing the overview, Gemini search, Homebrew list, and a cancelled prompt" />
+                </picture>
+                <p class="card-note">
+                  With reduced motion enabled in your OS or browser, a static poster is shown instead of the looping GIF. Close this disclosure at any time to hide the animation.
+                </p>
+              </div>
+            </details>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <footer class="site-footer">
-    <a class="github-link" href="https://github.com/travisjneuman/aiup">
-      <img src="/brand/derived/mark.svg?v=20261014-04" width="512" height="512" alt="" aria-hidden="true" />
-      <span>travisjneuman/aiup</span>
-      <span class="visually-hidden">on GitHub</span>
-      <svg class="github-icon" viewBox="0 0 16 16" width="24" height="24" aria-hidden="true" focusable="false">
-        <defs>
-          <linearGradient id="github-fill" x1="0" y1="0" x2="16" y2="16" gradientUnits="userSpaceOnUse">
-            <stop stop-color="#c084fc" /><stop offset="0.52" stop-color="#4de0ff" /><stop offset="1" stop-color="#4ef0c4" />
-          </linearGradient>
-        </defs>
-        <path fill="url(#github-fill)" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.73.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z" />
-      </svg>
-    </a>
+    <div class="container footer-inner">
+      <a class="github-link" href="https://github.com/travisjneuman/aiup">
+        <img src="/brand/derived/mark.svg?v=20261014-04" width="32" height="32" alt="" aria-hidden="true" />
+        <span>travisjneuman/aiup</span>
+        <span class="visually-hidden">on GitHub</span>
+        <svg class="github-icon" viewBox="0 0 16 16" width="24" height="24" aria-hidden="true" focusable="false">
+          <defs>
+            <linearGradient id="github-fill" x1="0" y1="0" x2="16" y2="16" gradientUnits="userSpaceOnUse">
+              <stop stop-color="#c084fc" /><stop offset="0.52" stop-color="#4de0ff" /><stop offset="1" stop-color="#4ef0c4" />
+            </linearGradient>
+          </defs>
+          <path fill="url(#github-fill)" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.73.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z" />
+        </svg>
+      </a>
+
+      <nav class="footer-nav" aria-label="Documentation and project links">
+        <a href="https://github.com/travisjneuman/aiup/blob/main/docs/install.md">Install</a>
+        <a href="https://github.com/travisjneuman/aiup/blob/main/docs/fleet.md">Fleet</a>
+        <a href="https://github.com/travisjneuman/aiup/blob/main/docs/privacy.md">Privacy</a>
+        <a href="https://github.com/travisjneuman/aiup/blob/main/docs/status.md">Status</a>
+        <a href="https://github.com/travisjneuman/aiup/blob/main/SECURITY.md">Security</a>
+        <a href="/llms.txt">llms.txt</a>
+        <a href="https://github.com/travisjneuman/aiup/blob/main/LICENSE">MIT License</a>
+      </nav>
+    </div>
   </footer>
 </body>
 </html>

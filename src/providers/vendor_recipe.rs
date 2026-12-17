@@ -1,8 +1,10 @@
 //! Official self-updaters, reviewed installer sources, and approved local recipes.
 
+use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use reqwest::Url;
 use serde_json::Value;
@@ -20,11 +22,11 @@ use super::lang_js::{
 use crate::catalog::{self, Catalog, recipes::{self, RecipeEntry, RecipeStatus}};
 use crate::engine::prefs::load_preferences;
 use crate::error::{AiupError, Result};
-use crate::model::{Action, ExecutionLane, Installed, Latest, PlatformKind, Privilege, Target};
+use crate::model::{Action, ExecutionLane, Installed, Latest, PlatformKind, Privilege, Step, Target};
 use crate::net::parse_github_owner_repo;
 use crate::paths::Paths;
 use crate::platform::{self, proc::{RunOptions, run_command, run_read}};
-use crate::versions::extract_semver_like;
+use crate::versions::{extract_semver_like, version_cmp};
 
 pub fn providers() -> Vec<Arc<dyn Provider>> {
     vec![Arc::new(VendorProvider), Arc::new(ScriptProvider), Arc::new(RecipeProvider)]
@@ -34,8 +36,27 @@ const INSTALLER_MAX_BYTES: usize = 4 * 1024 * 1024;
 const COMMAND_READ_TIMEOUT: u64 = 10;
 const UPDATER_IDLE_TIMEOUT: u64 = 20 * 60;
 
+fn embedded_catalog() -> Result<Arc<Catalog>> {
+    static EMBEDDED: OnceLock<std::result::Result<Arc<Catalog>, String>> = OnceLock::new();
+    match EMBEDDED.get_or_init(|| {
+        catalog::load_embedded()
+            .map(Arc::new)
+            .map_err(|err| err.to_string())
+    }) {
+        Ok(catalog) => Ok(Arc::clone(catalog)),
+        Err(msg) => Err(AiupError::Catalog(msg.clone())),
+    }
+}
+
 async fn provider_catalog(ctx: &ProviderContext) -> Result<Arc<Catalog>> {
-    ctx.memo.get_or_try_init("provider:vendor:catalog", || async { catalog::load(&ctx.config) }).await
+    if ctx.config.catalog_dir.is_none() {
+        return embedded_catalog();
+    }
+    ctx.memo
+        .get_or_try_init("static:vendor:catalog", || async {
+            catalog::load(&ctx.config)
+        })
+        .await
 }
 
 fn entry_id(target: &Target) -> &str {
@@ -55,33 +76,33 @@ fn updater_for(command: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-fn command_for_installer(url: &str) -> Option<&'static str> {
-    for (prefix, command) in [
-        ("https://claude.ai/install.", "claude"),
-        ("https://cursor.com/install", "cursor-agent"),
-        ("https://antigravity.google/cli/install", "agy"),
-        ("https://x.ai/cli/install", "grok"),
-        ("https://aider.chat/install", "aider"),
-        ("https://ampcode.com/install", "amp"),
-        ("https://app.factory.ai/cli", "droid"),
-        ("https://opencode.ai/", "opencode"),
-        ("https://hermes-agent.nousresearch.com/install", "hermes"),
-        ("https://code.kimi.com/kimi-code/install", "kimi"),
-        ("https://code.kimi.com/install", "kimi"),
-        ("https://astral.sh/uv/install", "uv"),
-        ("https://deno.land/install", "deno"),
-        ("https://bun.sh/install", "bun"),
-        ("https://get.pnpm.io/install", "pnpm"),
-        ("https://github.com/aaif-goose/goose/", "goose"),
-        ("https://raw.githubusercontent.com/aaif-goose/goose/", "goose"),
-        ("https://raw.githubusercontent.com/Homebrew/install/", "brew"),
-        ("https://app.warp.dev/download/agent-cli", "warp"),
+fn commands_for_installer(url: &str) -> &'static [&'static str] {
+    for (prefix, commands) in [
+        ("https://claude.ai/install.", &["claude"][..]),
+        ("https://cursor.com/install", &["agent", "cursor-agent"][..]),
+        ("https://antigravity.google/cli/install", &["agy"][..]),
+        ("https://x.ai/cli/install", &["grok"][..]),
+        ("https://aider.chat/install", &["aider"][..]),
+        ("https://ampcode.com/install", &["amp"][..]),
+        ("https://app.factory.ai/cli", &["droid"][..]),
+        ("https://opencode.ai/", &["opencode"][..]),
+        ("https://hermes-agent.nousresearch.com/install", &["hermes"][..]),
+        ("https://code.kimi.com/kimi-code/install", &["kimi"][..]),
+        ("https://code.kimi.com/install", &["kimi"][..]),
+        ("https://astral.sh/uv/install", &["uv"][..]),
+        ("https://deno.land/install", &["deno"][..]),
+        ("https://bun.sh/install", &["bun"][..]),
+        ("https://get.pnpm.io/install", &["pnpm"][..]),
+        ("https://github.com/aaif-goose/goose/", &["goose"][..]),
+        ("https://raw.githubusercontent.com/aaif-goose/goose/", &["goose"][..]),
+        ("https://raw.githubusercontent.com/Homebrew/install/", &["brew"][..]),
+        ("https://app.warp.dev/download/agent-cli", &["warp"][..]),
     ] {
         if url.starts_with(prefix) {
-            return Some(command);
+            return commands;
         }
     }
-    None
+    &[]
 }
 
 fn is_command(name: &str) -> bool {
@@ -106,18 +127,43 @@ fn explicit_updater(target: &Target) -> Option<(&str, Vec<String>)> {
 }
 
 fn known_commands(target: &Target, catalog: &Catalog) -> Vec<String> {
-    let installer = spec(target).strip_prefix("script:").unwrap_or(spec(target));
-    let first = explicit_updater(target).map(|(name, _)| name).or_else(|| command_for_installer(installer));
-    let catalog_commands = catalog.get(entry_id(target)).map(|entry| entry.commands.as_slice()).unwrap_or_default();
-    let spec_command = (target.channel == "vendor" && is_command(spec(target))).then(|| spec(target));
+    let raw_spec = spec(target);
+    let installer = raw_spec.strip_prefix("script:").unwrap_or(raw_spec);
+    let explicit = explicit_updater(target).map(|(name, _)| name);
+    let installer_cmds = if installer.starts_with("https://") {
+        commands_for_installer(installer)
+    } else if target.channel == "vendor" {
+        mac_installer(entry_id(target))
+            .map(commands_for_installer)
+            .unwrap_or(&[])
+    } else {
+        &[]
+    };
+    let catalog_commands = catalog
+        .get(entry_id(target))
+        .map(|entry| entry.commands.as_slice())
+        .unwrap_or_default();
+
     let mut names = Vec::new();
-    for name in first.into_iter().chain(spec_command)
-        .chain(target.commands.iter().chain(catalog_commands).map(String::as_str))
-        .chain([entry_id(target)])
-    {
+    fn push(names: &mut Vec<String>, name: &str) {
         if is_command(name) && !names.iter().any(|known| known == name) {
             names.push(name.to_owned());
         }
+    }
+    if let Some(name) = explicit {
+        push(&mut names, name);
+    }
+    for &name in installer_cmds {
+        push(&mut names, name);
+    }
+    for name in target.commands.iter().chain(catalog_commands) {
+        push(&mut names, name);
+    }
+    if names.is_empty() {
+        if target.channel == "vendor" {
+            push(&mut names, raw_spec);
+        }
+        push(&mut names, entry_id(target));
     }
     names
 }
@@ -137,12 +183,19 @@ fn path_owned_by(path: &Path, root: &Path) -> bool {
     path_within(path, root) || fs::canonicalize(root).is_ok_and(|root| path_within(path, &root))
 }
 
+fn uv_receipt_re() -> &'static regex_lite::Regex {
+    static RE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex_lite::Regex::new(r#"(?m)^\s*install-path\s*=\s*("(?:\\.|[^"\\])*"|'[^'\r\n]*')"#)
+            .expect("valid uv receipt pattern")
+    })
+}
+
 fn uv_receipt_owns(path: &Path, platform: PlatformKind) -> bool {
     let Some(bin) = uv_bin_dir() else { return false };
     if !path_owned_by(path, &bin) { return false }
     let Some(root) = uv_tools_root(platform) else { return false };
-    let pattern = regex_lite::Regex::new(r#"(?m)^\s*install-path\s*=\s*("(?:\\.|[^"\\])*"|'[^'\r\n]*')"#)
-        .expect("valid uv receipt pattern");
+    let pattern = uv_receipt_re();
     fs::read_dir(root).into_iter().flatten().flatten().any(|entry| {
         let Some(receipt) = read_text(&entry.path().join("uv-receipt.toml"), 256 * 1024) else { return false };
         pattern.captures_iter(&receipt).any(|capture| {
@@ -155,6 +208,62 @@ fn uv_receipt_owns(path: &Path, platform: PlatformKind) -> bool {
             path_text.is_some_and(|text| path_same(path, Path::new(&text)))
         })
     })
+}
+
+fn go_bin_dirs(platform: PlatformKind, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    fn add_gopath(dirs: &mut Vec<PathBuf>, value: &OsStr) {
+        for root in env::split_paths(value).filter(|path| path.is_absolute()) {
+            dirs.push(root.join("bin"));
+        }
+    }
+    if let Some(bin) = env_path("GOBIN") {
+        dirs.push(bin);
+    }
+    if let Some(gopath) = env::var_os("GOPATH") {
+        if !gopath.is_empty() {
+            add_gopath(&mut dirs, &gopath);
+        }
+    }
+    if !env::var("GOENV").is_ok_and(|value| value == "off") {
+        let env_file = env_path("GOENV").or_else(|| {
+            let home = home?;
+            let base = match platform {
+                PlatformKind::Windows => {
+                    env_path("APPDATA").unwrap_or_else(|| home.join("AppData/Roaming"))
+                }
+                PlatformKind::MacOs => home.join("Library/Application Support"),
+                PlatformKind::Linux => {
+                    env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"))
+                }
+            };
+            Some(base.join("go/env"))
+        });
+        if let Some(text) = env_file.and_then(|path| read_text(&path, 64 * 1024)) {
+            for line in text.lines() {
+                let Some((key, value)) = line.split_once('=') else {
+                    continue;
+                };
+                let value = value.trim();
+                if value.is_empty() {
+                    continue;
+                }
+                if key == "GOBIN" {
+                    let path = PathBuf::from(value);
+                    if path.is_absolute() {
+                        dirs.push(path);
+                    }
+                } else if key == "GOPATH" {
+                    add_gopath(&mut dirs, OsStr::new(value));
+                }
+            }
+        }
+    }
+    if let Some(home) = home {
+        dirs.push(home.join("go/bin"));
+    }
+    dirs.dedup();
+    dirs
 }
 
 fn python_venv_script(path: &Path) -> bool {
@@ -187,10 +296,15 @@ fn vendor_copy(ctx: &ProviderContext, path: &Path, allow_uv: bool) -> bool {
         env_path("PIPX_HOME").map(|path| path.join("venvs")),
         env_path("PIPX_GLOBAL_HOME").map(|path| path.join("venvs")),
         env_path("RUSTUP_HOME"),
+        env_path("CARGO_HOME").map(|path| path.join("bin")),
+        env_path("CARGO_INSTALL_ROOT").map(|path| path.join("bin")),
+        home.as_ref().map(|home| home.join(".cargo/bin")),
         env_path("BUN_INSTALL").map(|path| path.join("install/global")),
         Some(ctx.paths.npm_prefix.join("node_modules")),
         Some(ctx.paths.npm_prefix.join("lib/node_modules")),
     ];
+    let go_roots = go_bin_dirs(ctx.platform, home.as_deref());
+    let bun_bin = env_path("BUN_INSTALL").map(|root| root.join("bin"));
     for candidate in [path, &resolved] {
         if ctx.platform != PlatformKind::Windows && [
             "/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/lib", "/usr/libexec", "/usr/share",
@@ -199,13 +313,24 @@ fn vendor_copy(ctx: &ProviderContext, path: &Path, allow_uv: bool) -> bool {
             return false;
         }
         let normalized = candidate.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        // Windows Bun shims can be regular executables, not links into install/global.
+        if (normalized.contains("/.bun/bin/")
+            || bun_bin.as_deref().is_some_and(|root| path_owned_by(candidate, root)))
+            && !candidate.file_stem().is_some_and(|name| {
+                name.eq_ignore_ascii_case("bun") || name.eq_ignore_ascii_case("bunx")
+            })
+        {
+            return false;
+        }
         if [
             "/flatpak/exports/", "/cellar/", "/caskroom/", "/windowsapps/", "/scoop/", "/chocolatey/",
             "/winget/", "/pipx/venvs/", "/mise/shims/", "/mise/installs/", "/.asdf/shims/",
             "/.asdf/installs/", "/lib/node_modules/", "/npm/node_modules/", "/.pnpm/",
-            "/.bun/install/global/",
+            "/.bun/install/global/", "/.cargo/bin/", "/go/bin/", ".app/contents/",
         ].iter().any(|part| normalized.contains(part))
+            || (ctx.platform == PlatformKind::MacOs && normalized.contains(".app/"))
             || other_roots.iter().flatten().any(|root| path_owned_by(candidate, root))
+            || go_roots.iter().any(|root| path_owned_by(candidate, root))
         {
             return false;
         }
@@ -328,35 +453,146 @@ async fn find_vendor(ctx: &ProviderContext, command: &str, allow_uv: bool) -> Op
     None
 }
 
+#[derive(Clone)]
+struct VendorProbe {
+    path: PathBuf,
+    version: String,
+}
+
+fn peer_vendor_channel(channel: &str) -> Option<&'static str> {
+    match channel {
+        "vendor" => Some("script"),
+        "script" => Some("vendor"),
+        _ => None,
+    }
+}
+
+async fn find_vendor_cached(
+    ctx: &ProviderContext,
+    channel: &str,
+    command: &str,
+    allow_uv: bool,
+) -> Option<PathBuf> {
+    let key = format!("provider:{channel}:installed:{allow_uv}:{command}");
+    if let Some(cached) = ctx.memo.get::<Option<VendorProbe>>(&key).await {
+        return cached.as_ref().as_ref().map(|probe| probe.path.clone());
+    }
+    find_vendor(ctx, command, allow_uv).await
+}
+
+async fn probe_vendor_command(
+    ctx: &ProviderContext,
+    channel: &str,
+    command: &str,
+    allow_uv: bool,
+) -> Option<VendorProbe> {
+    let key = format!("provider:{channel}:installed:{allow_uv}:{command}");
+    if let Some(cached) = ctx.memo.get::<Option<VendorProbe>>(&key).await {
+        return (*cached).clone();
+    }
+    let probed = match find_vendor(ctx, command, allow_uv).await {
+        Some(path) => {
+            let args: &[&str] = if command == "tailscale" {
+                &["version"]
+            } else {
+                &["--version"]
+            };
+            let version = probe_command_version(&path.to_string_lossy(), args, COMMAND_READ_TIMEOUT)
+                .await
+                .unwrap_or_default();
+            Some(VendorProbe { path, version })
+        }
+        None => None,
+    };
+    let stored = ctx.memo.insert(key, probed).await;
+    if let Some(peer) = peer_vendor_channel(channel) {
+        let peer_key = format!("provider:{peer}:installed:{allow_uv}:{command}");
+        ctx.memo.insert(peer_key, (*stored).clone()).await;
+    }
+    (*stored).clone()
+}
+
 async fn installed_vendor(ctx: &ProviderContext, target: &Target, channel: &str) -> Result<Option<Installed>> {
     let catalog = provider_catalog(ctx).await?;
     let names = known_commands(target, &catalog);
     let allow_uv = allows_uv(target, &catalog, ctx.platform, &names);
     for name in names {
-        let Some(path) = find_vendor(ctx, &name, allow_uv).await else { continue };
-        let args: &[&str] = if name == "tailscale" { &["version"] } else { &["--version"] };
-        let version = probe_command_version(&path.to_string_lossy(), args, COMMAND_READ_TIMEOUT).await.unwrap_or_default();
-        return Ok(Some(Installed { version, path: Some(path), channel: channel.to_owned(), ..Installed::default() }));
+        let Some(probe) = probe_vendor_command(ctx, channel, &name, allow_uv).await else {
+            continue;
+        };
+        return Ok(Some(Installed {
+            version: probe.version,
+            path: Some(probe.path),
+            channel: channel.to_owned(),
+            ..Installed::default()
+        }));
     }
     Ok(None)
 }
 
 fn release_repo(command: &str) -> Option<&'static str> {
     match command {
+        "apm" => Some("microsoft/apm"),
         "bun" => Some("oven-sh/bun"),
+        "claude-squad" | "cs" => Some("smtg-ai/claude-squad"),
         "deno" => Some("denoland/deno"),
         "goose" => Some("aaif-goose/goose"),
         "hermes" => Some("NousResearch/hermes-agent"),
+        "jcode" => Some("1jehuang/jcode"),
+        "just" => Some("casey/just"),
         "kimi" => Some("MoonshotAI/kimi-code"),
+        "kitty" => Some("kovidgoyal/kitty"),
         "mise" => Some("jdx/mise"),
         "ollama" => Some("ollama/ollama"),
+        "openshell" => Some("NVIDIA/OpenShell"),
         "pnpm" => Some("pnpm/pnpm"),
+        "rtk" => Some("rtk-ai/rtk"),
+        "unsloth" => Some("unslothai/unsloth"),
         "uv" => Some("astral-sh/uv"),
+        "worktrunk" | "wt" => Some("max-sixty/worktrunk"),
         "yt-dlp" => Some("yt-dlp/yt-dlp"),
         "zed" => Some("zed-industries/zed"),
         "brew" => Some("Homebrew/brew"),
         _ => None,
     }
+}
+
+async fn tailscale_latest(ctx: &ProviderContext) -> Result<Option<Latest>> {
+    let url = "https://pkgs.tailscale.com/stable/?mode=json";
+    let data: Value = ctx
+        .net
+        .get_json_cached(url, ctx.net.default_timeout_secs(), INSTALLER_MAX_BYTES)
+        .await?;
+    let Some(obj) = data.as_object() else {
+        return Ok(None);
+    };
+    let lookup = |key: &str| -> Option<String> {
+        let raw = obj
+            .get(key)
+            .or_else(|| {
+                obj.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, value)| value)
+            })?
+            .as_str()?;
+        extract_semver_like(raw)
+    };
+    let pick_newest = |keys: &[&str]| -> Option<String> {
+        keys.iter()
+            .filter_map(|key| lookup(key))
+            .max_by(|left, right| version_cmp(left, right))
+    };
+    let version = match ctx.platform {
+        PlatformKind::Windows => pick_newest(&["MSIsVersion", "ExesVersion"])
+            .or_else(|| pick_newest(&["Version", "ShortVersion"])),
+        PlatformKind::MacOs => {
+            pick_newest(&["MacZipsVersion", "MacSysVersion", "MacOSVersion"])
+                .or_else(|| pick_newest(&["Version", "TarballsVersion", "ShortVersion"]))
+        }
+        PlatformKind::Linux => pick_newest(&["TarballsVersion"])
+            .or_else(|| pick_newest(&["Version", "ShortVersion"])),
+    };
+    Ok(checked_latest(version, url))
 }
 
 async fn vendor_metadata_version(ctx: &ProviderContext, url: &str, pattern: Option<&str>) -> Result<Option<Latest>> {
@@ -391,42 +627,94 @@ async fn grok_latest(ctx: &ProviderContext) -> Result<Option<Latest>> {
 async fn release_latest(ctx: &ProviderContext, target: &Target) -> Result<Option<Latest>> {
     let catalog = provider_catalog(ctx).await?;
     let names = known_commands(target, &catalog);
-    let command = names.first().map(String::as_str).unwrap_or_else(|| entry_id(target));
-    match command {
-        "claude" => {
-            let config = env_path("CLAUDE_CONFIG_DIR").or_else(|| Paths::home_dir().ok().map(|home| home.join(".claude")));
-            let stable = config.and_then(|config| read_json(&config.join("settings.json"), 1024 * 1024))
-                .and_then(|settings| settings.get("autoUpdatesChannel").and_then(Value::as_str).map(|channel| channel == "stable"))
-                .unwrap_or(false);
-            let url = if stable { "https://downloads.claude.ai/claude-code-releases/stable" } else { "https://downloads.claude.ai/claude-code-releases/latest" };
-            vendor_metadata_version(ctx, url, None).await
-        }
-        "grok" => grok_latest(ctx).await,
-        "amp" => vendor_metadata_version(ctx, "https://static.ampcode.com/cli/cli-version.txt", None).await,
-        "droid" => vendor_metadata_version(ctx, "https://downloads.factory.ai/factory-cli/LATEST", None).await,
-        "cursor" | "cursor-agent" => vendor_metadata_version(
-            ctx, "https://cursor.com/install", Some(r"downloads\.cursor\.com/lab/([^/]+)/"),
-        ).await,
-        "opencode" => Ok(checked_latest(ctx.net.npm_latest("@opencode/cli").await?, "npm registry")),
-        "aider" => Ok(checked_latest(ctx.net.pypi_latest("aider-chat").await?, "PyPI")),
-        "tailscale" => vendor_metadata_version(
-            ctx, "https://pkgs.tailscale.com/stable/?mode=json",
-            Some(if ctx.platform == PlatformKind::Windows { r#""MSIsVersion"\s*:\s*"([^"]+)""# } else { r#""TarballsVersion"\s*:\s*"([^"]+)""# }),
-        ).await,
-        _ => {
-            let repo = release_repo(command).map(str::to_owned).or_else(|| {
-                catalog.get(entry_id(target)).and_then(|entry| parse_github_owner_repo(&entry.docs))
-            });
-            let Some(repo) = repo else { return Ok(None) };
-            let release = ctx.net.github_latest_release(&repo).await?;
-            Ok(release.map(|release| Latest {
-                version: release.version,
-                source: release.url,
-                release_notes: ctx.config.release_notes.then_some(release.body).filter(|text| !text.is_empty()),
-                checked: true,
-            }))
-        }
-    }
+    let id = entry_id(target);
+    let command = names.first().map(String::as_str).unwrap_or(id);
+    let memo_key = format!("static:vendor:latest:{id}:{command}");
+    let cached = ctx
+        .memo
+        .get_or_try_init(&memo_key, || async {
+            match command {
+                "claude" => {
+                    let config = env_path("CLAUDE_CONFIG_DIR")
+                        .or_else(|| Paths::home_dir().ok().map(|home| home.join(".claude")));
+                    let stable = config
+                        .and_then(|config| read_json(&config.join("settings.json"), 1024 * 1024))
+                        .and_then(|settings| {
+                            settings
+                                .get("autoUpdatesChannel")
+                                .and_then(Value::as_str)
+                                .map(|channel| channel == "stable")
+                        })
+                        .unwrap_or(false);
+                    let url = if stable {
+                        "https://downloads.claude.ai/claude-code-releases/stable"
+                    } else {
+                        "https://downloads.claude.ai/claude-code-releases/latest"
+                    };
+                    vendor_metadata_version(ctx, url, None).await
+                }
+                "grok" => grok_latest(ctx).await,
+                "amp" => {
+                    vendor_metadata_version(
+                        ctx,
+                        "https://static.ampcode.com/cli/cli-version.txt",
+                        None,
+                    )
+                    .await
+                }
+                "droid" => {
+                    vendor_metadata_version(
+                        ctx,
+                        "https://downloads.factory.ai/factory-cli/LATEST",
+                        None,
+                    )
+                    .await
+                }
+                "agent" | "cursor" | "cursor-agent" => {
+                    vendor_metadata_version(
+                        ctx,
+                        "https://cursor.com/install",
+                        Some(r"downloads\.cursor\.com/lab/([^/]+)/"),
+                    )
+                    .await
+                }
+                "opencode" => Ok(checked_latest(
+                    ctx.net.npm_latest("@opencode/cli").await?,
+                    "npm registry",
+                )),
+                "aider" => Ok(checked_latest(
+                    ctx.net.pypi_latest("aider-chat").await?,
+                    "PyPI",
+                )),
+                "tailscale" => tailscale_latest(ctx).await,
+                _ => {
+                    let repo = release_repo(command)
+                        .or_else(|| release_repo(id))
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            catalog
+                                .get(id)
+                                .and_then(|entry| parse_github_owner_repo(&entry.docs))
+                        });
+                    let Some(repo) = repo else {
+                        return Ok(None);
+                    };
+                    let release = ctx.net.github_latest_release(&repo).await?;
+                    Ok(release.map(|release| Latest {
+                        version: release.version,
+                        source: release.url,
+                        release_notes: ctx
+                            .config
+                            .release_notes
+                            .then_some(release.body)
+                            .filter(|text| !text.is_empty()),
+                        checked: true,
+                    }))
+                }
+            }
+        })
+        .await?;
+    Ok((*cached).clone())
 }
 
 fn powershell() -> Option<PathBuf> {
@@ -449,6 +737,9 @@ fn installer_program(platform: PlatformKind) -> Option<PathBuf> {
 }
 
 fn absolute_paths_for_removal(ctx: &ProviderContext, command: &str, path: &Path) -> Vec<PathBuf> {
+    if command == "brew" {
+        return Vec::new();
+    }
     let ordinary = vendor_dirs(ctx, command);
     let Some(parent) = path.parent() else { return Vec::new() };
     let Some(home) = Paths::home_dir().ok() else { return Vec::new() };
@@ -478,12 +769,20 @@ fn absolute_paths_for_removal(ctx: &ProviderContext, command: &str, path: &Path)
 }
 
 async fn remove_vendor(ctx: &ProviderContext, target: &Target, channel: &str) -> Result<Action> {
+    if entry_id(target) == "brew" {
+        return Ok(empty_action(
+            target,
+            "remove",
+            "Homebrew is infrastructure and cannot be removed through aiup.",
+            Some("skipped"),
+        ));
+    }
     let catalog = provider_catalog(ctx).await?;
     let names = known_commands(target, &catalog);
     let allow_uv = allows_uv(target, &catalog, ctx.platform, &names);
     let mut found = None;
     for command in &names {
-        if let Some(path) = find_vendor(ctx, command, allow_uv).await {
+        if let Some(path) = find_vendor_cached(ctx, channel, command, allow_uv).await {
             found = Some((command, path));
             break;
         }
@@ -491,6 +790,14 @@ async fn remove_vendor(ctx: &ProviderContext, target: &Target, channel: &str) ->
     let Some((command, path)) = found else {
         return Ok(empty_action(target, "remove", format!("{} is already removed.", entry_id(target)), Some("skipped")));
     };
+    if command == "brew" {
+        return Ok(empty_action(
+            target,
+            "remove",
+            "Homebrew is infrastructure and cannot be removed through aiup.",
+            Some("skipped"),
+        ));
+    }
     if allow_uv && !vendor_copy(ctx, &path, false) {
         let uv = platform::which("uv").or_else(|| executable_in(&uv_bin_dir()?, "uv"));
         let package = catalog.get(entry_id(target)).and_then(|entry| {
@@ -594,18 +901,30 @@ fn allowed_installer_url(ctx: &ProviderContext, target: &Target, raw: &str) -> O
     if url.scheme() != "https" || url.port().is_some() || !url.username().is_empty()
         || url.password().is_some() || url.fragment().is_some() || !INSTALLER_HOSTS.contains(&host)
         || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
-        || (ctx.platform == PlatformKind::Windows && !url.path().to_ascii_lowercase().ends_with(".ps1"))
+        || ((ctx.platform == PlatformKind::Windows) != url.path().to_ascii_lowercase().ends_with(".ps1"))
     {
         return None;
     }
     // Shared hosting and shortener domains serve unrelated installers as well.
     if matches!(host, "github.com" | "raw.githubusercontent.com" | "gh.io" | "aka.ms") {
-        let canonical = catalog::load_embedded().ok()?;
+        let canonical = embedded_catalog().ok()?;
         if installer_url(ctx, &Target { spec: String::new(), ..target.clone() }, &canonical) != Some(raw) {
             return None;
         }
     }
     Some(url)
+}
+
+fn is_uv_astral_installer(target: &Target, url: &Url) -> bool {
+    entry_id(target) == "uv"
+        && url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.host_str() == Some("astral.sh")
+        && matches!(url.path(), "/uv/install.sh" | "/uv/install.ps1")
 }
 
 fn unattended_installer(url: &Url) -> bool {
@@ -619,9 +938,13 @@ fn unattended_installer(url: &Url) -> bool {
         && url.query().is_none()
 }
 
-fn redirect_hosts(url: &Url) -> Vec<&str> {
+fn redirect_hosts<'a>(target: &Target, url: &'a Url) -> Vec<&'a str> {
     let host = url.host_str().unwrap_or_default();
     let mut allowed = vec![host];
+    if is_uv_astral_installer(target, url) {
+        allowed.push("releases.astral.sh");
+        return allowed;
+    }
     match host {
         "claude.ai" => allowed.push("downloads.claude.ai"),
         "deno.land" => allowed.push("deno.com"),
@@ -638,6 +961,14 @@ fn redirect_hosts(url: &Url) -> Vec<&str> {
     allowed
 }
 
+fn installer_file_path(ctx: &ProviderContext, url: &Url) -> (PathBuf, PathBuf) {
+    let extension = if ctx.platform == PlatformKind::Windows { "ps1" } else { "sh" };
+    let digest = Sha256::digest(url.as_str().as_bytes());
+    let folder = ctx.paths.cache_dir.join("installers");
+    let file = folder.join(format!("{digest:x}.{extension}"));
+    (folder, file)
+}
+
 fn prepare_installer_cache(cache: &Path, folder: &Path) -> Result<()> {
     Paths::ensure_private_dir(cache)?;
     Paths::ensure_private_dir(folder)?;
@@ -646,6 +977,9 @@ fn prepare_installer_cache(cache: &Path, folder: &Path) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
 
         for path in [cache, folder] {
+            if fs::symlink_metadata(path)?.file_type().is_symlink() {
+                return Err(AiupError::Other(format!("Installer cache is a symlink: {}", path.display())));
+            }
             if fs::metadata(path)?.mode() & 0o022 != 0 {
                 return Err(AiupError::Other(format!("Installer cache is writable by other users: {}", path.display())));
             }
@@ -662,6 +996,59 @@ fn prepare_installer_cache(cache: &Path, folder: &Path) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+pub(crate) async fn prepare_installer_step(
+    ctx: &ProviderContext,
+    target: &Target,
+    step: &Step,
+) -> Result<()> {
+    let Some(raw) = step.installer_url.as_deref() else {
+        return Ok(());
+    };
+    if ctx.dry_run {
+        return Ok(());
+    }
+    let Some(url) = allowed_installer_url(ctx, target, raw) else {
+        return Err(AiupError::Other(
+            "The installer URL is outside the approved HTTPS sources for this platform.".into(),
+        ));
+    };
+    if !ctx.interactive && !unattended_installer(&url) {
+        return Err(AiupError::Other(format!(
+            "Run aiup only {} in a terminal.",
+            target.id
+        )));
+    }
+    let (folder, file) = installer_file_path(ctx, &url);
+    let expected_arg = file.to_string_lossy();
+    let arg_matches = if ctx.platform == PlatformKind::Windows {
+        step.args
+            .windows(2)
+            .any(|pair| pair[0] == "-File" && pair[1] == expected_arg.as_ref())
+    } else {
+        step.args.first().map(String::as_str) == Some("-c")
+            && step.args.get(1).map(String::as_str) == Some(SH_INSTALLER)
+            && step.args.get(2).map(String::as_str) == Some("aiup-installer")
+            && step.args.get(3).map(String::as_str) == Some(expected_arg.as_ref())
+    };
+    if !arg_matches {
+        return Err(AiupError::Other(
+            "The installer step does not reference the expected cached installer file.".into(),
+        ));
+    }
+    prepare_installer_cache(&ctx.paths.cache_dir, &folder)?;
+    let allowed = redirect_hosts(target, &url);
+    ctx.net
+        .download_to_file(
+            url.as_str(),
+            &file,
+            &allowed,
+            ctx.net.default_timeout_secs().max(30),
+            INSTALLER_MAX_BYTES,
+        )
+        .await?;
     Ok(())
 }
 
@@ -693,16 +1080,7 @@ async fn installer_action(ctx: &ProviderContext, target: &Target, kind: &str, ca
     let Some(program) = installer_program(ctx.platform) else {
         return Ok(empty_action(target, kind, "The installer interpreter is unavailable.", Some("skipped")));
     };
-    let extension = if ctx.platform == PlatformKind::Windows { "ps1" } else { "sh" };
-    let digest = Sha256::digest(url.as_str().as_bytes());
-    let folder = ctx.paths.cache_dir.join("installers");
-    let file = folder.join(format!("{digest:x}.{extension}"));
-    if !ctx.dry_run {
-        prepare_installer_cache(&ctx.paths.cache_dir, &folder)?;
-        ctx.net.download_to_file(
-            url.as_str(), &file, &redirect_hosts(&url), ctx.net.default_timeout_secs().max(30), INSTALLER_MAX_BYTES,
-        ).await?;
-    }
+    let (_folder, file) = installer_file_path(ctx, &url);
     let mut args = if ctx.platform == PlatformKind::Windows {
         let mut args = vec!["-NoProfile".into()];
         if !ctx.interactive { args.push("-NonInteractive".into()); }
@@ -722,11 +1100,16 @@ async fn installer_action(ctx: &ProviderContext, target: &Target, kind: &str, ca
     step.cwd = Some(Paths::home_dir()?);
     // The unattended allowlist prevents setup wizards from reaching this step.
     step.needs_tty = !unattended_installer(&url);
+    step.installer_url = Some(raw.to_owned());
     if !ctx.interactive {
         step.env.extend([("CI".into(), "1".into()), ("TERM".into(), "dumb".into())]);
         step.idle_timeout_secs = Some(UPDATER_IDLE_TIMEOUT);
     }
     Ok(single_step_action(target, kind, step, ExecutionLane::User(target.channel.clone())))
+}
+
+fn is_antigravity_cli(target: &Target, names: &[String]) -> bool {
+    matches!(entry_id(target), "antigravity" | "agy") || names.iter().any(|name| name == "agy")
 }
 
 impl Provider for VendorProvider {
@@ -769,10 +1152,18 @@ impl Provider for VendorProvider {
                     entry.targets_for(ctx.platform).iter().any(|record| record.channel == "vendor" && record.spec == spec(target))
                 })
             });
+            if !ctx.force && is_antigravity_cli(target, &names) {
+                return Ok(empty_action(
+                    target,
+                    "update",
+                    "Antigravity CLI updates itself in the background.",
+                    Some("self-updated"),
+                ));
+            }
             for command in &names {
-                let Some(path) = find_vendor(ctx, command, false).await else { continue };
+                let Some(path) = find_vendor_cached(ctx, self.name(), command, false).await else { continue };
                 if command == "agy" {
-                    return Ok(empty_action(target, "update", "Antigravity CLI updates itself in the background.", Some("self-updated")));
+                    continue;
                 }
                 let args = match &explicit {
                     Some((expected, args)) if command == expected => args.clone(),
@@ -841,6 +1232,15 @@ impl Provider for ScriptProvider {
     fn update<'a>(&'a self, ctx: &'a ProviderContext, target: &'a Target) -> BoxFuture<'a, Result<Action>> {
         Box::pin(async move {
             let catalog = provider_catalog(ctx).await?;
+            let names = known_commands(target, &catalog);
+            if !ctx.force && is_antigravity_cli(target, &names) {
+                return Ok(empty_action(
+                    target,
+                    "update",
+                    "Antigravity CLI updates itself in the background.",
+                    Some("self-updated"),
+                ));
+            }
             installer_action(ctx, target, "update", &catalog).await
         })
     }
@@ -855,11 +1255,32 @@ fn recipe_id(target: &Target) -> Option<&str> {
         .or_else(|| recipes::valid_recipe_id(spec(target)).then(|| spec(target)))
 }
 
-fn recipe_entry(ctx: &ProviderContext, target: &Target) -> Result<Option<RecipeEntry>> {
-    let Some(id) = recipe_id(target) else { return Ok(None) };
-    // Reload from disk so an edit or withdrawn digest is seen at the next action.
+fn load_recipes_from_disk(ctx: &ProviderContext) -> Result<Vec<RecipeEntry>> {
     let enabled = load_preferences(&ctx.paths)?.recipes != "off";
-    Ok(recipes::load_recipes(&ctx.paths, ctx.platform, enabled)?.into_iter().find(|entry| entry.id == id))
+    recipes::load_recipes(&ctx.paths, ctx.platform, enabled)
+}
+
+async fn recipe_entry_cached(ctx: &ProviderContext, target: &Target) -> Result<Option<RecipeEntry>> {
+    let Some(id) = recipe_id(target) else {
+        return Ok(None);
+    };
+    let entries = ctx
+        .memo
+        .get_or_try_init("provider:recipe:entries", || async {
+            load_recipes_from_disk(ctx)
+        })
+        .await?;
+    Ok(entries.iter().find(|entry| entry.id == id).cloned())
+}
+
+fn recipe_entry_fresh(ctx: &ProviderContext, target: &Target) -> Result<Option<RecipeEntry>> {
+    let Some(id) = recipe_id(target) else {
+        return Ok(None);
+    };
+    // Reload from disk so an edit or withdrawn digest is seen at the next action.
+    Ok(load_recipes_from_disk(ctx)?
+        .into_iter()
+        .find(|entry| entry.id == id))
 }
 
 fn direct_recipe_program(ctx: &ProviderContext, program: &str) -> bool {
@@ -898,7 +1319,7 @@ impl Provider for RecipeProvider {
 
     fn installed<'a>(&'a self, ctx: &'a ProviderContext, target: &'a Target) -> BoxFuture<'a, Result<Option<Installed>>> {
         Box::pin(async move {
-            let Some(entry) = recipe_entry(ctx, target)? else { return Ok(None) };
+            let Some(entry) = recipe_entry_cached(ctx, target).await? else { return Ok(None) };
             let Some(recipe) = entry.recipe.filter(|recipe| Path::new(&recipe.present).exists()) else { return Ok(None) };
             let version = if entry.status == RecipeStatus::Approved {
                 read_recipe_version(ctx, &recipe.version, &recipe.match_pattern).await.unwrap_or_default()
@@ -914,7 +1335,7 @@ impl Provider for RecipeProvider {
 
     fn latest<'a>(&'a self, ctx: &'a ProviderContext, target: &'a Target) -> BoxFuture<'a, Result<Option<Latest>>> {
         Box::pin(async move {
-            let Some(entry) = recipe_entry(ctx, target)? else { return Ok(None) };
+            let Some(entry) = recipe_entry_cached(ctx, target).await? else { return Ok(None) };
             if entry.status != RecipeStatus::Approved { return Ok(None) }
             let Some(recipe) = entry.recipe.filter(|recipe| Path::new(&recipe.present).exists()) else { return Ok(None) };
             let (Some(argv), Some(pattern)) = (recipe.latest, recipe.latest_match) else { return Ok(None) };
@@ -924,7 +1345,7 @@ impl Provider for RecipeProvider {
 
     fn update<'a>(&'a self, ctx: &'a ProviderContext, target: &'a Target) -> BoxFuture<'a, Result<Action>> {
         Box::pin(async move {
-            let Some(entry) = recipe_entry(ctx, target)? else {
+            let Some(entry) = recipe_entry_fresh(ctx, target)? else {
                 return Ok(empty_action(target, "update", "This recipe is unavailable.", Some("deferred")));
             };
             match entry.status {

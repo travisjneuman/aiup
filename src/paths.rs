@@ -298,32 +298,35 @@ fn unix_passwd_home() -> Option<PathBuf> {
 
     let uid = unsafe { libc::getuid() };
     let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
-    let mut buf = vec![0u8; 4096];
+    let mut buf_len = 4096usize;
     let mut result: *mut libc::passwd = std::ptr::null_mut();
 
-    let rc = unsafe {
-        libc::getpwuid_r(
-            uid,
-            pwd.as_mut_ptr(),
-            buf.as_mut_ptr().cast::<libc::c_char>(),
-            buf.len(),
-            &mut result,
-        )
-    };
-    if rc != 0 || result.is_null() {
-        return None;
-    }
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf_len < 65_536 {
+            buf_len = (buf_len * 2).min(65_536);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
 
-    let pwd = unsafe { pwd.assume_init() };
-    if pwd.pw_dir.is_null() {
-        return None;
-    }
-    let cstr = unsafe { CStr::from_ptr(pwd.pw_dir.cast_const()) };
-    let path = PathBuf::from(OsStr::from_bytes(cstr.to_bytes()));
-    if path.is_absolute() {
-        Some(path)
-    } else {
-        None
+        let pwd = unsafe { pwd.assume_init() };
+        if pwd.pw_dir.is_null() {
+            return None;
+        }
+        let cstr = unsafe { CStr::from_ptr(pwd.pw_dir.cast_const()) };
+        let path = PathBuf::from(OsStr::from_bytes(cstr.to_bytes()));
+        return if path.is_absolute() { Some(path) } else { None };
     }
 }
 
@@ -523,10 +526,39 @@ pub fn write_private_atomic(path: &Path, data: &[u8]) -> Result<()> {
         return Err(err);
     }
 
-    if let Err(err) = fs::rename(&tmp_path, path) {
+    if let Err(err) = rename_atomic(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(AiupError::Io(err));
     }
 
     Ok(())
+}
+
+fn rename_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const RETRY_DELAYS_MS: [u64; 5] = [10, 20, 30, 40, 50];
+        let mut last_err = match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) => err,
+        };
+        for delay_ms in RETRY_DELAYS_MS {
+            let transient = last_err.kind() == ErrorKind::PermissionDenied
+                || last_err.raw_os_error() == Some(ERROR_SHARING_VIOLATION);
+            if !transient {
+                return Err(last_err);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            match fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(err) => last_err = err,
+            }
+        }
+        Err(last_err)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
+    }
 }
