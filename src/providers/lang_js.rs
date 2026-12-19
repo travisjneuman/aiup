@@ -411,6 +411,9 @@ fn npm_allowed_scripts(name: &str) -> Option<&'static str> {
     match name {
         "wrangler" => Some("esbuild,workerd"),
         "pnpm" => Some("pnpm"),
+        // Their postinstall links the native binary; without it every call goes through Node.
+        "agent-browser" => Some("agent-browser"),
+        "agent-desktop" => Some("agent-desktop"),
         "@remotion/cli" | "@earendil-works/pi-coding-agent" | "@mariozechner/pi-coding-agent" => Some("esbuild"),
         _ => None,
     }

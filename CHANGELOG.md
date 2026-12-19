@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026.12.18-02
+
+- agent-browser and agent-desktop now install with their own postinstall script allowed, so their native binary is linked instead of running through the Node launcher.
+
 ## 2026.12.18-01
 
 - New: `agent-browser-chrome` keeps the Chrome for Testing build that agent-browser drives current on macOS, Linux and Windows. aiup compares it with Google's Chrome for Testing Stable release and runs `agent-browser install` when it is behind. agent-browser picks a cached Chrome folder by name, so `chrome-159.0.8154.59` would beat `chrome-159.0.8154.112`. After an update, aiup points each agent-browser config that names an older build (`~/.agent-browser/config.json` and the `config.json` beside an `agent-browser*` profile folder) at the newest build. Older builds stay on disk so you can roll back. This replaces the earlier rule that aiup never runs the browser download step for agent-browser.
