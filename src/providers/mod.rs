@@ -26,6 +26,7 @@ use crate::platform::{
 };
 use crate::versions;
 
+pub mod agent_browser_chrome;
 pub mod lang_dev;
 pub mod lang_js;
 pub mod linux_system;
@@ -66,6 +67,7 @@ pub const OWNER_ORDER: &[&str] = &[
     "gem",
     "vscode-ext",
     "screenpipe-dmg",
+    "agent-browser-chrome",
     "vendor",
     "script",
     "recipe",
@@ -599,6 +601,7 @@ impl ProviderRegistry {
         registry.register_all(lang_js::providers());
         registry.register_all(lang_dev::providers());
         registry.register_all(vendor_recipe::providers());
+        registry.register_all(agent_browser_chrome::providers());
         registry
     }
 }

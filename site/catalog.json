@@ -1,6 +1,6 @@
 {
   "name": "aiup",
-  "version": "2026.12.17-01",
+  "version": "2026.12.18-01",
   "categories": [
     {
       "id": "infra",
@@ -2324,6 +2324,32 @@
               "kind": "aiup-npm",
               "target": "@steipete/peekaboo"
             }
+          }
+        },
+        {
+          "id": "agent-desktop",
+          "category": "agent-tools",
+          "kind": "aiup-npm",
+          "lifecycle": "active",
+          "docs": "https://github.com/vercel-labs/agent-desktop",
+          "label": "agent-desktop: Vercel CLI that lets agents read and use desktop apps through accessibility",
+          "platforms": {
+            "macos": {
+              "kind": "aiup-npm",
+              "target": "agent-desktop"
+            },
+            "linux": [
+              {
+                "channel": "npm",
+                "package": "agent-desktop"
+              }
+            ],
+            "windows": [
+              {
+                "channel": "npm",
+                "package": "agent-desktop"
+              }
+            ]
           }
         },
         {
@@ -5402,6 +5428,32 @@
           }
         },
         {
+          "id": "agent-browser-chrome",
+          "category": "browsers",
+          "kind": "special",
+          "lifecycle": "active",
+          "docs": "https://github.com/GoogleChromeLabs/chrome-for-testing",
+          "label": "agent-browser Chrome: keeps the Chrome for Testing build that agent-browser drives current",
+          "platforms": {
+            "macos": {
+              "kind": "special",
+              "target": "agent-browser-chrome"
+            },
+            "linux": [
+              {
+                "channel": "vendor",
+                "package": "agent-browser install"
+              }
+            ],
+            "windows": [
+              {
+                "channel": "vendor",
+                "package": "agent-browser install"
+              }
+            ]
+          }
+        },
+        {
           "id": "browser-use",
           "category": "browsers",
           "kind": "uv-tool",
@@ -7131,6 +7183,32 @@
               {
                 "channel": "uv",
                 "package": "mflux"
+              }
+            ]
+          }
+        },
+        {
+          "id": "tripo-cli",
+          "category": "image-gen",
+          "kind": "aiup-npm",
+          "lifecycle": "active",
+          "docs": "https://github.com/vast-enterprise/Tripo-API-CLI",
+          "label": "Tripo CLI: make 3D models with Tripo's paid API from the terminal or as an MCP server",
+          "platforms": {
+            "macos": {
+              "kind": "aiup-npm",
+              "target": "tripo-cli"
+            },
+            "linux": [
+              {
+                "channel": "npm",
+                "package": "tripo-cli"
+              }
+            ],
+            "windows": [
+              {
+                "channel": "npm",
+                "package": "tripo-cli"
               }
             ]
           }
@@ -14806,6 +14884,32 @@
       }
     },
     {
+      "id": "agent-desktop",
+      "category": "agent-tools",
+      "kind": "aiup-npm",
+      "lifecycle": "active",
+      "docs": "https://github.com/vercel-labs/agent-desktop",
+      "label": "agent-desktop: Vercel CLI that lets agents read and use desktop apps through accessibility",
+      "platforms": {
+        "macos": {
+          "kind": "aiup-npm",
+          "target": "agent-desktop"
+        },
+        "linux": [
+          {
+            "channel": "npm",
+            "package": "agent-desktop"
+          }
+        ],
+        "windows": [
+          {
+            "channel": "npm",
+            "package": "agent-desktop"
+          }
+        ]
+      }
+    },
+    {
       "id": "codexbar",
       "category": "agent-tools",
       "kind": "brew-cask",
@@ -15780,6 +15884,32 @@
       }
     },
     {
+      "id": "agent-browser-chrome",
+      "category": "browsers",
+      "kind": "special",
+      "lifecycle": "active",
+      "docs": "https://github.com/GoogleChromeLabs/chrome-for-testing",
+      "label": "agent-browser Chrome: keeps the Chrome for Testing build that agent-browser drives current",
+      "platforms": {
+        "macos": {
+          "kind": "special",
+          "target": "agent-browser-chrome"
+        },
+        "linux": [
+          {
+            "channel": "vendor",
+            "package": "agent-browser install"
+          }
+        ],
+        "windows": [
+          {
+            "channel": "vendor",
+            "package": "agent-browser install"
+          }
+        ]
+      }
+    },
+    {
       "id": "browser-use",
       "category": "browsers",
       "kind": "uv-tool",
@@ -16693,6 +16823,32 @@
           {
             "channel": "uv",
             "package": "mflux"
+          }
+        ]
+      }
+    },
+    {
+      "id": "tripo-cli",
+      "category": "image-gen",
+      "kind": "aiup-npm",
+      "lifecycle": "active",
+      "docs": "https://github.com/vast-enterprise/Tripo-API-CLI",
+      "label": "Tripo CLI: make 3D models with Tripo's paid API from the terminal or as an MCP server",
+      "platforms": {
+        "macos": {
+          "kind": "aiup-npm",
+          "target": "tripo-cli"
+        },
+        "linux": [
+          {
+            "channel": "npm",
+            "package": "tripo-cli"
+          }
+        ],
+        "windows": [
+          {
+            "channel": "npm",
+            "package": "tripo-cli"
           }
         ]
       }
@@ -18633,7 +18789,7 @@
     }
   ],
   "platformCounts": {
-    "linux": 233,
-    "windows": 209
+    "linux": 236,
+    "windows": 212
   }
 }

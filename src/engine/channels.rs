@@ -94,6 +94,9 @@ pub(crate) fn entry_targets(entry: &CatalogEntry, platform: PlatformKind) -> Vec
         ..Target::default()
     };
 
+    if entry.id == crate::providers::agent_browser_chrome::CHANNEL {
+        return vec![make(crate::providers::agent_browser_chrome::CHANNEL, &entry.id)];
+    }
     if platform != PlatformKind::MacOs {
         return entry.targets_for(platform).iter().map(|t| make(&t.channel, &t.spec)).collect();
     }
@@ -128,7 +131,7 @@ pub(crate) fn entry_targets(entry: &CatalogEntry, platform: PlatformKind) -> Vec
 }
 
 pub fn default_provider_channel(entry: &CatalogEntry, platform: PlatformKind) -> String {
-    if platform == PlatformKind::MacOs {
+    if platform == PlatformKind::MacOs || entry.id == crate::providers::agent_browser_chrome::CHANNEL {
         return entry_targets(entry, platform).into_iter().next()
             .map(|target| target.channel).unwrap_or_default();
     }

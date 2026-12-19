@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026.12.18-01
+
+- New: `agent-browser-chrome` keeps the Chrome for Testing build that agent-browser drives current on macOS, Linux and Windows. aiup compares it with Google's Chrome for Testing Stable release and runs `agent-browser install` when it is behind. agent-browser picks a cached Chrome folder by name, so `chrome-159.0.8154.59` would beat `chrome-159.0.8154.112`. After an update, aiup points each agent-browser config that names an older build (`~/.agent-browser/config.json` and the `config.json` beside an `agent-browser*` profile folder) at the newest build. Older builds stay on disk so you can roll back. This replaces the earlier rule that aiup never runs the browser download step for agent-browser.
+- New: `agent-desktop`, Vercel's CLI that lets agents read and use desktop apps through accessibility, under Agent helpers.
+- New: `tripo-cli`, the Tripo 3D model CLI and MCP server, under Image and video AI. aiup installs the command only. Making models needs your own Tripo API key and paid credits.
+
 ## 2026.12.17-01
 
 - The uv installer can follow Astral's redirect to `releases.astral.sh` on Linux and Windows. Planning an update no longer downloads the installer.

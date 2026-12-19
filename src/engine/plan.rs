@@ -180,7 +180,8 @@ pub(crate) fn target_policy_reason(
 pub(crate) fn user_lane_key(channel: &str) -> &str {
     match channel {
         "brew-cask" => "brew",
-        "npm" | "pnpm" | "bun" => "npm",
+        // agent-browser installs its Chrome, so that step waits for npm updates to agent-browser.
+        "npm" | "pnpm" | "bun" | "agent-browser-chrome" => "npm",
         "uv" | "pipx" => "python",
         "cargo" | "rustup" => "rust",
         "vscode-ext" => "editor",

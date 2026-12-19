@@ -16,7 +16,7 @@ use crate::model::{
     SystemUpdateSummary, Target, ToolResult,
 };
 use crate::platform::{self, SudoKeepalive, proc::{RunOptions, run_command, run_read}};
-use crate::providers::Provider;
+use crate::providers::{Provider, agent_browser_chrome};
 use crate::redact::{sanitize_and_redact, truncate_utf8_bytes};
 use crate::timeutil::new_uuid_v4;
 use crate::versions::{channel_vercmp, version_is_greater};
@@ -932,6 +932,22 @@ async fn perform(
         ctx.provider_ctx.invalidate_provider(&action.target.channel).await;
         if action.target.channel == "pacman" {
             ctx.provider_ctx.invalidate_provider("aur").await;
+        }
+    }
+    if performed && failure.is_none() && settled.is_none() && action.target.channel == agent_browser_chrome::CHANNEL {
+        // agent-browser picks cached Chrome folders by name, so configs must name the new build.
+        let repoint = agent_browser_chrome::repoint_configs();
+        for line in &repoint.changed {
+            log_progress_line(progress, &action.target.id, &format!("Updated agent-browser config {line}"), false);
+        }
+        if !repoint.skipped.is_empty() {
+            let note = format!(
+                "Chrome updated, but these agent-browser configs still name the old build: {}",
+                repoint.skipped.join("; ")
+            );
+            let mut row = make_row(job, "unverified", &sanitize_and_redact(&note));
+            row.warning = true;
+            return row;
         }
     }
     if let Some((status, note)) = settled {

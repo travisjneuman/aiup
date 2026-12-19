@@ -1,8 +1,8 @@
-# Catalog (2026.12.17-01)
+# Catalog (2026.12.18-01)
 
 Generated from `aiup catalog --markdown`.
 
-233 of 294 tools have a Linux install target and 209 have a Windows one. The Linux and Windows columns name the channel aiup prefers there. A blank cell means the catalog has no install target for that system.
+236 of 297 tools have a Linux install target and 212 have a Windows one. The Linux and Windows columns name the channel aiup prefers there. A blank cell means the catalog has no install target for that system.
 
 ## ⚙️ Essentials (`infra`)
 
@@ -89,6 +89,7 @@ Add-ons for coding agents: usage reports, specs, memory, status lines, rules
 | `cq` | cq: shared knowledge store so agents avoid known mistakes | go | scoop |
 | `apm` | APM: Microsoft package manager for agent configuration | script | winget |
 | `peekaboo` | Peekaboo: screenshots and UI automation for agents (macOS 15+) |  |  |
+| `agent-desktop` | agent-desktop: Vercel CLI that lets agents read and use desktop apps through accessibility | npm | npm |
 | `codexbar` | CodexBar: menu bar view of coding agent limits and usage (macOS 14+) | aur |  |
 | `coderabbit` | CodeRabbit CLI: AI code review in the terminal (account required) | script | script |
 | `ccstatusline` | ccstatusline: custom status line for Claude Code | npm | npm |
@@ -266,6 +267,7 @@ AI browsers, and command-line tools that let agents drive a browser
 | `comet` | Comet: Perplexity browser with a built-in assistant |  | winget |
 | `browseros` | BrowserOS: open-source agentic browser | aur | winget |
 | `agent-browser` | agent-browser: Vercel browser automation CLI for coding agents | npm | npm |
+| `agent-browser-chrome` | agent-browser Chrome: keeps the Chrome for Testing build that agent-browser drives current | vendor | vendor |
 | `browser-use` | Browser Use: lets an agent drive your own Chrome from the terminal | uv | uv |
 
 ## ⚡ Automation (`automation`)
@@ -374,6 +376,7 @@ AI apps and tools that generate or edit images and video
 | `comfyui` | Comfy Desktop: official ComfyUI app for image, video and audio generation (Apple silicon) | uv | winget |
 | `ltx-desktop` | LTX Desktop: Lightricks video generation on your Mac |  |  |
 | `mflux` | mflux: FLUX image generation on MLX | uv |  |
+| `tripo-cli` | Tripo CLI: make 3D models with Tripo's paid API from the terminal or as an MCP server | npm | npm |
 
 ## 🎬 Creative apps (`media`)
 

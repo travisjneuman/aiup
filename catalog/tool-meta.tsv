@@ -160,6 +160,7 @@ git-gtr		git-gtr
 worktrunk		wt			
 apm		apm			
 peekaboo		peekaboo			
+agent-desktop		agent-desktop			
 codexbar					
 coderabbit		coderabbit			
 cline-app					
@@ -199,6 +200,8 @@ dia
 comet					
 browseros					
 agent-browser		agent-browser			
+agent-browser-chrome					
+tripo-cli	tripo	tripo			
 browser-use		browser-use			
 manus					
 langflow					
