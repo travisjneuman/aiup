@@ -1,8 +1,8 @@
-# Catalog (2026.12.18-02)
+# Catalog (2026.12.18-03)
 
 Generated from `aiup catalog --markdown`.
 
-236 of 297 tools have a Linux install target and 212 have a Windows one. The Linux and Windows columns name the channel aiup prefers there. A blank cell means the catalog has no install target for that system.
+237 of 298 tools have a Linux install target and 213 have a Windows one. The Linux and Windows columns name the channel aiup prefers there. A blank cell means the catalog has no install target for that system.
 
 ## ⚙️ Essentials (`infra`)
 
@@ -90,6 +90,7 @@ Add-ons for coding agents: usage reports, specs, memory, status lines, rules
 | `apm` | APM: Microsoft package manager for agent configuration | script | winget |
 | `peekaboo` | Peekaboo: screenshots and UI automation for agents (macOS 15+) |  |  |
 | `agent-desktop` | agent-desktop: Vercel CLI that lets agents read and use desktop apps through accessibility | npm | npm |
+| `cua-driver` | Cua Driver: background computer use for agents without taking over the mouse (CLI and MCP; telemetry switched off by aiup) | script | script |
 | `codexbar` | CodexBar: menu bar view of coding agent limits and usage (macOS 14+) | aur |  |
 | `coderabbit` | CodeRabbit CLI: AI code review in the terminal (account required) | script | script |
 | `ccstatusline` | ccstatusline: custom status line for Claude Code | npm | npm |

@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026.12.18-03
+
+- New: `cua-driver`, Cua Driver from trycua/cua, under Agent helpers. It lets agents use desktop apps in the background without taking over your mouse, as a CLI or an MCP server. macOS uses the Homebrew cask `cuadriver`; Linux and Windows use Cua's signed official installer. By default that installer connects Claude Code, Codex and Cursor to the driver, runs a self-test, edits shell PATH lines and, on Windows, registers an elevated logon task. aiup turns all of that off (`--no-connect --no-test --no-modify-path`, Windows `-NoAutoStart -NoConnect -NoTest`). After every install or update aiup also runs `cua-driver telemetry disable`, because the driver sends usage telemetry until you opt out. aiup reads the newest version from the `@trycua/cua-driver` npm package published with each driver release.
+
 ## 2026.12.18-02
 
 - agent-browser and agent-desktop now install with their own postinstall script allowed, so their native binary is linked instead of running through the Node launcher.

@@ -14,6 +14,7 @@ use super::{
     BoxFuture, Provider, ProviderContext, empty_action, is_transport_last, make_step,
     probe_command_version, single_step_action,
 };
+use super::cua_driver;
 use super::lang_dev::{path_within, uv_bin_dir, uv_tools_root};
 use super::lang_js::{
     STEP_TIMEOUT_SECS, checked_latest, env_path, executable_in, pnpm_home, read_json, read_text, spec,
@@ -97,6 +98,7 @@ fn commands_for_installer(url: &str) -> &'static [&'static str] {
         ("https://raw.githubusercontent.com/aaif-goose/goose/", &["goose"][..]),
         ("https://raw.githubusercontent.com/Homebrew/install/", &["brew"][..]),
         ("https://app.warp.dev/download/agent-cli", &["warp"][..]),
+        ("https://cua.ai/driver/install.", &["cua-driver"][..]),
     ] {
         if url.starts_with(prefix) {
             return commands;
@@ -391,6 +393,9 @@ fn vendor_dirs(ctx: &ProviderContext, command: &str) -> Vec<PathBuf> {
             "hermes" => {
                 dirs.push(ctx.config.hermes_home.clone().unwrap_or_else(|| home.join(".hermes")).join("bin"));
             }
+            "cua-driver" if ctx.platform == PlatformKind::Windows => {
+                if let Some(bin) = cua_driver::windows_bin_dir() { dirs.push(bin) }
+            }
             "agy" if ctx.platform == PlatformKind::Windows => {
                 dirs.push(env_path("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData/Local")).join("agy/bin"));
             }
@@ -678,6 +683,10 @@ async fn release_latest(ctx: &ProviderContext, target: &Target) -> Result<Option
                     )
                     .await
                 }
+                cua_driver::ID => Ok(checked_latest(
+                    ctx.net.npm_latest(cua_driver::NPM_PACKAGE).await?,
+                    "npm registry",
+                )),
                 "opencode" => Ok(checked_latest(
                     ctx.net.npm_latest("@opencode/cli").await?,
                     "npm registry",
@@ -887,7 +896,7 @@ const INSTALLER_HOSTS: &[&str] = &[
     "aider.chat", "aka.ms", "ampcode.com", "antigravity.google", "app.factory.ai",
     "app.warp.dev", "astral.sh", "bun.sh", "claude.ai", "cli.coderabbit.ai",
     "cli.devin.ai", "cli.kiro.dev", "code.kimi.com", "codewhale.net",
-    "copilot.tencent.com", "cursor.com", "deno.land", "dev.meta.ai", "get.pnpm.io",
+    "copilot.tencent.com", "cua.ai", "cursor.com", "deno.land", "dev.meta.ai", "get.pnpm.io",
     "gh.io", "github.com", "hermes-agent.nousresearch.com", "hf.co", "jcode.sh",
     "junie.jetbrains.com", "just.systems", "kilo.ai", "langch.in", "llmfit.axjns.dev",
     "mise.run", "mistral.ai", "ollama.com", "opencode.ai", "pi.dev", "qoder.com",
@@ -934,7 +943,8 @@ fn unattended_installer(url: &Url) -> bool {
         | ("bun.sh", "/install" | "/install.ps1")
         | ("antigravity.google", "/cli/install.sh" | "/cli/install.ps1")
         | ("claude.ai", "/install.sh" | "/install.ps1")
-        | ("opencode.ai", "/v2/install"))
+        | ("opencode.ai", "/v2/install")
+        | ("cua.ai", "/driver/install.sh" | "/driver/install.ps1"))
         && url.query().is_none()
 }
 
@@ -1093,6 +1103,10 @@ async fn installer_action(ctx: &ProviderContext, target: &Target, kind: &str, ca
     if url.host_str() == Some("hermes-agent.nousresearch.com") {
         args.push(if ctx.platform == PlatformKind::Windows { "-SkipBrowser" } else { "--skip-browser" }.into());
     }
+    let cua = url.host_str() == Some(cua_driver::INSTALLER_HOST);
+    if cua {
+        args.extend(cua_driver::installer_args(ctx.platform).iter().map(|arg| (*arg).to_owned()));
+    }
     let mut step = make_step(
         program.to_string_lossy().into_owned(), args, Privilege::None,
         STEP_TIMEOUT_SECS, format!("Run official installer for {}", entry_id(target)),
@@ -1101,6 +1115,9 @@ async fn installer_action(ctx: &ProviderContext, target: &Target, kind: &str, ca
     // The unattended allowlist prevents setup wizards from reaching this step.
     step.needs_tty = !unattended_installer(&url);
     step.installer_url = Some(raw.to_owned());
+    if cua {
+        step.env.extend(cua_driver::installer_env());
+    }
     if !ctx.interactive {
         step.env.extend([("CI".into(), "1".into()), ("TERM".into(), "dumb".into())]);
         step.idle_timeout_secs = Some(UPDATER_IDLE_TIMEOUT);

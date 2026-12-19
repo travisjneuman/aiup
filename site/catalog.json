@@ -1,6 +1,6 @@
 {
   "name": "aiup",
-  "version": "2026.12.18-02",
+  "version": "2026.12.18-03",
   "categories": [
     {
       "id": "infra",
@@ -2348,6 +2348,36 @@
               {
                 "channel": "npm",
                 "package": "agent-desktop"
+              }
+            ]
+          }
+        },
+        {
+          "id": "cua-driver",
+          "category": "agent-tools",
+          "kind": "brew-cask",
+          "lifecycle": "active",
+          "docs": "https://github.com/trycua/cua/tree/main/libs/cua-driver",
+          "label": "Cua Driver: background computer use for agents without taking over the mouse (CLI and MCP; telemetry switched off by aiup)",
+          "platforms": {
+            "macos": {
+              "kind": "brew-cask",
+              "target": "cuadriver"
+            },
+            "linux": [
+              {
+                "channel": "script",
+                "package": "https://cua.ai/driver/install.sh"
+              },
+              {
+                "channel": "aur",
+                "package": "cua-driver-bin"
+              }
+            ],
+            "windows": [
+              {
+                "channel": "script",
+                "package": "https://cua.ai/driver/install.ps1"
               }
             ]
           }
@@ -14910,6 +14940,36 @@
       }
     },
     {
+      "id": "cua-driver",
+      "category": "agent-tools",
+      "kind": "brew-cask",
+      "lifecycle": "active",
+      "docs": "https://github.com/trycua/cua/tree/main/libs/cua-driver",
+      "label": "Cua Driver: background computer use for agents without taking over the mouse (CLI and MCP; telemetry switched off by aiup)",
+      "platforms": {
+        "macos": {
+          "kind": "brew-cask",
+          "target": "cuadriver"
+        },
+        "linux": [
+          {
+            "channel": "script",
+            "package": "https://cua.ai/driver/install.sh"
+          },
+          {
+            "channel": "aur",
+            "package": "cua-driver-bin"
+          }
+        ],
+        "windows": [
+          {
+            "channel": "script",
+            "package": "https://cua.ai/driver/install.ps1"
+          }
+        ]
+      }
+    },
+    {
       "id": "codexbar",
       "category": "agent-tools",
       "kind": "brew-cask",
@@ -18789,7 +18849,7 @@
     }
   ],
   "platformCounts": {
-    "linux": 236,
-    "windows": 212
+    "linux": 237,
+    "windows": 213
   }
 }

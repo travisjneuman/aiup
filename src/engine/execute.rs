@@ -16,7 +16,7 @@ use crate::model::{
     SystemUpdateSummary, Target, ToolResult,
 };
 use crate::platform::{self, SudoKeepalive, proc::{RunOptions, run_command, run_read}};
-use crate::providers::{Provider, agent_browser_chrome};
+use crate::providers::{Provider, agent_browser_chrome, cua_driver};
 use crate::redact::{sanitize_and_redact, truncate_utf8_bytes};
 use crate::timeutil::new_uuid_v4;
 use crate::versions::{channel_vercmp, version_is_greater};
@@ -949,6 +949,17 @@ async fn perform(
             row.warning = true;
             return row;
         }
+    }
+    if performed && failure.is_none() && settled.is_none() && !ctx.provider_ctx.dry_run
+        && matches!(action.kind.as_str(), "install" | "update") && cua_driver::is_target(&action.target.id)
+    {
+        // Cua Driver sends telemetry until its own opt-out is saved, whichever channel installed it.
+        if let Err(note) = cua_driver::disable_telemetry().await {
+            let mut row = make_row(job, "unverified", &sanitize_and_redact(&note));
+            row.warning = true;
+            return row;
+        }
+        log_progress_line(progress, &action.target.id, "Cua Driver telemetry is off", false);
     }
     if let Some((status, note)) = settled {
         let mut row = make_row(job, status, note);

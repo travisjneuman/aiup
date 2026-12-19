@@ -27,6 +27,7 @@ use crate::platform::{
 use crate::versions;
 
 pub mod agent_browser_chrome;
+pub mod cua_driver;
 pub mod lang_dev;
 pub mod lang_js;
 pub mod linux_system;
