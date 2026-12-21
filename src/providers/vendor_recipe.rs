@@ -329,6 +329,8 @@ fn vendor_copy(ctx: &ProviderContext, path: &Path, allow_uv: bool) -> bool {
             "/winget/", "/pipx/venvs/", "/mise/shims/", "/mise/installs/", "/.asdf/shims/",
             "/.asdf/installs/", "/lib/node_modules/", "/npm/node_modules/", "/.pnpm/",
             "/.bun/install/global/", "/.cargo/bin/", "/go/bin/", ".app/contents/",
+            // Omarchy account launchers run whichever copy is next on PATH, often pacman's.
+            "/omarchy/agent-accounts/bin/",
         ].iter().any(|part| normalized.contains(part))
             || (ctx.platform == PlatformKind::MacOs && normalized.contains(".app/"))
             || other_roots.iter().flatten().any(|root| path_owned_by(candidate, root))

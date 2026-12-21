@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026.12.21-02
+
+- On Apple silicon Macs, `aiup fleet` and other runs without a terminal no longer start a macOS update. It can ask for your Mac password on a prompt you can't see, and the rest of the Mac's updates waited up to two hours behind it. aiup now installs the other Apple updates, such as Command Line Tools, and marks the row deferred with where to install macOS. A plain `aiup` in a terminal still installs it.
+- An Apple update that prints nothing for 30 minutes in a run without a terminal now stops, so the other updates can go on.
+- When a Claude Code copy has updates turned off, aiup reports it as deferred. It used to say updated.
+- On Omarchy, aiup skips the account launcher for Claude Code and updates the copy from Anthropic's installer.
+
 ## 2026.12.21-01
 
 - New: `spannercg`, Google's SpannerCG code graph for coding agents, under MCP servers (npm `@google-cloud/spannercg`, command `spannercg`, Node 22.16 or newer). aiup installs and updates the command only. It does not run `spannercg install`, which writes MCP entries into every detected agent, and it does not create a Cloud Spanner instance (paid) or start a Spanner Omni container.

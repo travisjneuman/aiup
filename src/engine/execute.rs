@@ -978,7 +978,14 @@ async fn perform(
         if action.target.channel == "apt" && action.note == SCOPED_APT_NOTE {
             return finish_scoped_apt(ctx, job, provider.as_ref(), progress, options).await;
         }
-        row.result = if performed { "completed" } else { "unchanged" }.into();
+        row.result = if !performed {
+            "unchanged"
+        } else if action.result == "deferred" {
+            // Every step ran, but the plan left part of this channel for the user.
+            "deferred"
+        } else {
+            "completed"
+        }.into();
         return row;
     }
 
@@ -1462,6 +1469,8 @@ fn known_exit(target: &Target, program: &str, exit_code: i32) -> Option<KnownExi
     None
 }
 
+const UPDATES_DISABLED: &str = "updates are disabled by your administrator";
+
 fn is_sudo_prompt(prompt: &str) -> bool {
     let lower = prompt.to_ascii_lowercase();
     lower.contains("password:")
@@ -1568,6 +1577,10 @@ async fn run_step(
     }
     if output.prompt_detected.is_some() {
         return Err(("deferred", "The updater needs interactive input.".into()));
+    }
+    if lower.contains(UPDATES_DISABLED) {
+        // Claude Code prints this and still exits 0 when DISABLE_UPDATES is set.
+        return Err(("deferred", "This copy has updates turned off, so its updater did nothing.".into()));
     }
     if let Some(exit) = known_exit(target, &step.program, output.exit_code) {
         let warning = has_real_warning(&output.combined);

@@ -825,7 +825,7 @@ A `bulk_only` provider (`vscode-ext`, `fwupd`) has one job, `pkg:<manager>:*`. F
 
 ## 7. Privilege policy
 
-On macOS, Apple software updates and approved recipes that request it use sudo. Homebrew can also ask for administrator access. The progress line reads "sudo password:" while sudo runs under aiup.
+On macOS, Apple software updates and approved recipes that request it use sudo. Homebrew can also ask for administrator access. The progress line reads "sudo password:" while sudo runs under aiup. On Apple silicon, a macOS update can also ask for an owner password, which sudo does not cover. Without a terminal, aiup leaves that update for you and installs the other Apple updates.
 
 ### 7.1 Linux
 

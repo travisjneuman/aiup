@@ -162,7 +162,9 @@ In `ask` or `report` mode, `aiup system --json` requires `--yes` to apply update
 
 ## Apple software and App Store updates (macOS)
 
-A plain macOS run checks Apple software updates through `softwareupdate` and installs eligible updates by default (`sw:` IDs). Major macOS upgrades stay listed for you to install in System Settings.
+A plain macOS run checks Apple software updates through `softwareupdate` and installs eligible updates by default. Major macOS upgrades stay listed for you to install in System Settings.
+
+On Apple silicon, macOS updates can also ask for your Mac password. When aiup has no terminal to show that prompt (`aiup fleet`, `--json`, `--events-jsonl`), it installs the other Apple updates, such as Command Line Tools, and reports `system:softwareupdate` as `deferred`. Install macOS in System Settings, or run `aiup system` in a terminal and type the password there.
 
 Install `mas` with `brew install mas` and sign in to the Mac App Store to update App Store apps (`mas:APPID`). The lane defaults to `auto`; use `aiup settings mas report` to list updates or `aiup settings mas off` to skip them. Linux and Windows ignore `mas:` IDs when importing preferences exported from macOS.
 

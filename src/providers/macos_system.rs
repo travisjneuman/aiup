@@ -27,6 +27,8 @@ const SOFTWAREUPDATE_UNEXECUTED_KEY: &str = "provider:softwareupdate:planned_une
 const SCREENPIPE_APP: &str = "/Applications/screenpipe.app";
 const SCREENPIPE_ID: &str = "screenpi.pe";
 const SYSTEM_LIST_LIMIT: usize = 1024 * 1024;
+// Bounds a stalled background install, which would otherwise hold up the rest of the run.
+const SOFTWAREUPDATE_IDLE_TIMEOUT: u64 = 1800;
 
 struct MasProvider;
 struct SoftwareUpdateProvider;
@@ -468,7 +470,21 @@ fn apple_action(ctx: &ProviderContext, target: &Target, labels: impl IntoIterato
     args.extend(labels);
     let mut step = make_step(SOFTWAREUPDATE, args, Privilege::Sudo, 7200, "Install Apple software updates");
     step.needs_tty = ctx.interactive;
+    if !ctx.interactive {
+        step.idle_timeout_secs = Some(SOFTWAREUPDATE_IDLE_TIMEOUT);
+    }
     system_action(target, step)
+}
+
+/// On Apple silicon, softwareupdate can ask for a Mac owner's password on the
+/// terminal before it installs macOS, even under sudo. Without an attached
+/// terminal nobody sees that prompt and the step waits until it times out.
+fn needs_owner_password(ctx: &ProviderContext, row: &AppleUpdate) -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64")) && !ctx.interactive && row.is_os()
+}
+
+fn owner_password_note(version: &str) -> String {
+    format!("macOS {version} needs your Mac password. Install it in System Settings > General > Software Update, or run aiup system in a terminal.")
 }
 
 fn available_version(version: String, source: &str) -> Latest {
@@ -565,6 +581,9 @@ impl Provider for SoftwareUpdateProvider {
             if !row.can_install(current.as_deref().map(String::as_str)) {
                 return Ok(empty_action(target, "update", "Review this macOS upgrade in System Settings.", Some("skipped")));
             }
+            if needs_owner_password(ctx, row) {
+                return Ok(empty_action(target, "update", owner_password_note(&row.version), Some("deferred")));
+            }
             let action = apple_action(ctx, target, [row.label.clone()]);
             if !action.steps.is_empty() && row.restart {
                 add_planned_restart(ctx, row.label.clone()).await?;
@@ -581,21 +600,31 @@ impl Provider for SoftwareUpdateProvider {
                 return Ok(None);
             }
             let current = macos_version(ctx).await;
-            let installable: Vec<&AppleUpdate> = updates.iter()
+            let (left, installable): (Vec<&AppleUpdate>, Vec<&AppleUpdate>) = updates.iter()
                 .filter(|row| row.can_install(current.as_deref().map(String::as_str)))
-                .collect();
+                .partition(|row| needs_owner_password(ctx, row));
+            let left_note = left.first().map(|row| owner_password_note(&row.version));
+            let target = system_target("softwareupdate", "Apple software updates");
             if installable.is_empty() {
                 clear_planned_restart(ctx).await;
-                return Ok(None);
+                return Ok(left_note.map(|note| {
+                    let mut action = empty_action(&target, "update", note, Some("deferred"));
+                    action.lane = ExecutionLane::System;
+                    action
+                }));
             }
-            let target = system_target("softwareupdate", "Apple software updates");
-            let action = apple_action(ctx, &target, installable.iter().map(|row| row.label.clone()));
+            let mut action = apple_action(ctx, &target, installable.iter().map(|row| row.label.clone()));
             let restart_labels: Vec<String> = if action.steps.is_empty() {
                 Vec::new()
             } else {
                 installable.iter().filter(|row| row.restart).map(|row| row.label.clone()).collect()
             };
             replace_planned_restart(ctx, restart_labels).await?;
+            if let Some(note) = left_note.filter(|_| !action.steps.is_empty()) {
+                // The other updates still run; the row ends deferred so macOS stays visible.
+                action.result = "deferred".into();
+                action.note = note;
+            }
             Ok(Some(action))
         })
     }
