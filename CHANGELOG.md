@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026.12.21-01
+
+- New: `spannercg`, Google's SpannerCG code graph for coding agents, under MCP servers (npm `@google-cloud/spannercg`, command `spannercg`, Node 22.16 or newer). aiup installs and updates the command only. It does not run `spannercg install`, which writes MCP entries into every detected agent, and it does not create a Cloud Spanner instance (paid) or start a Spanner Omni container.
+
 ## 2026.12.18-03
 
 - New: `cua-driver`, Cua Driver from trycua/cua, under Agent helpers. It lets agents use desktop apps in the background without taking over your mouse, as a CLI or an MCP server. macOS uses the Homebrew cask `cuadriver`; Linux and Windows use Cua's signed official installer. By default that installer connects Claude Code, Codex and Cursor to the driver, runs a self-test, edits shell PATH lines and, on Windows, registers an elevated logon task. aiup turns all of that off (`--no-connect --no-test --no-modify-path`, Windows `-NoAutoStart -NoConnect -NoTest`). After every install or update aiup also runs `cua-driver telemetry disable`, because the driver sends usage telemetry until you opt out. aiup reads the newest version from the `@trycua/cua-driver` npm package published with each driver release.

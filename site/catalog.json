@@ -1,6 +1,6 @@
 {
   "name": "aiup",
-  "version": "2026.12.18-03",
+  "version": "2026.12.21-01",
   "categories": [
     {
       "id": "infra",
@@ -4323,6 +4323,32 @@
               {
                 "channel": "pipx",
                 "package": "serena-agent"
+              }
+            ]
+          }
+        },
+        {
+          "id": "spannercg",
+          "category": "mcp",
+          "kind": "aiup-npm",
+          "lifecycle": "active",
+          "docs": "https://github.com/cloudspannerecosystem/spannercg",
+          "label": "SpannerCG: Google code graph for coding agents, served from Cloud Spanner or local Spanner Omni (CLI and MCP)",
+          "platforms": {
+            "macos": {
+              "kind": "aiup-npm",
+              "target": "@google-cloud/spannercg"
+            },
+            "linux": [
+              {
+                "channel": "npm",
+                "package": "@google-cloud/spannercg"
+              }
+            ],
+            "windows": [
+              {
+                "channel": "npm",
+                "package": "@google-cloud/spannercg"
               }
             ]
           }
@@ -17818,6 +17844,32 @@
       }
     },
     {
+      "id": "spannercg",
+      "category": "mcp",
+      "kind": "aiup-npm",
+      "lifecycle": "active",
+      "docs": "https://github.com/cloudspannerecosystem/spannercg",
+      "label": "SpannerCG: Google code graph for coding agents, served from Cloud Spanner or local Spanner Omni (CLI and MCP)",
+      "platforms": {
+        "macos": {
+          "kind": "aiup-npm",
+          "target": "@google-cloud/spannercg"
+        },
+        "linux": [
+          {
+            "channel": "npm",
+            "package": "@google-cloud/spannercg"
+          }
+        ],
+        "windows": [
+          {
+            "channel": "npm",
+            "package": "@google-cloud/spannercg"
+          }
+        ]
+      }
+    },
+    {
       "id": "fastmcp",
       "category": "mcp",
       "kind": "uv-tool",
@@ -18849,7 +18901,7 @@
     }
   ],
   "platformCounts": {
-    "linux": 237,
-    "windows": 213
+    "linux": 238,
+    "windows": 214
   }
 }

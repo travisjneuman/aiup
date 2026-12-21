@@ -277,6 +277,7 @@ openwork
 goose-app	goose-desktop				
 freebuff		freebuff			
 serena	serena-agent	serena			
+spannercg		spannercg			
 fastmcp		fastmcp			
 terraform-mcp	terraform-mcp-server	terraform-mcp-server			
 mcp-grafana		mcp-grafana			

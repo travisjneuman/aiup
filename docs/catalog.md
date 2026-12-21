@@ -1,8 +1,8 @@
-# Catalog (2026.12.18-03)
+# Catalog (2026.12.21-01)
 
 Generated from `aiup catalog --markdown`.
 
-237 of 298 tools have a Linux install target and 213 have a Windows one. The Linux and Windows columns name the channel aiup prefers there. A blank cell means the catalog has no install target for that system.
+238 of 299 tools have a Linux install target and 214 have a Windows one. The Linux and Windows columns name the channel aiup prefers there. A blank cell means the catalog has no install target for that system.
 
 ## ⚙️ Essentials (`infra`)
 
@@ -198,6 +198,7 @@ Tools to run, test and connect MCP servers
 | `mcp-toolbox` | MCP Toolbox: Google MCP server for databases (toolbox) | npm | scoop |
 | `mcp-publisher` | MCP Publisher: publish servers to the official MCP Registry | aur |  |
 | `serena` | Serena: MCP server for symbol-level code search and editing | uv | uv |
+| `spannercg` | SpannerCG: Google code graph for coding agents, served from Cloud Spanner or local Spanner Omni (CLI and MCP) | npm | npm |
 | `fastmcp` | FastMCP: Python framework and CLI to build, run and inspect MCP servers | uv | uv |
 | `terraform-mcp` | Terraform MCP Server: HashiCorp MCP server for Terraform and its registry | brew |  |
 | `mcp-grafana` | Grafana MCP: Grafana MCP server for dashboards, metrics and logs | brew | go |
