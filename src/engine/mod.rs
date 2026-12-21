@@ -339,6 +339,7 @@ pub async fn export_state(ctx: &EngineContext, dest: Option<&Path>) -> Result<St
     let casks = packages.get("brew-cask");
     let mut settings = ctx.prefs.clone();
     settings.extra_fields.clear();
+    settings.updaters.clear();
     settings.excluded.retain(|id| portable_id(id, ctx.provider_ctx.platform));
     settings.holds.retain(|id, _| portable_id(id, ctx.provider_ctx.platform));
     for members in settings.groups.values_mut() {

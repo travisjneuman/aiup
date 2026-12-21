@@ -1482,6 +1482,15 @@ fn is_sudo_prompt(prompt: &str) -> bool {
         || lower.contains("sudo: no askpass")
 }
 
+/// The `state` and `detail` of the JSON object on the last line an updater printed.
+fn reported_state(stdout: &str) -> Option<(String, String)> {
+    let line = stdout.lines().rev().map(str::trim).find(|line| !line.is_empty())?;
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let field = |name| value.get(name).and_then(serde_json::Value::as_str).map(str::trim);
+    let detail = truncate_utf8_bytes(field("detail").unwrap_or_default(), 300);
+    Some((field("state")?.to_owned(), detail.to_owned()))
+}
+
 async fn run_step(
     ctx: &EngineContext, target: &Target, step: &Step, progress: &Arc<Mutex<Progress>>, run: RunOptionsShared,
 ) -> std::result::Result<StepOutcome, (&'static str, String)> {
@@ -1577,6 +1586,16 @@ async fn run_step(
     }
     if output.prompt_detected.is_some() {
         return Err(("deferred", "The updater needs interactive input.".into()));
+    }
+    if step.reports_state {
+        if let Some((state, detail)) = reported_state(&output.stdout) {
+            let note = if detail.is_empty() { format!("{} reported {state}.", step.description) } else { detail };
+            match state.as_str() {
+                "held" => return Err(("deferred", note)),
+                "failed" => return Err(("failed", note)),
+                _ => {}
+            }
+        }
     }
     if lower.contains(UPDATES_DISABLED) {
         // Claude Code prints this and still exits 0 when DISABLE_UPDATES is set.

@@ -140,3 +140,29 @@ A recipe does not change how anything else is updated. Catalog tools and package
 - A recipe with a mistake (an unknown key, a missing or repeated key, a bad value) is refused on its own, with its ID and line number. The others still load. Two recipes with the same ID are both refused.
 - `sudo` runs only when the recipe sets `sudo yes`, and uses `sudo -n` when there is no terminal so it never hangs waiting for a password.
 - Recipes stay on the computer they were written on. `aiup export` never includes them, `aiup import` never adds them, and `aiup fleet` never sends them to another computer. The approvals file never appears in logs.
+
+## Use your own updater for a catalog tool
+
+Some catalog tools need more care than their own update command gives them. An agent server, for example, should finish its running jobs before it restarts. If you have a script that handles this, aiup can run it in place of its own updater:
+
+```bash
+aiup settings updater hermes /full/path/to/update-hermes.sh
+aiup settings updater hermes off    # use aiup's updater again
+aiup settings updater               # show current settings
+```
+
+On Windows, a `.ps1` file runs in Windows PowerShell. On macOS and Linux the file must be executable.
+
+- aiup still checks for new versions, and skips your script when the tool is already current. Pass `--force` to run it anyway.
+- Your script can wait silently for a good moment. Other updates carry on meanwhile. aiup stops the script after two hours.
+- If the file is missing, the tool is deferred. aiup does not fall back to its own updater.
+- The setting stays on this computer. `aiup export` leaves it out.
+- It covers tools aiup updates one at a time. A tool that comes with a system upgrade, such as an apt package, still updates with that upgrade.
+
+The exit status decides the result: 0 is success, anything else is a failure. A script can say more by printing one line of JSON last:
+
+```json
+{"state": "held", "detail": "Two jobs are still running."}
+```
+
+`held` marks the tool deferred and `failed` marks it failed, both with your `detail` as the note. After any other state, aiup reads the installed version to report the result.

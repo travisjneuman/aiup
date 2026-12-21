@@ -264,6 +264,8 @@ pub(crate) enum Setting {
     Recipes { value: String },
     Extras { manager: Option<String>, #[arg(requires = "manager")] value: Option<String> },
     Sudo { value: Option<String> },
+    /// Update TOOL with your own program at PATH, or `off` to use aiup's updater again.
+    Updater { #[arg(requires = "path")] tool: Option<String>, path: Option<String> },
 }
 
 #[derive(Debug, Subcommand)]

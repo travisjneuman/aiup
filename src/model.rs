@@ -218,6 +218,9 @@ pub struct Step {
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installer_url: Option<String>,
+    /// The program may end its output with one JSON line that names the outcome.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reports_state: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

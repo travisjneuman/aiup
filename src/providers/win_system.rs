@@ -131,7 +131,7 @@ fn powershell_args(script: &str) -> Vec<String> {
     args(&["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
 }
 
-fn powershell_env(exe: &str) -> BTreeMap<String, String> {
+pub(super) fn powershell_env(exe: &str) -> BTreeMap<String, String> {
     let Some(module_path) = std::env::var_os("PSModulePath") else {
         return BTreeMap::new();
     };

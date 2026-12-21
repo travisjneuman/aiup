@@ -15,6 +15,7 @@ use super::{
     probe_command_version, single_step_action,
 };
 use super::cua_driver;
+use super::win_system::powershell_env;
 use super::lang_dev::{path_within, uv_bin_dir, uv_tools_root};
 use super::lang_js::{
     STEP_TIMEOUT_SECS, checked_latest, env_path, executable_in, pnpm_home, read_json, read_text, spec,
@@ -36,6 +37,7 @@ pub fn providers() -> Vec<Arc<dyn Provider>> {
 const INSTALLER_MAX_BYTES: usize = 4 * 1024 * 1024;
 const COMMAND_READ_TIMEOUT: u64 = 10;
 const UPDATER_IDLE_TIMEOUT: u64 = 20 * 60;
+const OWN_UPDATER_TIMEOUT: u64 = 2 * 60 * 60;
 
 fn embedded_catalog() -> Result<Arc<Catalog>> {
     static EMBEDDED: OnceLock<std::result::Result<Arc<Catalog>, String>> = OnceLock::new();
@@ -745,6 +747,28 @@ fn system_sh() -> Option<PathBuf> {
 
 fn installer_program(platform: PlatformKind) -> Option<PathBuf> {
     if platform == PlatformKind::Windows { powershell() } else { system_sh() }
+}
+
+/// The step for a program set with `aiup settings updater`, or `None` when it can't run.
+/// It may stay silent while it waits, so only the overall timeout applies.
+pub(crate) fn own_updater_step(id: &str, path: &str) -> Option<Step> {
+    let file = Path::new(path);
+    if !file.is_absolute() || !file.is_file() {
+        return None;
+    }
+    let is_ps1 = file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ps1"));
+    let (program, args, env) = if is_ps1 {
+        let shell = powershell()?.to_string_lossy().into_owned();
+        let args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path];
+        let env = powershell_env(&shell);
+        (shell, args.map(str::to_owned).to_vec(), env)
+    } else {
+        (path.to_owned(), Vec::new(), Default::default())
+    };
+    let mut step = make_step(program, args, Privilege::None, OWN_UPDATER_TIMEOUT, format!("Your updater for {id}"));
+    step.env = env;
+    step.reports_state = true;
+    Some(step)
 }
 
 fn absolute_paths_for_removal(ctx: &ProviderContext, command: &str, path: &Path) -> Vec<PathBuf> {

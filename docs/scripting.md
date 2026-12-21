@@ -184,7 +184,7 @@ The export file (schema `aiup-export-v1`) holds:
 - `homebrew.formulae` and `homebrew.casks`: Homebrew extras outside the catalog (when present)
 - `preferences`: exclusions, holds, named groups, extras settings, and update settings (`cleanup`, `system`, `mas`, `aur`, `recipes`, `sudo`)
 
-Local recipes (`usr:`), file paths, hostnames, and account credentials are never included. Export files are created with private permissions (`0600` on Unix) and never overwrite an existing file.
+Local recipes (`usr:`), updater scripts set with `aiup settings updater`, file paths, hostnames, and account credentials are never included. Export files are created with private permissions (`0600` on Unix) and never overwrite an existing file.
 
 `aiup import` changes nothing until you confirm in a terminal (or preview with `--dry-run`):
 

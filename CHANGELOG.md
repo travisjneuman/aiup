@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026.12.21-03
+
+- New: `aiup settings updater TOOL PATH` updates a catalog tool with your own script. Use it when an update has to wait for running work or check something first. The script can report that it held the update, and aiup then marks the tool deferred with the reason. If the script goes missing, aiup defers the tool and leaves it alone. `aiup settings updater TOOL off` goes back to aiup's updater. The setting stays on this computer and is not exported.
+
 ## 2026.12.21-02
 
 - On Apple silicon Macs, `aiup fleet` and other runs without a terminal no longer start a macOS update. It can ask for your Mac password on a prompt you can't see, and the rest of the Mac's updates waited up to two hours behind it. aiup now installs the other Apple updates, such as Command Line Tools, and marks the row deferred with where to install macOS. A plain `aiup` in a terminal still installs it.

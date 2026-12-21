@@ -11,6 +11,7 @@ use crate::catalog::Catalog;
 use crate::error::{AiupError, Result};
 use crate::model::{Action, ExecutionLane, Installed, Latest, PlatformKind, Privilege, Target};
 use crate::providers::{OWNER_ORDER, empty_action, is_transport_last, make_step, single_step_action};
+use crate::providers::vendor_recipe::own_updater_step;
 use crate::redact::sanitize_and_redact;
 use crate::versions::{channel_vercmp, version_is_greater};
 
@@ -1734,6 +1735,23 @@ async fn plan_one(
             {
                 return result(installed, "unchanged", String::new());
             }
+        }
+    }
+
+    if kind == "update" && !target.is_bulk && !target.is_system {
+        if let Some(path) = ctx.prefs.updater(&target.id) {
+            let Some(step) = own_updater_step(&target.id, path) else {
+                let note = format!("The updater set for {} can't run: {path}. Fix it with aiup settings updater.", target.id);
+                return result(installed, "deferred", note);
+            };
+            // It may wait a long time for a safe moment, so it gets a lane of its own.
+            let own_lane = if transport(&target) {
+                ExecutionLane::TransportLast
+            } else {
+                ExecutionLane::User(format!("updater:{}", target.id))
+            };
+            let action = single_step_action(&target, kind, step, own_lane);
+            return PlannedJob { action, installed, latest, system_manager: None };
         }
     }
 

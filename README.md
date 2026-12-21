@@ -307,6 +307,7 @@ aiup ships as a single native Rust binary across macOS, Linux, and Windows. The 
 | `aiup resume` | Retries pending, deferred, cancelled, or failed tools from saved runs; never installs |
 | `aiup retry` | Retries failed tools from saved runs |
 | `aiup settings cleanup auto` / `review` | Enable or skip automatic post-update package cache cleanup |
+| `aiup settings updater TOOL PATH` / `off` | Update a tool with your own script, or go back to aiup's updater ([details](docs/recipes.md#use-your-own-updater-for-a-catalog-tool)) |
 | `aiup cleanup history` | Cleanup entries from retained run history |
 | `aiup --plain list` | Plain table output without colors or the interactive picker |
 

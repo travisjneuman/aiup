@@ -364,6 +364,16 @@ fn preferences(config: &Config, paths: &Paths, dry_run: bool, command: &Command)
             prefs::set_group(&mut preferences, name, &tools)?;
         }
         Command::Group { command: GroupCommand::Remove { name } } => prefs::remove_group(&mut preferences, name)?,
+        Command::Settings { command: Some(Setting::Updater { tool, path }) } => {
+            let (Some(tool), Some(path)) = (tool, path) else {
+                return output(&prefs::format_preferences(&preferences));
+            };
+            let catalog = catalog::load(config)?;
+            let Some(id) = catalog.resolve_id(tool) else {
+                return Err(AiupError::Usage(format!("unknown catalog tool '{tool}'")));
+            };
+            prefs::set_updater(&mut preferences, id, path)?;
+        }
         Command::Settings { command: Some(setting) } => {
             let (key, value) = match setting {
                 Setting::Cleanup { value } => ("cleanup".into(), value.as_str()),
@@ -382,6 +392,7 @@ fn preferences(config: &Config, paths: &Paths, dry_run: bool, command: &Command)
                 Setting::Extras { .. } => {
                     return Err(AiupError::Usage("expected: aiup settings extras MANAGER auto|report|off".into()));
                 }
+                Setting::Updater { .. } => unreachable!("updater settings are handled above"),
             };
             prefs::set_setting(&mut preferences, &key, value)?;
         }

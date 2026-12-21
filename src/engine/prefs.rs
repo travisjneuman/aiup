@@ -27,6 +27,8 @@ pub struct Preferences {
     pub excluded: Vec<String>,
     pub holds: BTreeMap<String, String>,
     pub groups: BTreeMap<String, Vec<String>>,
+    /// Tool ID to the program that updates it on this computer. Never exported or imported.
+    pub updaters: BTreeMap<String, String>,
     #[serde(flatten)]
     pub extra_fields: BTreeMap<String, Value>,
 }
@@ -44,6 +46,7 @@ impl Default for Preferences {
             excluded: Vec::new(),
             holds: BTreeMap::new(),
             groups: BTreeMap::new(),
+            updaters: BTreeMap::new(),
             extra_fields: BTreeMap::new(),
         }
     }
@@ -55,6 +58,11 @@ impl Preferences {
             Some(value @ ("auto" | "report" | "off")) => value,
             _ => "auto",
         }
+    }
+
+    /// The program set with `aiup settings updater` for `tool`.
+    pub fn updater(&self, tool: &str) -> Option<&str> {
+        self.updaters.iter().find(|(id, _)| policy_ids_match(id, tool)).map(|(_, path)| path.as_str())
     }
 
     pub fn policy_reason(&self, tool: &str) -> Option<String> {
@@ -114,6 +122,14 @@ impl Preferences {
                                 let _ = set_group(&mut prefs, &name, &members);
                             }
                         }
+                    }
+                }
+                "updaters" => {
+                    if let Value::Object(entries) = value {
+                        // Keep unusable paths so the tool is deferred, not updated without its updater.
+                        prefs.updaters.extend(entries.into_iter().map(|(id, path)| {
+                            (id, path.as_str().unwrap_or_default().to_owned())
+                        }));
                     }
                 }
                 "extras" => {
@@ -222,6 +238,22 @@ pub fn set_extras(prefs: &mut Preferences, manager: &str, value: &str) -> Result
         return Err(AiupError::Usage("Use aiup settings extras <manager> auto|report|off".into()));
     }
     prefs.extras.insert(manager.to_owned(), value.to_owned());
+    Ok(())
+}
+
+/// Sets or clears (`off`) the program that updates `tool` on this computer.
+pub fn set_updater(prefs: &mut Preferences, tool: &str, value: &str) -> Result<()> {
+    require_id(tool)?;
+    if value != "off" {
+        let path = Path::new(value);
+        if !path.is_absolute() || !path.is_file() {
+            return Err(AiupError::Usage(format!("updater needs the full path to an existing file, or off. Got {value}")));
+        }
+    }
+    prefs.updaters.retain(|id, _| !policy_ids_match(id, tool));
+    if value != "off" {
+        prefs.updaters.insert(tool.to_owned(), value.to_owned());
+    }
     Ok(())
 }
 
@@ -536,6 +568,7 @@ pub fn format_preferences(prefs: &Preferences) -> String {
         format!("sudo     {}", prefs.sudo),
     ];
     lines.extend(prefs.extras.iter().map(|(manager, mode)| format!("extras   {manager} {mode}")));
+    lines.extend(prefs.updaters.iter().map(|(tool, path)| format!("updater  {tool} {path}")));
     lines.extend(prefs.excluded.iter().map(|tool| format!("exclude  {tool}")));
     lines.extend(prefs.holds.iter().map(|(tool, until)| format!("hold     {tool} {until}")));
     lines.extend(prefs.groups.iter().map(|(name, tools)| format!("group    {name} {}", tools.join(" "))));
