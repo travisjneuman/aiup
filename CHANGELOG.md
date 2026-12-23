@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026.12.22-01
+
+- New: `deskdive`, DeskDive from lymvista/DeskDive, under Agent helpers. It is an open-source desktop-control agent for any model, with a terminal console and an MCP server for coding agents. It drives your real mouse and keyboard and pauses when you move the mouse or press a key, so it is not a background tool. aiup runs DeskDive's official installer on macOS, Linux and Windows, which checks the release archive against its SHA256SUMS and changes no PATH, startup item or agent config. aiup does not run `deskdive connect`, which adds DeskDive to an agent's MCP config. DeskDive sends no usage telemetry, so there is nothing to switch off. aiup reads the newest version from DeskDive's GitHub releases.
+
 ## 2026.12.21-03
 
 - New: `aiup settings updater TOOL PATH` updates a catalog tool with your own script. Use it when an update has to wait for running work or check something first. The script can report that it held the update, and aiup then marks the tool deferred with the reason. If the script goes missing, aiup defers the tool and leaves it alone. `aiup settings updater TOOL off` goes back to aiup's updater. The setting stays on this computer and is not exported.

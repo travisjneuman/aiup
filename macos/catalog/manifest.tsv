@@ -1,5 +1,5 @@
 # aiup managed catalog manifest
-# aiup-runtime-version: 2026.12.21-03
+# aiup-runtime-version: 2026.12.22-01
 # id<TAB>category<TAB>kind<TAB>lifecycle<TAB>label<TAB>official documentation URL<TAB>package target (optional)<TAB>official update metadata endpoint template (optional)
 brew	infra	special	active	Homebrew: required for formulae, casks, and Node/npm on this system (not removable)	https://github.com/Homebrew/brew
 npm	infra	special	active	Node/npm via Homebrew (infrastructure; update-only, not removable)	https://github.com/nodejs/node
@@ -158,6 +158,7 @@ apm	agent-tools	brew-formula	active	APM: Microsoft package manager for agent con
 peekaboo	agent-tools	aiup-npm	active	Peekaboo: screenshots and UI automation for agents (macOS 15+)	https://github.com/openclaw/Peekaboo	@steipete/peekaboo
 agent-desktop	agent-tools	aiup-npm	active	agent-desktop: Vercel CLI that lets agents read and use desktop apps through accessibility	https://github.com/vercel-labs/agent-desktop	agent-desktop
 cua-driver	agent-tools	brew-cask	active	Cua Driver: background computer use for agents without taking over the mouse (CLI and MCP; telemetry switched off by aiup)	https://github.com/trycua/cua/tree/main/libs/cua-driver	cuadriver
+deskdive	agent-tools	curl-installer	active	DeskDive: open-source desktop control for any model, with an MCP server (drives your real mouse and pauses when you touch it)	https://github.com/lymvista/DeskDive
 codexbar	agent-tools	brew-cask	active	CodexBar: menu bar view of coding agent limits and usage (macOS 14+)	https://codexbar.app/	codexbar
 coderabbit	agent-tools	brew-cask	active	CodeRabbit CLI: AI code review in the terminal (account required)	https://www.coderabbit.ai/cli	coderabbit
 cline-app	workspaces	brew-cask	active	Cline desktop app: coding agent	https://cline.bot/	cline-app

@@ -1,6 +1,6 @@
 {
   "name": "aiup",
-  "version": "2026.12.21-01",
+  "version": "2026.12.22-01",
   "categories": [
     {
       "id": "infra",
@@ -2378,6 +2378,36 @@
               {
                 "channel": "script",
                 "package": "https://cua.ai/driver/install.ps1"
+              }
+            ]
+          }
+        },
+        {
+          "id": "deskdive",
+          "category": "agent-tools",
+          "kind": "curl-installer",
+          "lifecycle": "active",
+          "docs": "https://github.com/lymvista/DeskDive",
+          "label": "DeskDive: open-source desktop control for any model, with an MCP server (drives your real mouse and pauses when you touch it)",
+          "platforms": {
+            "macos": {
+              "kind": "curl-installer",
+              "target": ""
+            },
+            "linux": [
+              {
+                "channel": "script",
+                "package": "https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh"
+              },
+              {
+                "channel": "aur",
+                "package": "deskdive-bin"
+              }
+            ],
+            "windows": [
+              {
+                "channel": "script",
+                "package": "https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1"
               }
             ]
           }
@@ -14996,6 +15026,36 @@
       }
     },
     {
+      "id": "deskdive",
+      "category": "agent-tools",
+      "kind": "curl-installer",
+      "lifecycle": "active",
+      "docs": "https://github.com/lymvista/DeskDive",
+      "label": "DeskDive: open-source desktop control for any model, with an MCP server (drives your real mouse and pauses when you touch it)",
+      "platforms": {
+        "macos": {
+          "kind": "curl-installer",
+          "target": ""
+        },
+        "linux": [
+          {
+            "channel": "script",
+            "package": "https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh"
+          },
+          {
+            "channel": "aur",
+            "package": "deskdive-bin"
+          }
+        ],
+        "windows": [
+          {
+            "channel": "script",
+            "package": "https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1"
+          }
+        ]
+      }
+    },
+    {
       "id": "codexbar",
       "category": "agent-tools",
       "kind": "brew-cask",
@@ -18901,7 +18961,7 @@
     }
   ],
   "platformCounts": {
-    "linux": 238,
-    "windows": 214
+    "linux": 239,
+    "windows": 215
   }
 }

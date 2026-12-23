@@ -101,6 +101,7 @@ fn commands_for_installer(url: &str) -> &'static [&'static str] {
         ("https://raw.githubusercontent.com/Homebrew/install/", &["brew"][..]),
         ("https://app.warp.dev/download/agent-cli", &["warp"][..]),
         ("https://cua.ai/driver/install.", &["cua-driver"][..]),
+        ("https://raw.githubusercontent.com/lymvista/DeskDive/", &["deskdive"][..]),
     ] {
         if url.starts_with(prefix) {
             return commands;
@@ -399,6 +400,9 @@ fn vendor_dirs(ctx: &ProviderContext, command: &str) -> Vec<PathBuf> {
             }
             "cua-driver" if ctx.platform == PlatformKind::Windows => {
                 if let Some(bin) = cua_driver::windows_bin_dir() { dirs.push(bin) }
+            }
+            "deskdive" if ctx.platform == PlatformKind::Windows => {
+                dirs.push(env_path("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData/Local")).join("DeskDive/bin"));
             }
             "agy" if ctx.platform == PlatformKind::Windows => {
                 dirs.push(env_path("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData/Local")).join("agy/bin"));
@@ -901,6 +905,7 @@ fn mac_installer(id: &str) -> Option<&'static str> {
         "bun" => Some("https://bun.sh/install"),
         "pnpm" => Some("https://get.pnpm.io/install.sh"),
         "kimi" => Some("https://code.kimi.com/kimi-code/install.sh"),
+        "deskdive" => Some("https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh"),
         _ => None,
     }
 }
@@ -970,7 +975,8 @@ fn unattended_installer(url: &Url) -> bool {
         | ("antigravity.google", "/cli/install.sh" | "/cli/install.ps1")
         | ("claude.ai", "/install.sh" | "/install.ps1")
         | ("opencode.ai", "/v2/install")
-        | ("cua.ai", "/driver/install.sh" | "/driver/install.ps1"))
+        | ("cua.ai", "/driver/install.sh" | "/driver/install.ps1")
+        | ("raw.githubusercontent.com", "/lymvista/DeskDive/main/scripts/install.sh" | "/lymvista/DeskDive/main/scripts/install.ps1"))
         && url.query().is_none()
 }
 
