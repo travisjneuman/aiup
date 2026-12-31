@@ -47,6 +47,16 @@ Removed: OpenClaw, GSD (`gsd2`), n8n, Code Puppy and AnythingLLM. Chrome DevTool
 
 Two new categories: Community coding agents (`community-agents`), for open-source and independent terminal agents, and Agent orchestrators (`orchestrators`), for tools that run several agents side by side. Existing entries moved into them, and the [2026-11-02 candidate research](research/catalog-candidates-2026-11-02.md) has the new entries and what was held back.
 
+## Desktop tools reviewed on 2026-12-31
+
+I reviewed the tagged releases and packaging instructions. I didn't run the apps or verify their signatures. All three are on hold until aiup can verify downloads and safely update and remove only the files it installed.
+
+| Candidate | What I found | Next step |
+|---|---|---|
+| [Freefall v0.6.0](https://github.com/walidboulanouar/freefall/releases/tag/v0.6.0) | The [installer](https://github.com/walidboulanouar/freefall/blob/v0.6.0/docs/install.sh) checks downloads and clears quarantine on macOS. The Windows MSI is unsigned. The [security policy](https://github.com/walidboulanouar/freefall/blob/v0.6.0/SECURITY.md) says there's no remote telemetry. | Start with the Linux x86_64 AppImage once it leaves preview. Keep macOS quarantine intact. |
+| [OpenDive v0.1.0-beta.1](https://github.com/zicojiao/opendive/blob/v0.1.0-beta.1/scripts/release.sh) | The Apple silicon preview uses ad hoc signatures without notarization. The [privacy guide](https://github.com/zicojiao/opendive/blob/v0.1.0-beta.1/docs/privacy.md) covers local metrics and sensitive debug logs. I found no vendor telemetry switch. | Revisit signing and privacy settings when a stable build ships. |
+| [Opensky v0.9.22](https://github.com/saadkamal/opensky/releases/tag/v0.9.22) | The [product guide](https://github.com/saadkamal/opensky/blob/v0.9.22/PRODUCT.md) says the app has no first-party analytics. Updates run automatically by default on macOS. | Start with the Windows x64 ZIP and Linux x64 `tar.gz` archives. Neither has a built-in updater. |
+
 ## Confirmed existing coverage
 
 - Amazon Q Developer's command-line documentation now says that the Q CLI has become the Kiro CLI, so aiup manages it as the `kiro` entry. There is no separate `amazon-q` entry, since it would be a stale duplicate. See [AWS's upgrade note](https://docs.aws.amazon.com/amazonq/latest/qdeveloper-ug/upgrade-to-kiro.html).

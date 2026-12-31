@@ -26,7 +26,6 @@ crossterm = { version = "0.28", default-features = false, features = ["bracketed
 nucleo-matcher = "0.3"
 regex-lite = "0.1"
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
-tar = { version = "0.4", default-features = false }
 sha2 = "0.10"
 ed25519-dalek = { version = "2.1", default-features = false, features = ["fast"] }
 getrandom = "0.2"
@@ -34,6 +33,7 @@ walkdir = "2.5"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+tar = { version = "0.4", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

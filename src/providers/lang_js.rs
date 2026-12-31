@@ -99,11 +99,16 @@ struct GlobalPackage {
 
 type Globals = BTreeMap<String, GlobalPackage>;
 
+// Keep scoped names component-wise even under a Windows verbatim prefix.
+pub(crate) fn package_dir(root: &Path, name: &str) -> PathBuf {
+    name.split('/').fold(root.to_owned(), |path, part| path.join(part))
+}
+
 fn package_in(root: &Path, manager: &str, name: &str, requested: Option<&str>) -> Option<GlobalPackage> {
     if !valid_package(name) {
         return None;
     }
-    let folder = root.join(name);
+    let folder = package_dir(root, name);
     let metadata = read_json(&folder.join("package.json"), MANIFEST_LIMIT)?;
     let version = metadata.get("version")?.as_str()?.to_owned();
     let commands = match metadata.get("bin") {
@@ -199,11 +204,11 @@ async fn registry_latest(ctx: &ProviderContext, target: &Target) -> Result<Optio
     Ok(checked_latest(npm_latest(ctx, spec(target)).await?, "npm registry"))
 }
 
-fn npm_modules(prefix: &Path, platform: PlatformKind) -> PathBuf {
+pub(crate) fn npm_modules(prefix: &Path, platform: PlatformKind) -> PathBuf {
     if platform == PlatformKind::Windows {
         prefix.join("node_modules")
     } else {
-        prefix.join("lib/node_modules")
+        prefix.join("lib").join("node_modules")
     }
 }
 
@@ -229,7 +234,37 @@ fn npmrc_prefix(path: &Path, home: &Path) -> Option<PathBuf> {
         }).last()
 }
 
-fn npm_roots(ctx: &ProviderContext) -> Vec<PathBuf> {
+#[derive(Clone)]
+pub(crate) struct NpmPackageCopy {
+    pub record: PackageRecord,
+    pub managed: bool,
+}
+
+#[derive(Clone)]
+struct NpmInventory {
+    primary: Globals,
+    copies: Vec<NpmPackageCopy>,
+}
+
+fn canonical_path_key(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let text = resolved.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        if let Some(unc) = text.strip_prefix(r"\\?\unc\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
+    }
+    #[cfg(not(windows))]
+    resolved
+}
+
+pub(crate) fn npm_package_in(root: &Path, name: &str) -> Option<PackageRecord> {
+    package_in(root, "npm", name, None).map(|package| package.record)
+}
+
+pub(crate) fn npm_roots(ctx: &ProviderContext) -> Vec<PathBuf> {
     let mut roots = vec![npm_modules(&ctx.paths.npm_prefix, ctx.platform)];
     let home = Paths::home_dir().ok();
     let npm = platform::which("npm");
@@ -265,28 +300,44 @@ fn npm_roots(ctx: &ProviderContext) -> Vec<PathBuf> {
         }
     }
     let mut seen = HashSet::new();
-    roots.retain(|root| {
-        let key = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-        seen.insert(key)
-    });
+    roots.retain(|root| seen.insert(canonical_path_key(root)));
     roots
 }
 
-async fn npm_packages(ctx: &ProviderContext) -> Result<Arc<Globals>> {
+async fn npm_inventory(ctx: &ProviderContext) -> Result<Arc<NpmInventory>> {
     ctx.memo.get_or_try_init("provider:npm:globals", || async {
-        let mut packages = Globals::new();
+        let mut primary = Globals::new();
+        let mut copies = Vec::new();
+        let mut seen_folders: HashSet<(String, PathBuf)> = HashSet::new();
         for (index, root) in npm_roots(ctx).iter().enumerate() {
+            let managed = index == 0;
             for name in names_in(root) {
                 if index > 0 && matches!(name.as_str(), "npm" | "corepack") {
                     continue;
                 }
                 if let Some(package) = package_in(root, "npm", &name, None) {
-                    packages.entry(name).or_insert(package);
+                    let folder_key = package
+                        .record
+                        .path
+                        .as_deref()
+                        .map(canonical_path_key)
+                        .unwrap_or_default();
+                    if seen_folders.insert((name.clone(), folder_key)) {
+                        copies.push(NpmPackageCopy {
+                            record: package.record.clone(),
+                            managed,
+                        });
+                    }
+                    primary.entry(name).or_insert(package);
                 }
             }
         }
-        Ok(packages)
+        Ok(NpmInventory { primary, copies })
     }).await
+}
+
+pub(crate) async fn npm_package_copies(ctx: &ProviderContext) -> Result<Vec<NpmPackageCopy>> {
+    Ok(npm_inventory(ctx).await?.copies.clone())
 }
 
 async fn npm_cli_version(ctx: &ProviderContext, npm: &Path) -> Option<String> {
@@ -321,7 +372,7 @@ impl NpmProvider {
 
         let mut note = String::new();
         if !removing {
-            let current = npm_packages(ctx).await?.get(name).cloned();
+            let current = npm_inventory(ctx).await?.primary.get(name).cloned();
             if current.as_ref().is_some_and(|package| package.local) {
                 return Ok(empty_action(target, kind, "This npm package is installed from a local or linked source.", Some("skipped")));
             }
@@ -367,13 +418,16 @@ impl NpmProvider {
         }
 
         if let Some(allowed) = (!removing).then(|| npm_allowed_scripts(name)).flatten() {
-            // npm 11.19 introduced lifecycle allowlists for global installs.
-            let supports_allowlist = npm_cli_version(ctx, &npm).await
-                .is_some_and(|version| !versions::version_cmp(&version, "11.19.0").is_lt());
-            if !supports_allowlist {
-                return Ok(empty_action(target, kind, "This package needs lifecycle scripts. Use npm 11.19 or newer to allow only its known scripts.", Some("deferred")));
-            }
+            let Some(version) = npm_cli_version(ctx, &npm).await
+                .filter(|version| !versions::version_cmp(version, "11.19.0").is_lt()) else {
+                return Ok(empty_action(target, kind, "This package needs lifecycle scripts. Use npm 11.19 or newer for script policy support.", Some("deferred")));
+            };
             args.push("--ignore-scripts=false".into());
+            args.push("--dangerously-allow-all-scripts=false".into());
+            // npm 11 needs a strict preflight. npm 12 blocks unlisted scripts at execution.
+            if versions::version_cmp(&version, "12.0.0").is_lt() {
+                args.push("--strict-allow-scripts".into());
+            }
             args.push(format!("--allow-scripts={allowed}"));
         } else {
             args.push("--ignore-scripts".into());
@@ -451,7 +505,7 @@ impl Provider for NpmProvider {
     }
 
     fn installed<'a>(&'a self, ctx: &'a ProviderContext, target: &'a Target) -> BoxFuture<'a, Result<Option<Installed>>> {
-        Box::pin(async move { Ok(npm_packages(ctx).await?.get(spec(target)).map(installed_package)) })
+        Box::pin(async move { Ok(npm_inventory(ctx).await?.primary.get(spec(target)).map(installed_package)) })
     }
 
     fn latest<'a>(&'a self, ctx: &'a ProviderContext, target: &'a Target) -> BoxFuture<'a, Result<Option<Latest>>> {
@@ -459,7 +513,7 @@ impl Provider for NpmProvider {
     }
 
     fn extras<'a>(&'a self, ctx: &'a ProviderContext) -> BoxFuture<'a, Result<Vec<PackageRecord>>> {
-        Box::pin(async move { Ok(extras(npm_packages(ctx).await?.as_ref())) })
+        Box::pin(async move { Ok(extras(&npm_inventory(ctx).await?.primary)) })
     }
 
     fn install<'a>(&'a self, ctx: &'a ProviderContext, target: &'a Target) -> BoxFuture<'a, Result<Action>> {

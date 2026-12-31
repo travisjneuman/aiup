@@ -89,6 +89,17 @@ Homebrew does not need to be installed beforehand. When a selected macOS action 
 
 Normal package updates run unattended. A Homebrew tap already installed on the Mac is trusted automatically; a missing tap required by a selected tool asks before it is added. Explicit uninstall, app-adoption, and npm provenance-loss prompts also require confirmation. In an interactive update run, aiup asks for `sudo` up front when needed; pass `--no-sudo` to skip privileged steps. Remote and non-interactive runs use `sudo -n`.
 
+## npm command setup and recovery
+
+When aiup installs or updates a tool through its npm provider, it checks that the package is in its own npm directory (`AIUP_NPM_PREFIX` if set).
+
+- On **macOS and Linux**, aiup checks that each npm command resolves to the executable declared inside the package. It links the command into `~/.local/bin` (or `AIUP_LOCAL_BIN`) without overwriting existing files or links. If an update drops a command or you remove the package through aiup, it removes only links it recorded and can still identify as its own.
+- On **Windows**, aiup appends the npm directory to your user PATH if missing. It leaves existing entries in order and keeps the directory on PATH when you remove a tool.
+
+Restart your terminal. An older copy earlier on PATH can still win. Use `type -a COMMAND` in Bash or Zsh, or `Get-Command COMMAND -All` in PowerShell, to see which copy runs. `aiup duplicates` can show two copies even when both came from npm. `aiup doctor --fix` prints suggested steps. aiup leaves outside copies in place.
+
+If the result says `Could not finish npm command setup`, the package may already be installed. Read `aiup history --latest TOOL` and `aiup logs TOOL`. Resolve any name conflict with the manager that owns the older copy, or adjust PATH to select the copy you want. Make sure your local bin directory is on PATH on macOS and Linux. To retry npm setup even when the installed version is current, run `aiup --force only TOOL`. This runs the updater again. Restart your terminal afterward.
+
 ## Updates, offline use, and state (macOS)
 
 Run `aiup self-update --check` to see whether a newer signed release is available, or `aiup self-update` to install it. Self-update verifies the Ed25519 signature on `SHA256SUMS`, checks `release-v2.json` and the archive SHA-256, extracts with size limits, and atomically replaces the installed binary.
@@ -105,7 +116,7 @@ Old v1 runtime generations in `~/.local/share/aiup/generations` are no longer us
 
 ## Uninstall (macOS)
 
-Remove the binary, any marked `# >>> aiup PATH >>>` blocks in your shell startup files, and optionally your local aiup state folder. This does not uninstall any catalog tools or unrelated files:
+If you want aiup to clean up managed npm links, run `aiup remove TOOL` for those packages first. These steps remove the aiup binary and shell setup while leaving installed tools in place.
 
 ```sh
 rm -f "${AIUP_LOCAL_BIN:-$HOME/.local/bin}/aiup"
@@ -116,7 +127,7 @@ done
 rm -f ~/.config/fish/conf.d/aiup.fish
 ```
 
-To also remove saved preferences, history, logs, and caches:
+The following optional step also deletes the default managed npm directory and link records along with preferences, history, logs, and caches. Skip it if you still use those packages. Any remaining links into that directory will stop working.
 
 ```sh
 rm -rf ~/.local/share/aiup

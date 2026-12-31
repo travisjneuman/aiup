@@ -5,10 +5,12 @@ pub mod check;
 pub mod cleanup;
 pub mod execute;
 pub mod history;
+mod npm_path;
 pub mod plan;
 pub mod prefs;
 pub mod report;
 pub mod selfupdate;
+mod telemetry;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -163,6 +165,14 @@ pub(crate) async fn coverage_diff_with_incomplete(
     ctx: &EngineContext,
     save: bool,
 ) -> Result<(CoverageDiff, Vec<String>)> {
+    let (diff, incomplete, _) = coverage_with_inventory(ctx, save).await?;
+    Ok((diff, incomplete))
+}
+
+pub(crate) async fn coverage_with_inventory(
+    ctx: &EngineContext,
+    save: bool,
+) -> Result<(CoverageDiff, Vec<String>, crate::detect::Inventory)> {
     let path = ctx.paths.inventory_seen_file();
     let platform = ctx.provider_ctx.platform.as_str();
     let prior = prefs::read_bounded(&path)?
@@ -203,7 +213,7 @@ pub(crate) async fn coverage_diff_with_incomplete(
             "version": installed.version,
         }));
     }
-    for item in inventory.items.into_iter().filter(|item| item.kind == "detected") {
+    for item in inventory.items.iter().filter(|item| item.kind == "detected") {
         let kind = if item.id.starts_with("detected:app:") { "app" } else { "command" };
         let name = crate::redact::sanitize_and_redact(&item.name);
         let id = format!("det:{kind}:{}", name.to_ascii_lowercase());
@@ -277,6 +287,7 @@ pub(crate) async fn coverage_diff_with_incomplete(
             gone,
         },
         incomplete_providers,
+        inventory,
     ))
 }
 

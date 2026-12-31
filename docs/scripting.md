@@ -11,6 +11,12 @@ How to use aiup from your own scripts across macOS, Linux, and Windows: JSON out
 | 2 | Invalid command, option, or missing argument. aiup prints one error line. |
 | 130 | Stopped with Ctrl-C. Finished tools are recorded; the rest stay pending for `aiup resume`. |
 
+## Saved runs
+
+`aiup history --latest` prints the first entry from `aiup history`. Logs are sorted by modification time, newest first. If the newest log has no readable report, the entry says `Legacy log`.
+
+`aiup history --latest codex` skips logs without a matching tool and shows every matching row from the first run it finds. If nothing matches, aiup prints `No matching saved runs.` and exits successfully. The command's exit status tells you whether aiup could list history. Read the run status and tool counts to see how the update went.
+
 ## JSON output
 
 `--json` works across macOS, Linux, and Windows with:

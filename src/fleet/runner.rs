@@ -1035,17 +1035,19 @@ fn legacy_progress(run: &HostRun, line: &str, is_summary: bool) {
     });
 }
 
-fn count_legacy_metric_pairs(summary: &str) -> usize {
-    let fields: Vec<_> = summary
+fn legacy_metrics(summary: &str) -> impl Iterator<Item = (usize, &str)> {
+    // v1 separates counts with a middle dot, or the replacement character on old consoles.
+    let fields = summary
         .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-        .filter(|word| !word.is_empty())
-        .collect();
-    fields.windows(2).filter(|pair| {
-        pair[0].parse::<usize>().is_ok()
-            && matches!(
-                pair[1].to_ascii_lowercase().as_str(),
-                "updated" | "warning" | "warnings" | "failed" | "cancelled" | "deferred"
-            )
+        .filter(|word| !word.is_empty());
+    fields.clone().zip(fields.skip(1))
+        .filter_map(|(count, name)| Some((count.parse().ok()?, name)))
+}
+
+fn count_legacy_metric_pairs(summary: &str) -> usize {
+    legacy_metrics(summary).filter(|(_, name)| {
+        matches!(name.to_ascii_lowercase().as_str(),
+            "updated" | "warning" | "warnings" | "failed" | "cancelled" | "deferred")
     }).count()
 }
 
@@ -1070,23 +1072,18 @@ fn is_legacy_summary_line(line: &str) -> bool {
 }
 
 fn apply_legacy_counts(state: &mut FleetHostState, summary: &str) {
-    // v1 separates counts with a middle dot, or the replacement character on old consoles.
-    let fields: Vec<_> = summary.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-        .filter(|word| !word.is_empty()).collect();
     let mut saw_failed = false;
     let mut failed_total = 0usize;
-    for pair in fields.windows(2) {
-        if let Ok(count) = pair[0].parse::<usize>() {
-            match pair[1].to_ascii_lowercase().as_str() {
-                "updated" => state.updated = count,
-                "warning" | "warnings" => state.warnings = count,
-                "failed" | "cancelled" => {
-                    saw_failed = true;
-                    failed_total = failed_total.saturating_add(count);
-                }
-                "deferred" => state.deferred = count,
-                _ => {}
+    for (count, name) in legacy_metrics(summary) {
+        match name.to_ascii_lowercase().as_str() {
+            "updated" => state.updated = count,
+            "warning" | "warnings" => state.warnings = count,
+            "failed" | "cancelled" => {
+                saw_failed = true;
+                failed_total = failed_total.saturating_add(count);
             }
+            "deferred" => state.deferred = count,
+            _ => {}
         }
     }
     if saw_failed {
@@ -1208,6 +1205,8 @@ async fn run_remote(run: &mut HostRun, opts: &FleetOptions, mode: &str) {
 
     run.line("SSH disconnected during the run; waiting to reconnect");
     let mut legacy_run_id = None;
+    let mut latest_rejected = false;
+    let disconnected_epoch = timeutil::unix_secs();
     let mut consecutive = 0usize;
     let mut total_attempts = 0usize;
     while consecutive < RECONNECT_BACKOFF.len() && total_attempts < MAX_TOTAL_RECONNECTS {
@@ -1217,7 +1216,7 @@ async fn run_remote(run: &mut HostRun, opts: &FleetOptions, mode: &str) {
         run.change(|state| state.phase = Phase::Reconnecting);
         tokio::time::sleep(Duration::from_secs(delay)).await;
         if stream.wire == Wire::LegacyV1 {
-            let result = probe_history(&run.host, &mut run.raw_seen).await;
+            let result = probe_history(&run.host, &mut run.raw_seen, &mut latest_rejected).await;
             match result {
                 Ok(HistoryProbe::History(history)) => {
                     if !mutates(mode) || opts.dry_run {
@@ -1228,16 +1227,15 @@ async fn run_remote(run: &mut HostRun, opts: &FleetOptions, mode: &str) {
                     let Some(entry) = parse_history(&history) else {
                         continue;
                     };
-                    let now = timeutil::unix_secs();
                     if run.started_epoch.saturating_sub(entry.started) > HISTORY_CLOCK_SKEW
-                        || entry.started > now.saturating_add(HISTORY_CLOCK_SKEW)
+                        || entry.started > disconnected_epoch.saturating_add(HISTORY_CLOCK_SKEW)
                         || legacy_run_id.as_ref().is_some_and(|id: &String| id != &entry.run_id)
                     {
                         continue;
                     }
                     legacy_run_id = Some(entry.run_id);
                     match entry.status {
-                        "complete" | "done" => {
+                        "complete" => {
                             legacy_progress(run, entry.summary, true);
                             let mut failed = false;
                             run.change(|state| {
@@ -1247,7 +1245,8 @@ async fn run_remote(run: &mut HostRun, opts: &FleetOptions, mode: &str) {
                             run.complete(i32::from(failed), "recovered the latest v1 run from history");
                             return;
                         }
-                        "interrupted" | "failed" | "aborted" => {
+                        "interrupted" => {
+                            legacy_progress(run, entry.summary, true);
                             run.change(|state| state.reconnected = true);
                             run.complete(1, entry.summary);
                             return;
@@ -1315,25 +1314,37 @@ enum HistoryProbe {
     Unreachable,
 }
 
-async fn probe_history(host: &str, raw_seen: &mut usize) -> Result<HistoryProbe> {
-    for args in [&["history", "--latest"][..], &["history"][..]] {
-        let words = args.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+fn rejects_latest_option(lower: &str) -> bool {
+    let Some((before, after)) = lower.split_once("--latest") else { return false };
+    if after.starts_with(|ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')) {
+        return false;
+    }
+    let mut words = before.trim_end_matches([' ', ':', '\'', '"', '`']).split_whitespace().rev();
+    matches!(words.next(), Some("option" | "argument" | "flag"))
+        && match words.next() {
+            Some("unknown" | "unexpected" | "unrecognized" | "invalid" | "unsupported") => true,
+            Some("such") => words.next() == Some("no"),
+            _ => false,
+        }
+}
+
+async fn probe_history(host: &str, raw_seen: &mut usize, latest_rejected: &mut bool) -> Result<HistoryProbe> {
+    loop {
+        let mut words = vec!["history".to_owned()];
+        if !*latest_rejected { words.push("--latest".to_owned()); }
         let mut text = String::new();
         let mut rejects_latest = false;
-        let mut saw_output = false;
+        let mut full = false;
         let end = pump(ssh_command(host, &words)?, raw_seen, Some(Duration::from_secs(20)),
             |line, is_stderr| {
                 let line = clean_line(&String::from_utf8_lossy(line));
-                let lower = line.to_ascii_lowercase();
-                if lower.contains("--latest")
-                    && ["unknown", "unexpected", "unrecognized", "usage", "invalid"]
-                        .iter().any(|word| lower.contains(*word))
-                {
-                    rejects_latest = true;
+                if ssh_diagnostic(&line) || line.trim().is_empty() { return; }
+                if !*latest_rejected && line.contains("--latest") {
+                    rejects_latest |= rejects_latest_option(&line.to_ascii_lowercase());
                 }
-                if !is_stderr && !ssh_diagnostic(&line) && !line.trim().is_empty() {
-                    saw_output = true;
-                    if text.len() + line.len() < 256 * 1024 {
+                if !is_stderr && !full {
+                    full = text.len() + line.len() >= 256 * 1024;
+                    if !full {
                         text.push_str(&line);
                         text.push('\n');
                     }
@@ -1341,14 +1352,18 @@ async fn probe_history(host: &str, raw_seen: &mut usize) -> Result<HistoryProbe>
             },
         ).await?;
         match end {
-            ProcessEnd::Exit(0) if saw_output => return Ok(HistoryProbe::History(text)),
-            ProcessEnd::Exit(255) | ProcessEnd::TimedOut => return Ok(HistoryProbe::Unreachable),
+            // The macOS v1 CLI treats --latest as a tool filter and exits successfully.
+            // Its heading distinguishes this response from empty native history.
+            ProcessEnd::Exit(0) if !*latest_rejected
+                && text.lines().any(|line| line.trim() == "aiup · history")
+                && text.lines().any(|line| line.trim() == "No matching saved runs.")
+                && parse_history(&text).is_none() => *latest_rejected = true,
+            ProcessEnd::Exit(0) if !text.is_empty() => return Ok(HistoryProbe::History(text)),
+            ProcessEnd::Exit(1 | 2) if rejects_latest && !*latest_rejected => *latest_rejected = true,
             ProcessEnd::TooMuchOutput => return Ok(HistoryProbe::TooMuchOutput),
-            _ if !rejects_latest || args.len() == 1 => return Ok(HistoryProbe::History(text)),
-            _ => {}
+            _ => return Ok(HistoryProbe::Unreachable),
         }
     }
-    Ok(HistoryProbe::Unreachable)
 }
 
 struct LegacyHistory<'a> {
@@ -1362,20 +1377,29 @@ fn parse_history(text: &str) -> Option<LegacyHistory<'_>> {
     let mut lines = text.lines();
     while let Some(line) = lines.next() {
         let line = line.trim();
+        if line.ends_with(LINE_CUT) { return None; }
         let split = line.find(char::is_whitespace).unwrap_or(line.len());
         let run_id = line[..split].strip_suffix(".log").unwrap_or(&line[..split]);
-        if !run_id.starts_with("update-") || !run_id.contains('.') {
+        if !run_id.starts_with("update-") {
             continue;
         }
-        let Some(started) = timeutil::parse_run_id_epoch(run_id) else { continue };
+        // Never skip an unidentifiable newest log and recover an older run instead.
+        if !run_id.contains('.') { return None; }
+        let started = timeutil::parse_run_id_epoch(run_id)?;
         let summary = match line[split..].trim() {
             "" => lines.next()?.trim(),
             summary => summary,
         };
+        if summary.ends_with(LINE_CUT) { return None; }
         let status = summary.split(|ch: char| !ch.is_ascii_alphabetic()).next()?;
         let status = match status.to_ascii_lowercase().as_str() {
-            "complete" | "completed" | "done" => "complete",
-            "interrupted" | "failed" | "aborted" => "interrupted",
+            "complete" | "completed" | "done" => {
+                // Older reports can mark the run complete with tools still pending.
+                let pending = legacy_metrics(summary)
+                    .any(|(count, name)| count > 0 && name.eq_ignore_ascii_case("pending"));
+                if pending { "interrupted" } else { "complete" }
+            }
+            "interrupted" | "failed" | "aborted" | "cancelled" | "incomplete" => "interrupted",
             "running" | "active" => "running",
             _ => "unknown",
         };
@@ -1848,9 +1872,15 @@ async fn remote_status(host: &str, saved: Option<&SavedFleetLog>) -> String {
             }
         }
     }
-    if let Ok(HistoryProbe::History(text)) = probe_history(host, &mut seen).await {
+    let mut latest_rejected = false;
+    if let Ok(HistoryProbe::History(text)) = probe_history(host, &mut seen, &mut latest_rejected).await {
         if let Some(entry) = parse_history(&text) {
-            return format!("latest history {} ({})", clean_line(entry.summary), entry.run_id);
+            let history = format!("latest history {} ({})", clean_line(entry.summary), entry.run_id);
+            if let Some(saved) = saved {
+                let result = saved.result.as_deref().unwrap_or("result unavailable");
+                return format!("last fleet result: {result} ({}), {history}", saved.id);
+            }
+            return history;
         }
     }
     saved.and_then(|saved| saved.result.as_ref().map(|result|

@@ -257,6 +257,10 @@ pub async fn run_command(
     for (key, value) in &opts.env {
         cmd.env(key, value);
     }
+    // Cover reads and updates too, before brew has saved its analytics setting.
+    if resolved.file_name().is_some_and(|name| name == "brew") {
+        cmd.env("HOMEBREW_NO_ANALYTICS", "1");
+    }
 
     let mut child = cmd.spawn()?;
     #[cfg(unix)]

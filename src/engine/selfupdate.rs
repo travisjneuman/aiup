@@ -371,13 +371,13 @@ struct Stage(PathBuf);
 impl Stage {
     fn create(parent: &Path) -> Result<Self> {
         let path = parent.join(format!(".aiup-update-{}", random_hex(8)));
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(crate::paths::PRIVATE_DIR_MODE);
+            fs::DirBuilder::new().mode(crate::paths::PRIVATE_DIR_MODE).create(&path)?;
         }
-        builder.create(&path)?;
+        #[cfg(not(unix))]
+        fs::create_dir(&path)?;
         Ok(Self(path))
     }
 }

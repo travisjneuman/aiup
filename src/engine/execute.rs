@@ -950,16 +950,16 @@ async fn perform(
             return row;
         }
     }
-    if performed && failure.is_none() && settled.is_none() && !ctx.provider_ctx.dry_run
-        && matches!(action.kind.as_str(), "install" | "update") && cua_driver::is_target(&action.target.id)
+    let mut telemetry_error = None;
+    if performed && failure.is_none() && settled.is_none() && verify_note.is_none()
+        && matches!(action.kind.as_str(), "install" | "update" | "migrate")
+        && (cua_driver::is_target(&action.target.id) || !action.steps.iter().any(|step| step.reports_state))
     {
-        // Cua Driver sends telemetry until its own opt-out is saved, whichever channel installed it.
-        if let Err(note) = cua_driver::disable_telemetry().await {
-            let mut row = make_row(job, "unverified", &sanitize_and_redact(&note));
-            row.warning = true;
-            return row;
+        match super::telemetry::disable(ctx, &action.target).await {
+            Ok(Some(message)) => log_progress_line(progress, &action.target.id, message, false),
+            Ok(None) => {}
+            Err(note) => telemetry_error = Some(note),
         }
-        log_progress_line(progress, &action.target.id, "Cua Driver telemetry is off", false);
     }
     if let Some((status, note)) = settled {
         let mut row = make_row(job, status, note);
@@ -1028,7 +1028,7 @@ async fn perform(
         .map(|latest| latest.version.as_str())
         .filter(|version| version_known(version));
 
-    match installed {
+    match &installed {
         Ok(Some(after)) => {
             row.after = if after.version.trim().is_empty() {
                 "unknown".into()
@@ -1136,6 +1136,21 @@ async fn perform(
             }
             row.note.push_str(note);
         }
+    }
+    if performed && verify_note.is_none() && action.target.channel == "npm" {
+        let npm_install = installed.as_ref().ok().and_then(Option::as_ref);
+        if let Err(error) = super::npm_path::finish(&ctx.provider_ctx.paths, action, npm_install, &row.result) {
+            row.warning = true;
+            row.result = "unverified".into();
+            if !row.note.is_empty() { row.note.push(' '); }
+            row.note.push_str(&sanitize_and_redact(&format!("Could not finish npm command setup. {error}")));
+        }
+    }
+    if let Some(note) = telemetry_error {
+        row.warning = true;
+        if row.result != "downgraded" { row.result = "unverified".into(); }
+        if !row.note.is_empty() { row.note.push(' '); }
+        row.note.push_str(&sanitize_and_redact(&note));
     }
     row.warning |= row.result == "downgraded";
     if win_ts_verify {
@@ -1623,7 +1638,14 @@ async fn run_step(
             .map(|line| truncate_utf8_bytes(line.trim(), 300)).unwrap_or("");
         return Err(("failed", format!("{} exited with status {}. {detail}", step.description, output.exit_code)));
     }
-    Ok(StepOutcome { warning: has_real_warning(&output.combined), ..StepOutcome::default() })
+    let npm_script_policy = target.channel == "npm" && !step.reports_state
+        && matches!(step.args.as_slice(), [op, flag, _, global, ..]
+            if op == "install" && flag == "--prefix" && global == "-g")
+        && step.args.iter().any(|arg| arg.starts_with("--allow-scripts="));
+    Ok(StepOutcome {
+        warning: super::report::step_has_warning(&output.combined, npm_script_policy),
+        ..StepOutcome::default()
+    })
 }
 
 async fn reboot_status(ctx: &EngineContext, jobs: &[PlannedJob]) -> Option<RebootStatus> {

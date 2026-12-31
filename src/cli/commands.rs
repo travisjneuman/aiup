@@ -89,7 +89,9 @@ async fn dispatch(cli: &Cli, config: Config) -> Result<()> {
         }
         Command::Recipe { command } => return recipes(&paths, flags.dry_run, command.as_ref()),
         Command::SelfUpdate { check } => return self_update(&config, &paths, *check || flags.dry_run).await,
-        Command::History { tool } => return output(&history::list_history(&paths, tool.as_deref())?),
+        Command::History { tool, latest } => {
+            return output(&history::render_history(&paths, tool.as_deref(), *latest)?);
+        }
         Command::Logs { tool } => {
             return term::page_text(&history::read_logs(&paths, tool.as_deref())?, config.no_pager);
         }
@@ -597,8 +599,13 @@ fn path_contains_dir(path_var: Option<&OsStr>, target: &Path) -> bool {
         })
 }
 
-async fn doctor_report(ctx: &EngineContext, details: bool) -> Result<detect::DoctorReport> {
-    let mut report = detect::run_doctor(&ctx.provider_ctx, &ctx.catalog, &ctx.registry, details).await?;
+async fn doctor_report(
+    ctx: &EngineContext,
+    details: bool,
+) -> Result<(detect::DoctorReport, Vec<detect::PathShadow>)> {
+    let (mut report, duplicates) = detect::run_doctor_with_duplicates(
+        &ctx.provider_ctx, &ctx.catalog, &ctx.registry, details,
+    ).await?;
     if ctx.paths.local_bin.is_dir() {
         let original = platform::original_path();
         let in_original = path_contains_dir(original.as_deref(), &ctx.paths.local_bin);
@@ -614,14 +621,14 @@ async fn doctor_report(ctx: &EngineContext, details: bool) -> Result<detect::Doc
             report.warnings.retain(|entry| !matches_local_bin(entry));
         }
     }
-    Ok(report)
+    Ok((report, duplicates))
 }
 
 async fn doctor(ctx: &EngineContext, details: bool, fix: bool, sudo_setup: bool) -> Result<()> {
     if sudo_setup {
         return output(&detect::generate_sudoers_snippet(ctx.provider_ctx.platform));
     }
-    let result = doctor_report(ctx, details || fix).await?;
+    let (result, duplicates) = doctor_report(ctx, details || fix).await?;
     output(&detect::format_doctor_report(&result, details || fix))?;
     if !fix {
         return Ok(());
@@ -640,24 +647,21 @@ async fn doctor(ctx: &EngineContext, details: bool, fix: bool, sudo_setup: bool)
         ))?;
     }
     let mut copies = BTreeSet::new();
-    let inventory = collect_inventory(ctx).await?;
-    for duplicate in inventory.shadows.iter().chain(&inventory.duplicates) {
+    for duplicate in result.shadows.iter().chain(&duplicates) {
         let path = &duplicate.shadowed_path;
         if path.as_os_str().is_empty() || path == &duplicate.winner_path || !copies.insert(path) {
             continue;
         }
-        let owner = &duplicate.shadowed_owner;
         output(&format!(
-            "To keep the active copy of {}, remove the other copy at {} using {}.\n",
-            safe(&duplicate.command), safe(&path.display().to_string()),
-            if owner == "unmanaged" { "its original installer".into() } else { safe(owner) },
+            "Check which copy of {} your shell uses before changing {} ({}).\n",
+            safe(&duplicate.command), safe(&path.display().to_string()), safe(&duplicate.shadowed_owner),
         ))?;
     }
     Ok(())
 }
 
 async fn attention_text(ctx: &EngineContext) -> Result<(String, usize)> {
-    let result = doctor_report(ctx, false).await?;
+    let (result, _) = doctor_report(ctx, false).await?;
     let mut text = detect::format_doctor_report(&result, false);
     let unfinished = history::resume_targets(&ctx.paths)?;
     if !unfinished.is_empty() {
@@ -680,7 +684,7 @@ async fn attention(ctx: &EngineContext) -> Result<()> {
 }
 
 async fn coverage(ctx: &EngineContext, all: bool, new_only: bool) -> Result<()> {
-    let diff = engine::coverage_diff(ctx, false).await?;
+    let (diff, _, inventory) = engine::coverage_with_inventory(ctx, false).await?;
     let mut text = String::new();
     if diff.first {
         text.push_str("No saved inventory from an update run.\n");
@@ -697,7 +701,6 @@ async fn coverage(ctx: &EngineContext, all: bool, new_only: bool) -> Result<()> 
         }
     }
     if !new_only {
-        let inventory = collect_inventory(ctx).await?;
         let managed = inventory.items.iter().filter(|item| item.managed).count();
         let _ = writeln!(text, "Managed: {managed}\nDetected only: {}", inventory.items.len() - managed);
         for item in inventory.items.iter().filter(|item| all || !item.managed) {
@@ -1142,7 +1145,7 @@ async fn readonly_events(ctx: &EngineContext, flags: &Flags, command: &Command) 
     let outcome = async {
         match command {
             Command::Doctor { details, .. } => {
-                let result = doctor_report(ctx, *details).await?;
+                let (result, _) = doctor_report(ctx, *details).await?;
                 let warnings = result.warnings.len() + result.shadows.len() + result.missing_tools.len();
                 Ok((detect::format_doctor_report(&result, *details), 0, warnings))
             }

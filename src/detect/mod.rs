@@ -37,8 +37,12 @@ pub struct PathShadow {
     pub command: String,
     pub winner_path: PathBuf,
     pub winner_owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winner_version: Option<String>,
     pub shadowed_path: PathBuf,
     pub shadowed_owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadowed_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,7 +115,7 @@ async fn collect(
     let app_sources = sources.clone();
     let commands = tokio::task::spawn_blocking(move || scan::executables(&command_sources));
     let apps = tokio::task::spawn_blocking(move || scan::desktop_apps(&app_sources));
-    let (commands, apps, (packages, warnings)) = tokio::join!(
+    let (commands, apps, (packages, npm_copies, warnings)) = tokio::join!(
         commands, apps, scan::packages(&provider_ctx, registry),
     );
     if let Some(error) = provider_ctx.memo.get::<String>(WINGET_LAUNCH_ERROR_KEY).await {
@@ -123,7 +127,7 @@ async fn collect(
     let merge_catalog = catalog.clone();
     let platform = ctx.platform;
     let (items, shadows, duplicates) = tokio::task::spawn_blocking(move || {
-        owners::merge(&merge_catalog, platform, &merge_sources, &packages, commands, apps)
+        owners::merge(&merge_catalog, platform, &merge_sources, &packages, &npm_copies, commands, apps)
     }).await.map_err(|err| AiupError::Other(format!("Could not resolve inventory ownership: {err}")))?;
     let inventory = Inventory { platform, generated_at: unix_secs(), items, shadows, duplicates };
 
@@ -160,6 +164,15 @@ pub async fn run_doctor(
     registry: &ProviderRegistry,
     details: bool,
 ) -> Result<DoctorReport> {
+    Ok(run_doctor_with_duplicates(ctx, catalog, registry, details).await?.0)
+}
+
+pub(crate) async fn run_doctor_with_duplicates(
+    ctx: &ProviderContext,
+    catalog: &Catalog,
+    registry: &ProviderRegistry,
+    details: bool,
+) -> Result<(DoctorReport, Vec<PathShadow>)> {
     let (inventory, mut warnings) = collect(ctx, catalog, registry, ctx.refresh).await?;
     let mut missing_tools = Vec::new();
     let expected_manager = match ctx.platform {
@@ -180,7 +193,24 @@ pub async fn run_doctor(
         missing_tools.push("sudo".to_owned());
     }
     if !inventory.duplicates.is_empty() {
-        warnings.push(format!("Found {} additional catalog installations in other channels.", inventory.duplicates.len()));
+        let count = inventory.duplicates.len();
+        let is_npm_pair = |dup: &PathShadow| {
+            matches!(dup.winner_owner.as_str(), "npm" | "managed npm" | "outside npm")
+                && matches!(dup.shadowed_owner.as_str(), "npm" | "managed npm" | "outside npm")
+        };
+        let npm_pairs = inventory.duplicates.iter().filter(|dup| is_npm_pair(dup)).count();
+        let summary = if npm_pairs == count {
+            if count == 1 {
+                "Found 1 duplicate npm catalog installation.".to_owned()
+            } else {
+                format!("Found {count} duplicate npm catalog installations.")
+            }
+        } else if npm_pairs > 0 {
+            format!("Found {count} additional catalog installations in other channels or npm prefixes.")
+        } else {
+            format!("Found {count} additional catalog installations in other channels.")
+        };
+        warnings.push(summary);
         if details {
             warnings.extend(inventory.duplicates.iter().map(describe_duplicate));
         }
@@ -191,10 +221,10 @@ pub async fn run_doctor(
     {
         warnings.push(format!("{} is outside PATH.", display_path(&ctx.paths.local_bin)));
     }
-    Ok(DoctorReport {
+    Ok((DoctorReport {
         warnings, shadows: inventory.shadows, missing_tools,
         sudoers_snippet: generate_sudoers_snippet(ctx.platform),
-    })
+    }, inventory.duplicates))
 }
 
 pub fn generate_sudoers_snippet(platform: PlatformKind) -> String {
@@ -314,14 +344,26 @@ pub fn format_duplicates_report(inv: &Inventory) -> String {
 
 fn describe_shadow(shadow: &PathShadow) -> String {
     format!("{}: {} ({}) shadows {} ({})", plain(&shadow.command),
-        display_path(&shadow.winner_path), plain(&shadow.winner_owner),
-        display_path(&shadow.shadowed_path), plain(&shadow.shadowed_owner))
+        display_path(&shadow.winner_path),
+        owner_with_version(&shadow.winner_owner, shadow.winner_version.as_deref()),
+        display_path(&shadow.shadowed_path),
+        owner_with_version(&shadow.shadowed_owner, shadow.shadowed_version.as_deref()))
 }
 
 fn describe_duplicate(duplicate: &PathShadow) -> String {
     format!("{}: {} ({}) and {} ({})", plain(&duplicate.command),
-        plain(&duplicate.winner_owner), display_path(&duplicate.winner_path),
-        plain(&duplicate.shadowed_owner), display_path(&duplicate.shadowed_path))
+        owner_with_version(&duplicate.winner_owner, duplicate.winner_version.as_deref()),
+        display_path(&duplicate.winner_path),
+        owner_with_version(&duplicate.shadowed_owner, duplicate.shadowed_version.as_deref()),
+        display_path(&duplicate.shadowed_path))
+}
+
+fn owner_with_version(owner: &str, version: Option<&str>) -> String {
+    let owner = plain(owner);
+    match version.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(ver) => format!("{owner} {}", plain(ver)),
+        None => owner,
+    }
 }
 
 fn display_path(path: &Path) -> String {

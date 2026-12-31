@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026.12.31-01
+
+- On macOS and Linux, aiup links verified npm commands into your local bin directory without replacing existing files. It cleans up its own links when a command goes away. On Windows, it appends the npm directory to your user PATH. Restart your terminal. An older copy can still come first.
+- aiup now tries to turn off Vercel CLI and Kiro CLI telemetry and Homebrew analytics on [supported channels](docs/privacy.md#telemetry-in-other-tools). It also applies the Cua Driver opt-out when you switch channels.
+- `aiup history --latest [TOOL]` shows the newest matching run. History now flags failed and interrupted runs that could look complete.
+- After an SSH disconnect, fleet requests the latest history on v1 hosts and falls back to full history when the host doesn't support `--latest`. `aiup fleet status` labels the host's latest history separately when it can't reattach.
+- `aiup coverage` and `aiup doctor --fix` reuse inventory within each command. Duplicate reports include separate copies installed through npm.
+- For tools that need npm install scripts, aiup asks npm 11.19 and newer in the 11 series to stop if its preflight finds an unapproved script. npm 12 blocks unapproved scripts when they would run. The notice that aiup's list took precedence over `.npmrc` no longer marks an otherwise successful install with a warning.
+
 ## 2026.12.22-01
 
 - New: `deskdive`, DeskDive from lymvista/DeskDive, under Agent helpers. It is an open-source desktop-control agent for any model, with a terminal console and an MCP server for coding agents. It drives your real mouse and keyboard and pauses when you move the mouse or press a key, so it is not a background tool. aiup runs DeskDive's official installer on macOS, Linux and Windows, which checks the release archive against its SHA256SUMS and changes no PATH, startup item or agent config. aiup does not run `deskdive connect`, which adds DeskDive to an agent's MCP config. DeskDive sends no usage telemetry, so there is nothing to switch off. aiup reads the newest version from DeskDive's GitHub releases.

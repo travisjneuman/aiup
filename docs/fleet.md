@@ -81,7 +81,9 @@ Pass `--plain` (or run without a terminal) for line-by-line prefixed output inst
 
 Fleet streams line-delimited JSON (NDJSON) events (`--events-jsonl`). Each detached remote run has a persistent ID (`--run-id`). If SSH drops, fleet waits between reconnect attempts and calls `aiup attach RUN_ID --from-seq N --wait` to resume the stream. On Windows, aiup warns if the worker could not detach from the SSH job. In that case, disconnecting may stop the worker. Fleet schedules Tailscale updates last to reduce interruptions.
 
-`aiup fleet status` reports on the last update run. Read-only commands and dry runs save separate logs. `aiup fleet tail HOST` shows the last lines of the newest log for that host.
+For a v1 update, fleet asks the host for `aiup history --latest` after a disconnect. If the host rejects the option or the old macOS CLI treats it as a tool name, fleet uses `aiup history` for the rest of that host's reconnect attempts. A timeout or SSH error leaves the option enabled. Fleet checks the log timestamp and follows the same log ID on later attempts. A v1 match is approximate because the remote command has no fleet run ID.
+
+`aiup fleet status` reports on the last update run. If fleet can't attach, it labels the host's latest history separately from the saved fleet result. The latest log can belong to a different update. Read-only commands and dry runs save separate logs. `aiup fleet tail HOST` shows the last lines of the newest log for that host.
 
 ## Output safety and fleet logs
 

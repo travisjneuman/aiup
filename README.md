@@ -77,7 +77,7 @@ Open a new terminal on Windows to pick up the PATH change. Run `aiup list` to op
 | `aiup notify` | Check, then show a desktop notification when updates are ready ([schedule it yourself](docs/notify.md)) |
 | `aiup fleet` | Run updates across your fleet and follow each computer in a live dashboard |
 | `aiup explain remotion` | Show detection, manager, location, and next action |
-| `aiup history` | Recent update results; optionally filter by tool |
+| `aiup history --latest [TOOL]` | Show the newest saved run, or the newest run that included a tool |
 | `aiup logs remotion` | Read just that tool's output from its latest saved run, in a pager |
 | `aiup only grok` | 📦 Install or update one tool |
 | `aiup remove grok` | 🗑️ Remove one managed tool through its owning package manager |
@@ -95,7 +95,7 @@ After a plain update run, when `cleanup` is set to `auto` (the default), aiup pr
 Supply-chain checks during a run:
 
 - **npm provenance.** If the installed version of an npm tool was published with a provenance record and the new version has none, aiup asks before installing in a terminal. Without a terminal it leaves the tool alone and defers it. `AIUP_NPM_PROVENANCE_CHECK=0` turns this off.
-- **npm install scripts.** npm installs pass `--ignore-scripts` by default and allow scripts only for packages that explicitly need them.
+- **npm install scripts.** aiup passes `--ignore-scripts` by default. For tools that need scripts, it names the packages allowed to run them. npm 11.19 and later 11.x releases use a strict preflight that can stop the install. [npm 12](https://github.com/npm/cli/releases/tag/v12.0.0) blocks unlisted scripts at execution. Older npm versions defer these tools. Approval applies to package names across versions.
 - **Homebrew attestations.** When the GitHub CLI (`gh`) is installed and signed in, aiup enables Homebrew bottle attestation verification (`HOMEBREW_VERIFY_ATTESTATIONS=1`). Without `gh` or a sign-in it stays off, so Homebrew never installs `gh` on its own. `AIUP_BREW_ATTESTATIONS=0` turns it off.
 
 Each update run ends with a table showing `Tool`, `Channel`, `Result`, `Before`, `After`, and `Note`. Quiet unchanged rows covered by the system pass are hidden by default; warnings, changes, skips, and failures stay visible. A tool whose version went down shows as `downgraded`. Use `aiup --show-unchanged` for the full table; saved history always retains every result. The table respects `NO_COLOR`, `--plain`, and redirected output.
@@ -147,13 +147,15 @@ Normal runs do not fetch self-updates automatically. Run `aiup self-update --che
 
 `aiup fleet` runs on this computer and on the remote hosts in your fleet list over SSH. Its live dashboard shows progress, phase, and a per-host log drawer. Use `--only` or `--exclude` to filter hosts, or `--plain` for line-by-line output. `aiup fleet status` shows the latest saved state, and `aiup fleet tail HOST` shows the end of that computer's saved log.
 
-Fleet streams line-delimited JSON (NDJSON) events. Remote runs are detached so they can continue if SSH drops, and fleet reconnects and resumes the stream from where it left off. Tailscale updates run last so connections stay up for the rest of the work. See the [fleet guide](docs/fleet.md).
+If SSH drops, fleet tries to reattach to the remote run and resume its event stream. On v1 hosts it looks for a recent history entry instead. If `aiup fleet status` shows separate latest history, check the log ID before relying on it. Another update may have run since. Tailscale updates run last so connections stay up for the rest of the work. See the [fleet guide](docs/fleet.md).
 
 ### Install channels
 
 Each tool defaults to the official channel that gets new releases first (or the preferred platform manager). Where a tool has more than one official package, the others are alternates. `aiup channel` lists those tools, `aiup channel TOOL` shows each channel's package and latest version, and `aiup channel TOOL CHANNEL` (or `default`) picks one. The next `aiup only TOOL` installs from that channel.
 
 One setting covers every tool without an explicit pick: `aiup channel --policy newest|keep|system|CHANNEL`. `newest` is the default. `keep` updates each tool from wherever it is installed now. `system` prefers the platform system manager, and a specific manager name (such as `brew`, `winget`, `apt`, or `npm`) prefers that channel where available. A per-tool pick made with `aiup channel TOOL CHANNEL` always wins over the policy, and `aiup channel TOOL default` hands the tool back to it. `aiup channel --policy` on its own shows the current setting.
+
+For npm tools, aiup links verified commands into `~/.local/bin` by default on macOS and Linux. On Windows it appends its npm directory to your user PATH. Open a new terminal. If an older copy still runs, see [npm command setup and recovery](docs/install.md#npm-command-setup-and-recovery).
 
 When another channel has a newer release than the one a tool uses, `aiup check` and `aiup plan` include a hint naming the channel and version. Nothing switches until you run `aiup channel`.
 
@@ -187,7 +189,7 @@ On macOS, `aiup list` shows installed Homebrew casks (`homebrew/casks`) and form
 <td>
 
 ### 🔒 Inventory stays local
-PATH, app bundles, and package inventory are never uploaded. Package updates and release checks still use the network. [Privacy →](docs/privacy.md)
+aiup never uploads PATH, app bundles, or package inventory. Package updates and release checks still use the network. aiup also tries to turn off telemetry for supported installs of Vercel CLI, Kiro CLI, Homebrew, and Cua Driver. [Privacy →](docs/privacy.md)
 
 </td>
 </tr>

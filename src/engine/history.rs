@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
-use crate::error::Result;
+use crate::error::{EXIT_INTERRUPTED, Result};
 use crate::model::ToolResult;
 use crate::paths::Paths;
 use crate::redact::sanitize_and_redact;
@@ -100,6 +100,7 @@ struct SavedRow {
 struct SavedReport {
     duration: u64,
     interrupted: bool,
+    exit_code: i32,
     mode: String,
     status: String,
     freed_bytes: u64,
@@ -222,8 +223,13 @@ fn tool_matches(saved: &str, filter: &str) -> bool {
 }
 
 pub fn list_history(paths: &Paths, tool_filter: Option<&str>) -> Result<String> {
+    render_history(paths, tool_filter, false)
+}
+
+pub(crate) fn render_history(paths: &Paths, tool_filter: Option<&str>, latest: bool) -> Result<String> {
     let mut text = String::new();
     for entry in log_entries(paths)? {
+        if latest && !text.is_empty() { break; }
         let Some(report) = load_report(&entry.log) else {
             if tool_filter.is_none() { let _ = writeln!(text, "{}  Legacy log", log_name(&entry.log)); }
             continue;
@@ -237,8 +243,13 @@ pub fn list_history(paths: &Paths, tool_filter: Option<&str>) -> Result<String> 
             .collect::<Vec<_>>().join(", ");
         let status = if active_log(&entry.log) {
             "running"
-        } else if report.interrupted || report.status == "running" {
+        } else if report.interrupted || report.exit_code == EXIT_INTERRUPTED
+            || matches!(report.status.as_str(), "running" | "interrupted" | "aborted" | "pending")
+            || report.tools.iter().any(|row| row.result.result == "pending")
+        {
             "interrupted"
+        } else if report.exit_code != 0 || matches!(report.status.as_str(), "failed" | "cancelled") {
+            "failed"
         } else {
             "complete"
         };

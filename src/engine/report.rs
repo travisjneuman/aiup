@@ -69,9 +69,17 @@ pub fn is_quiet_unchanged(row: &ToolResult) -> bool {
 }
 
 pub fn has_real_warning(output: &str) -> bool {
+    step_has_warning(output, false)
+}
+
+pub(super) fn step_has_warning(output: &str, npm_script_policy: bool) -> bool {
     let output = crate::redact::sanitize_terminal_text(output);
     output.lines().any(|line| {
         let line = line.trim().to_ascii_lowercase();
+        // npm is confirming that the command-line policy took precedence.
+        if npm_script_policy && line == "npm warn install-scripts .npmrc allow-scripts setting is being ignored because --allow-scripts was passed on the command line" {
+            return false;
+        }
         if line.starts_with("npm warn deprecated") || line.starts_with("npm warning deprecated")
             || line.contains("npm notice") || line.contains("no warnings")
         {

@@ -5,7 +5,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::env;
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 use crate::catalog::Catalog;
 use crate::model::{PackageRecord, PlatformKind};
 use crate::paths::{home_dir, write_private_atomic};
+use crate::providers::lang_js::{NpmPackageCopy, npm_modules, npm_package_copies, npm_roots};
 use crate::providers::{ProviderContext, ProviderRegistry};
 use crate::timeutil::unix_secs;
 
@@ -31,7 +32,9 @@ pub(super) struct Sources {
     path: Option<std::ffi::OsString>,
     pub(super) path_dirs: Vec<PathBuf>,
     extra_dirs: Vec<PathBuf>,
+    pub(super) npm_prefix: PathBuf,
     pub(super) npm_bin: PathBuf,
+    pub(super) managed_npm_modules: PathBuf,
     npm_roots: Vec<PathBuf>,
     pub(super) pnpm_home: Option<PathBuf>,
     pub(super) bun_home: Option<PathBuf>,
@@ -51,8 +54,10 @@ impl Sources {
             .flat_map(env::split_paths)
             .filter(|dir| !dir.as_os_str().is_empty())
             .collect();
+        let npm_prefix = ctx.paths.npm_prefix.clone();
         let npm_bin = ctx.paths.npm_bin();
-        let npm_roots = discover_npm_roots(ctx, home.as_deref());
+        let npm_roots = npm_roots(ctx);
+        let managed_npm_modules = npm_modules(&npm_prefix, ctx.platform);
         let pnpm_home = default_pnpm_home(ctx.platform, home.as_deref());
         let bun_home = env_abs_path("BUN_INSTALL")
             .or_else(|| home.as_ref().map(|path| path.join(".bun")));
@@ -127,7 +132,9 @@ impl Sources {
             path,
             path_dirs,
             extra_dirs,
+            npm_prefix,
             npm_bin,
+            managed_npm_modules,
             npm_roots,
             pnpm_home,
             bun_home,
@@ -155,7 +162,7 @@ impl Sources {
     pub(super) fn fingerprint(&self, catalog: &Catalog, registry: &ProviderRegistry) -> u64 {
         let mut state = DefaultHasher::new();
         // Increment this when changing the cache's merge or on-disk format.
-        2_u8.hash(&mut state);
+        3_u8.hash(&mut state);
         crate::AIUP_VERSION.hash(&mut state);
         self.platform.hash(&mut state);
         self.path.hash(&mut state);
@@ -389,20 +396,42 @@ impl Sources {
             hash_path_meta(&source, &mut seen, &mut state);
         }
 
-        // Scoped npm directories (@scope) change mtime on scoped package installs/updates.
+        // Track package manifests and @scope dirs so in-place npm updates refresh the cache.
         for root in &self.npm_roots {
             if let Ok(entries) = fs::read_dir(root) {
-                let mut scopes: Vec<PathBuf> = entries
+                let mut children: Vec<(String, PathBuf, bool)> = entries
                     .flatten()
-                    .filter(|entry| {
-                        entry.file_name().to_str().is_some_and(|name| name.starts_with('@'))
-                            && entry.file_type().is_ok_and(|ft| ft.is_dir())
+                    .filter_map(|entry| {
+                        let name = entry.file_name().into_string().ok()?;
+                        if name.starts_with('.') {
+                            return None;
+                        }
+                        let path = entry.path();
+                        let is_scope = name.starts_with('@')
+                            && entry.file_type().is_ok_and(|ft| ft.is_dir());
+                        Some((name, path, is_scope))
                     })
-                    .map(|entry| entry.path())
                     .collect();
-                scopes.sort();
-                for scope in scopes {
-                    hash_path_meta(&scope, &mut seen, &mut state);
+                children.sort_by(|a, b| a.0.cmp(&b.0));
+                for (_, child, is_scope) in children {
+                    if is_scope {
+                        hash_path_meta(&child, &mut seen, &mut state);
+                        if let Ok(scoped) = fs::read_dir(&child) {
+                            let mut manifests: Vec<PathBuf> = scoped
+                                .flatten()
+                                .filter(|entry| {
+                                    entry.file_name().to_str().is_some_and(|n| !n.starts_with('.'))
+                                })
+                                .map(|entry| entry.path().join("package.json"))
+                                .collect();
+                            manifests.sort();
+                            for manifest in manifests {
+                                hash_path_meta(&manifest, &mut seen, &mut state);
+                            }
+                        }
+                    } else {
+                        hash_path_meta(&child.join("package.json"), &mut seen, &mut state);
+                    }
                 }
             }
         }
@@ -445,84 +474,6 @@ fn env_path(key: &str) -> Option<PathBuf> {
 
 fn env_abs_path(key: &str) -> Option<PathBuf> {
     env_path(key).filter(|path| path.is_absolute())
-}
-
-fn npm_modules_dir(prefix: &Path, platform: PlatformKind) -> PathBuf {
-    if platform == PlatformKind::Windows {
-        prefix.join("node_modules")
-    } else {
-        prefix.join("lib/node_modules")
-    }
-}
-
-fn npmrc_prefix(path: &Path, home: &Path) -> Option<PathBuf> {
-    if !fs::metadata(path).ok()?.is_file() {
-        return None;
-    }
-    let file = File::open(path).ok()?;
-    BufReader::new(file.take(1024 * 1024))
-        .lines()
-        .map_while(std::result::Result::ok)
-        .filter_map(|line| {
-            let (key, value) = line.split_once('=')?;
-            if !key.trim().eq_ignore_ascii_case("prefix") {
-                return None;
-            }
-            let value = value.trim().trim_matches(['\'', '"']);
-            for marker in ["${HOME}/", "${USERPROFILE}/", "~/", "~\\"] {
-                if let Some(relative) = value.strip_prefix(marker) {
-                    return Some(home.join(relative));
-                }
-            }
-            let prefix = PathBuf::from(value);
-            prefix.is_absolute().then_some(prefix)
-        })
-        .last()
-}
-
-fn discover_npm_roots(ctx: &ProviderContext, home: Option<&Path>) -> Vec<PathBuf> {
-    let mut roots = vec![npm_modules_dir(&ctx.paths.npm_prefix, ctx.platform)];
-    let npm = crate::platform::which("npm");
-    let node_prefix = npm.as_ref().and_then(|path| {
-        path.parent().and_then(|bin| {
-            if ctx.platform == PlatformKind::Windows {
-                Some(bin)
-            } else {
-                bin.parent()
-            }
-        })
-    });
-    let configured = env_abs_path("npm_config_prefix")
-        .or_else(|| env_abs_path("NPM_CONFIG_PREFIX"))
-        .or_else(|| {
-            let home = home?;
-            let user_config = env_abs_path("npm_config_userconfig")
-                .or_else(|| env_abs_path("NPM_CONFIG_USERCONFIG"))
-                .unwrap_or_else(|| home.join(".npmrc"));
-            npmrc_prefix(&user_config, home).or_else(|| {
-                let global_config = env_abs_path("npm_config_globalconfig")
-                    .or_else(|| env_abs_path("NPM_CONFIG_GLOBALCONFIG"))
-                    .or_else(|| node_prefix.map(|p| p.join("etc/npmrc")))?;
-                npmrc_prefix(&global_config, home)
-            })
-        });
-    if let Some(prefix) = configured {
-        roots.push(npm_modules_dir(&prefix, ctx.platform));
-    } else if ctx.platform == PlatformKind::Windows {
-        if let Some(roaming) = env_abs_path("APPDATA")
-            .or_else(|| home.map(|p| p.join("AppData/Roaming")))
-        {
-            roots.push(npm_modules_dir(&roaming.join("npm"), ctx.platform));
-        }
-    } else if let Some(prefix) = node_prefix {
-        roots.push(npm_modules_dir(prefix, ctx.platform));
-        if prefix == Path::new("/usr") {
-            roots.push(PathBuf::from("/usr/local/lib/node_modules"));
-        }
-    }
-    let mut seen = HashSet::new();
-    roots.retain(|root| seen.insert(super::owners::path_key(root)));
-    roots
 }
 
 fn default_pnpm_home(platform: PlatformKind, home: Option<&Path>) -> Option<PathBuf> {
@@ -712,7 +663,7 @@ pub(super) fn save_cache(ctx: &ProviderContext, fingerprint: u64, inventory: &In
 pub(super) async fn packages(
     ctx: &ProviderContext,
     registry: &ProviderRegistry,
-) -> (Vec<PackageRecord>, Vec<String>) {
+) -> (Vec<PackageRecord>, Vec<NpmPackageCopy>, Vec<String>) {
     let mut tasks = JoinSet::new();
     for provider in registry.all() {
         let provider = provider.clone();
@@ -747,12 +698,17 @@ pub(super) async fn packages(
             Err(_) => warnings.push("A provider inventory task did not finish.".to_owned()),
         }
     }
+    let npm_copies = if registry.get("npm").is_some() {
+        npm_package_copies(ctx).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     records.sort_by(|a, b| {
         (&a.manager, &a.name, &a.path, &a.version, &a.commands)
             .cmp(&(&b.manager, &b.name, &b.path, &b.version, &b.commands))
     });
     warnings.sort();
-    (records, warnings)
+    (records, npm_copies, warnings)
 }
 
 pub(super) struct Executable {

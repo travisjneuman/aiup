@@ -159,7 +159,12 @@ pub(crate) enum Command {
     /// Show tools with more than one installed copy.
     Duplicates,
     /// List saved runs.
-    History { tool: Option<String> },
+    History {
+        tool: Option<String>,
+        /// Show only the newest matching run.
+        #[arg(long)]
+        latest: bool,
+    },
     /// Read saved run output.
     Logs { tool: Option<String> },
     /// Explain how aiup manages a tool.

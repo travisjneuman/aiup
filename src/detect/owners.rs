@@ -8,6 +8,7 @@ use crate::catalog::Catalog;
 use crate::engine::channels::entry_targets;
 use crate::model::{CatalogEntry, PackageRecord, PlatformKind};
 use crate::providers::OWNER_ORDER;
+use crate::providers::lang_js::{NpmPackageCopy, npm_package_in};
 
 use super::scan::{Commands, DesktopApp, Executable, Sources};
 use super::{InventoryItem, PathShadow};
@@ -30,6 +31,175 @@ pub(super) fn path_key(path: &Path) -> PathBuf {
     }
     #[cfg(not(windows))]
     path.to_path_buf()
+}
+
+fn canonical_key(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    path_key(&resolved)
+}
+
+fn non_empty_version(version: &str) -> Option<String> {
+    let trimmed = version.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum NpmCopyKind {
+    Managed,
+    Outside(PathBuf),
+}
+
+fn npm_modules_for_record(record: &PackageRecord) -> Option<&Path> {
+    let parent = record.path.as_deref()?.parent()?;
+    if record.name.starts_with('@') { parent.parent() } else { Some(parent) }
+}
+
+fn npm_package_from_resolved(resolved: &Path) -> Option<(&Path, String)> {
+    let root = resolved.ancestors()
+        .filter(|p| p.file_name().is_some_and(|n| n == "node_modules")).last()?;
+    let mut parts = resolved.strip_prefix(root).ok()?.iter();
+    let first = parts.next()?.to_str()?;
+    let name = if first.starts_with('@') {
+        format!("{first}/{}", parts.next()?.to_str()?)
+    } else {
+        first.to_owned()
+    };
+    Some((root, name))
+}
+
+fn same_copy_owner(
+    owner_a: &str,
+    scope_a: Option<&NpmCopyKind>,
+    owner_b: &str,
+    scope_b: Option<&NpmCopyKind>,
+) -> bool {
+    if !same_owner(owner_a, owner_b) {
+        return false;
+    }
+    if owner_a == "npm" && owner_b == "npm" {
+        match (scope_a, scope_b) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+    } else {
+        true
+    }
+}
+
+fn display_copy_owner(owner: &str, scope: Option<&NpmCopyKind>, distinguish_managed: bool) -> String {
+    if owner == "npm" {
+        match scope {
+            Some(NpmCopyKind::Outside(_)) => return "outside npm".to_owned(),
+            Some(NpmCopyKind::Managed) if distinguish_managed => return "managed npm".to_owned(),
+            _ => {}
+        }
+    }
+    owner.to_owned()
+}
+
+struct NpmIndex<'a> {
+    managed_prefix: PathBuf,
+    managed_modules: PathBuf,
+    by_package_dir: HashMap<PathBuf, &'a NpmPackageCopy>,
+    windows_shims: HashMap<(PathBuf, String), &'a NpmPackageCopy>,
+}
+
+impl<'a> NpmIndex<'a> {
+    fn new(npm_copies: &'a [NpmPackageCopy], sources: &Sources, platform: PlatformKind) -> Self {
+        let mut index = Self {
+            managed_prefix: path_key(&sources.npm_prefix),
+            managed_modules: canonical_key(&sources.managed_npm_modules),
+            by_package_dir: HashMap::new(),
+            windows_shims: HashMap::new(),
+        };
+        for copy in npm_copies {
+            let Some(path) = copy.record.path.as_deref().filter(|p| p.is_absolute()) else {
+                continue;
+            };
+            index.by_package_dir.entry(canonical_key(path)).or_insert(copy);
+            if platform == PlatformKind::Windows {
+                let Some(dir) = npm_modules_for_record(&copy.record).and_then(Path::parent) else {
+                    continue;
+                };
+                for command in &copy.record.commands {
+                    let key = (path_key(dir), command_key(command));
+                    index.windows_shims.entry(key).and_modify(|old| {
+                        if (!copy.managed, &copy.record.name) < (!old.managed, &old.record.name) {
+                            *old = copy;
+                        }
+                    }).or_insert(copy);
+                }
+            }
+        }
+        index
+    }
+
+    fn scope_for_modules(&self, root: &Path) -> NpmCopyKind {
+        let root = path_key(root);
+        let parent = root.parent().unwrap_or(&root);
+        let prefix = if parent.file_name().is_some_and(|name| name == "lib") {
+            parent.parent().unwrap_or(parent)
+        } else {
+            parent
+        };
+        if prefix == self.managed_prefix || root == self.managed_modules {
+            NpmCopyKind::Managed
+        } else {
+            NpmCopyKind::Outside(prefix.to_path_buf())
+        }
+    }
+
+    fn scope_for_copy(&self, copy: &NpmPackageCopy) -> NpmCopyKind {
+        if copy.managed { NpmCopyKind::Managed } else { self.scope_for_record(&copy.record) }
+    }
+
+    fn scope_for_record(&self, record: &PackageRecord) -> NpmCopyKind {
+        npm_modules_for_record(record)
+            .map(|root| self.scope_for_modules(root))
+            .unwrap_or(NpmCopyKind::Managed)
+    }
+
+    fn match_executable(&self, copy: &Executable, cmd: &str, platform: PlatformKind) -> Option<&'a NpmPackageCopy> {
+        // The scanner already resolved symlinks. A Unix bin directory alone proves nothing.
+        let resolved = path_key(&copy.resolved);
+        if let Some(found) = resolved.ancestors().find_map(|dir| self.by_package_dir.get(dir)) {
+            return Some(*found);
+        }
+        if platform == PlatformKind::Windows && is_cmd_shim(&resolved) {
+            for path in [&copy.resolved, &copy.path] {
+                let key = (path_key(path.parent()?), cmd.to_owned());
+                if let Some(found) = self.windows_shims.get(&key) {
+                    return Some(*found);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn is_cmd_shim(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cmd"))
+}
+
+fn windows_npm_shim(
+    path: &Path,
+    cmd: &str,
+    entry: Option<&CatalogEntry>,
+) -> Option<PackageRecord> {
+    let root = path.parent()?.join("node_modules");
+    if let Some(entry) = entry {
+        for target in entry_targets(entry, PlatformKind::Windows) {
+            if target.channel == "npm" {
+                if let Some(record) = npm_package_in(&root, &target.spec) {
+                    if record.commands.is_empty() || record.commands.iter().any(|name| command_key(name) == cmd) {
+                        return Some(record);
+                    }
+                }
+            }
+        }
+    }
+    npm_package_in(&root, cmd)
+        .filter(|record| record.commands.iter().any(|name| command_key(name) == cmd))
 }
 
 pub(super) fn command_key(command: &str) -> String {
@@ -244,11 +414,25 @@ impl<'a> PackageClaims<'a> {
     }
 
     fn at_path(&self, path: &Path, exact: bool, command: Option<&str>) -> Option<&'a PackageRecord> {
+        self.at_path_filtered(path, exact, command, false)
+    }
+
+    fn at_path_non_npm(&self, path: &Path, command: Option<&str>) -> Option<&'a PackageRecord> {
+        self.at_path_filtered(path, false, command, true)
+    }
+
+    fn at_path_filtered(
+        &self,
+        path: &Path,
+        exact: bool,
+        command: Option<&str>,
+        skip_npm: bool,
+    ) -> Option<&'a PackageRecord> {
         let key = path_key(path);
         let mut ancestors = key.ancestors();
         let path_records = ancestors.next().and_then(|p| self.by_path.get(p));
         if let Some(records) = path_records {
-            if let Some(record) = best_package(records.iter().copied()) {
+            if let Some(record) = best_package(records.iter().copied().filter(|record| !skip_npm || record.manager != "npm")) {
                 return Some(record);
             }
         }
@@ -258,8 +442,9 @@ impl<'a> PackageClaims<'a> {
         // A shared prefix only identifies a package if the package also declares the command.
         ancestors.filter_map(|p| self.by_path.get(p).map(|records| (p, records))).find_map(|(path, records)| {
             best_package(records.iter().copied().filter(|record| {
-                command.is_some_and(|cmd| record.commands.iter().any(|name| command_key(name) == cmd))
-                    || is_brew_install_path(path, &record.manager)
+                (!skip_npm || record.manager != "npm")
+                    && (command.is_some_and(|cmd| record.commands.iter().any(|name| command_key(name) == cmd))
+                        || is_brew_install_path(path, &record.manager))
             }))
         })
     }
@@ -272,21 +457,6 @@ impl<'a> PackageClaims<'a> {
     fn catalog_command(&self, id: usize, owner: &str) -> Option<&'a PackageRecord> {
         let records = self.by_catalog_owner.get(&id)?.get(owner_family(owner))?;
         best_package(records.iter().copied())
-    }
-
-    fn executable(
-        &self,
-        copy: &Executable,
-        command: &str,
-        catalog_id: Option<usize>,
-        guessed: &'static str,
-    ) -> (&'a str, Option<&'a PackageRecord>) {
-        let package = self.at_path(&copy.path, false, Some(command))
-            .or_else(|| self.at_path(&copy.resolved, false, Some(command)))
-            .or_else(|| self.command(command, guessed))
-            .or_else(|| catalog_id.and_then(|id| self.catalog_command(id, guessed)));
-        let owner = package.map(|record| record.manager.as_str()).unwrap_or(guessed);
-        (owner, package)
     }
 
     fn app(&self, app: &DesktopApp, platform: PlatformKind) -> Option<&'a PackageRecord> {
@@ -370,8 +540,9 @@ impl OwnerPaths<'_> {
         };
         let owner = if path_str.contains("/Caskroom/") {
             "brew-cask"
-        } else if path_str.contains("/Cellar/") || path_str.starts_with("/opt/homebrew/")
-            || path_str.contains("/.linuxbrew/") {
+        } else if path_str.contains("/Cellar/")
+            || ((path_str.starts_with("/opt/homebrew/") || path_str.contains("/.linuxbrew/"))
+                && !path_str.contains("/node_modules/")) {
             "brew"
         } else if path_str.starts_with("/nix/store/") || path_str.contains("/.nix-profile/") {
             "nix"
@@ -410,8 +581,9 @@ impl OwnerPaths<'_> {
             } else {
                 "bun"
             }
-        } else if matches_dir(Some(&self.sources.npm_bin)) || path_str.contains("/node_modules/")
-            || path_str.contains("/appdata/roaming/npm/") {
+        } else if path_str.contains("/node_modules/")
+            || (cfg!(windows) && (matches_dir(Some(&self.sources.npm_bin))
+                || path_str.contains("/appdata/roaming/npm/"))) {
             "npm"
         } else if path_str.contains("/.rustup/") {
             "rustup"
@@ -438,7 +610,7 @@ impl OwnerPaths<'_> {
         let launcher = self.guess(cmd, &executable.path);
         launcher.filter(|owner| matches!(*owner, "snap" | "flatpak"))
             .or_else(|| self.guess(cmd, &executable.resolved))
-            .or(launcher)
+            .or(launcher.filter(|owner| cfg!(windows) || *owner != "npm"))
             .or_else(|| {
                 ["/bin", "/sbin", "/usr/bin", "/usr/sbin"].iter()
                     .any(|dir| executable.path.parent() == Some(Path::new(dir)))
@@ -451,6 +623,8 @@ impl OwnerPaths<'_> {
 struct Candidate {
     item: InventoryItem,
     active: bool,
+    path_index: Option<usize>,
+    npm_scope: Option<NpmCopyKind>,
 }
 
 struct Rows<'a> {
@@ -460,11 +634,18 @@ struct Rows<'a> {
 }
 
 impl Rows<'_> {
-    fn add(&mut self, id: Option<usize>, mut item: InventoryItem, active: bool) {
+    fn add(
+        &mut self,
+        id: Option<usize>,
+        mut item: InventoryItem,
+        active: bool,
+        path_index: Option<usize>,
+        npm_scope: Option<NpmCopyKind>,
+    ) {
         if let Some(id) = id {
             let entry = &self.index.entries[id];
             item.catalog_id = Some(entry.id.clone());
-            self.catalog.entry(id).or_default().push(Candidate { item, active });
+            self.catalog.entry(id).or_default().push(Candidate { item, active, path_index, npm_scope });
         } else {
             self.extras.push(item);
         }
@@ -476,38 +657,81 @@ impl Rows<'_> {
         for (id, mut candidates) in self.catalog {
             let entry = &self.index.entries[id];
             candidates.sort_by(|a, b| {
-                (!a.active, !a.item.managed, owner_rank(&a.item.owner), a.item.version.is_empty(), &a.item.id)
-                    .cmp(&(!b.active, !b.item.managed, owner_rank(&b.item.owner), b.item.version.is_empty(), &b.item.id))
+                let npm_rank = |scope: Option<&NpmCopyKind>| match scope {
+                    Some(NpmCopyKind::Outside(_)) => 1_u8,
+                    _ => 0_u8,
+                };
+                (
+                    !a.active,
+                    a.path_index.unwrap_or(usize::MAX),
+                    !a.item.managed,
+                    owner_rank(&a.item.owner),
+                    npm_rank(a.npm_scope.as_ref()),
+                    a.item.version.is_empty(),
+                    &a.item.id,
+                )
+                    .cmp(&(
+                        !b.active,
+                        b.path_index.unwrap_or(usize::MAX),
+                        !b.item.managed,
+                        owner_rank(&b.item.owner),
+                        npm_rank(b.npm_scope.as_ref()),
+                        b.item.version.is_empty(),
+                        &b.item.id,
+                    ))
             });
-            let mut channels: Vec<InventoryItem> = Vec::new();
+            let mut channels: Vec<Candidate> = Vec::new();
             for candidate in candidates {
-                let item = candidate.item;
-                if let Some(previous) = channels.iter_mut().find(|row| same_owner(&row.owner, &item.owner)) {
-                    if previous.version.is_empty() {
-                        previous.version = item.version;
+                if let Some(previous) = channels.iter_mut().find(|row| {
+                    same_copy_owner(
+                        &row.item.owner,
+                        row.npm_scope.as_ref(),
+                        &candidate.item.owner,
+                        candidate.npm_scope.as_ref(),
+                    )
+                }) {
+                    if previous.item.version.is_empty() {
+                        previous.item.version = candidate.item.version;
                     }
-                    if previous.path.is_none() {
-                        previous.path = item.path;
+                    if previous.item.path.is_none() {
+                        previous.item.path = candidate.item.path;
                     }
-                    previous.managed |= item.managed;
+                    previous.item.managed |= candidate.item.managed;
+                    if previous.npm_scope.is_none() {
+                        previous.npm_scope = candidate.npm_scope;
+                    }
                 } else {
-                    channels.push(item);
+                    channels.push(candidate);
                 }
             }
-            let mut managed = channels.iter().filter(|row| row.owner != UNMANAGED);
+            let has_outside_npm = channels
+                .iter()
+                .any(|row| matches!(row.npm_scope, Some(NpmCopyKind::Outside(_))));
+            let mut managed = channels.iter().filter(|row| row.item.owner != UNMANAGED);
             if let Some(winner) = managed.next() {
                 for alternate in managed {
                     // The public finding type uses empty paths for package-only records.
                     duplicates.push(PathShadow {
                         command: entry.id.clone(),
-                        winner_path: winner.path.clone().unwrap_or_default(),
-                        winner_owner: winner.owner.clone(),
-                        shadowed_path: alternate.path.clone().unwrap_or_default(),
-                        shadowed_owner: alternate.owner.clone(),
+                        winner_path: winner.item.path.clone().unwrap_or_default(),
+                        winner_owner: display_copy_owner(
+                            &winner.item.owner,
+                            winner.npm_scope.as_ref(),
+                            has_outside_npm,
+                        ),
+                        winner_version: non_empty_version(&winner.item.version),
+                        shadowed_path: alternate.item.path.clone().unwrap_or_default(),
+                        shadowed_owner: display_copy_owner(
+                            &alternate.item.owner,
+                            alternate.npm_scope.as_ref(),
+                            has_outside_npm,
+                        ),
+                        shadowed_version: non_empty_version(&alternate.item.version),
                     });
                 }
             }
-            let Some(mut item) = channels.into_iter().next() else { continue; };
+            let Some(first) = channels.into_iter().next() else { continue; };
+            let mut item = first.item;
             item.id.clone_from(&entry.id);
             item.name.clone_from(&entry.label);
             item.kind = "catalog".to_owned();
@@ -522,11 +746,63 @@ impl Rows<'_> {
     }
 }
 
+struct PathCopy {
+    path: PathBuf,
+    resolved: PathBuf,
+    owner: String,
+    version: String,
+    npm_scope: Option<NpmCopyKind>,
+}
+
+fn resolve_executable(
+    copy: &Executable,
+    cmd: &str,
+    command_id: Option<usize>,
+    receipts: &PackageClaims<'_>,
+    npm_index: &NpmIndex<'_>,
+    heuristics: &OwnerPaths<'_>,
+    catalog: &CatalogClaims<'_>,
+    platform: PlatformKind,
+) -> (String, Option<PackageRecord>, Option<NpmCopyKind>) {
+    if let Some(pkg) = receipts
+        .at_path_non_npm(&copy.path, Some(cmd))
+        .or_else(|| receipts.at_path_non_npm(&copy.resolved, Some(cmd)))
+    {
+        return (pkg.manager.clone(), Some(pkg.clone()), None);
+    }
+    if let Some(found) = npm_index.match_executable(copy, cmd, platform) {
+        return ("npm".to_owned(), Some(found.record.clone()), Some(npm_index.scope_for_copy(found)));
+    }
+    let guessed = heuristics.owner(cmd, copy);
+    if guessed == "npm" {
+        if let Some((root, name)) = npm_package_from_resolved(&copy.resolved) {
+            return ("npm".to_owned(), npm_package_in(root, &name), Some(npm_index.scope_for_modules(root)));
+        }
+    }
+    if platform == PlatformKind::Windows && matches!(guessed, "npm" | UNMANAGED) && is_cmd_shim(&copy.resolved) {
+        let entry = command_id.map(|id| &catalog.entries[id]);
+        if let Some(record) = windows_npm_shim(&copy.resolved, cmd, entry) {
+            let scope = npm_index.scope_for_record(&record);
+            return ("npm".to_owned(), Some(record), Some(scope));
+        }
+    }
+    if guessed == "npm" {
+        let scope = copy.resolved.parent().map(|dir| npm_index.scope_for_modules(&dir.join("node_modules")));
+        return ("npm".to_owned(), None, scope);
+    }
+    let pkg = receipts
+        .command(cmd, guessed)
+        .or_else(|| command_id.and_then(|id| receipts.catalog_command(id, guessed)));
+    let owner = pkg.map(|record| record.manager.as_str()).unwrap_or(guessed);
+    (owner.to_owned(), pkg.cloned(), None)
+}
+
 pub(super) fn merge(
     catalog: &Catalog,
     platform: PlatformKind,
     sources: &Sources,
     packages: &[PackageRecord],
+    npm_copies: &[NpmPackageCopy],
     commands: Commands,
     apps: Vec<DesktopApp>,
 ) -> (Vec<InventoryItem>, Vec<PathShadow>, Vec<PathShadow>) {
@@ -535,16 +811,33 @@ pub(super) fn merge(
         index: CatalogClaims::new(catalog, platform), catalog: BTreeMap::new(), extras: Vec::new(),
     };
     let receipts = PackageClaims::new(packages, &rows.index);
+    let npm_index = NpmIndex::new(npm_copies, sources, platform);
     for package in packages {
         let id = rows.index.package(package);
+        let npm_scope = (package.manager == "npm").then(|| npm_index.scope_for_record(package));
         rows.add(id, InventoryItem {
             id: format!("pkg:{}:{}", package.manager, package.name), name: package.name.clone(),
             kind: "package".to_owned(), owner: package.manager.clone(), version: package.version.clone(),
             path: package.path.clone(), commands: package.commands.clone(), managed: true, catalog_id: None,
-        }, false);
+        }, false, None, npm_scope);
+    }
+    for copy in npm_copies {
+        let Some(id) = rows.index.package(&copy.record) else {
+            continue;
+        };
+        let scope = npm_index.scope_for_copy(copy);
+        let scope_tag = match &scope {
+            NpmCopyKind::Managed => "managed".to_owned(),
+            NpmCopyKind::Outside(prefix) => format!("outside:{}", prefix.display()),
+        };
+        rows.add(Some(id), InventoryItem {
+            id: format!("pkg:npm:{}:{scope_tag}", copy.record.name), name: copy.record.name.clone(),
+            kind: "package".to_owned(), owner: copy.record.manager.clone(), version: copy.record.version.clone(),
+            path: copy.record.path.clone(), commands: copy.record.commands.clone(), managed: true, catalog_id: None,
+        }, false, None, Some(scope));
     }
     let mut shadows = Vec::new();
-    let mut active_paths = HashMap::new();
+    let mut active_paths: HashMap<String, (String, Option<PackageRecord>, Option<NpmCopyKind>)> = HashMap::new();
     for (cmd, copies) in commands {
         let on_path_paths: Vec<PathBuf> = copies
             .iter()
@@ -565,6 +858,11 @@ pub(super) fn merge(
         } else {
             Vec::new()
         };
+        let path_order: HashMap<PathBuf, usize> = if !lookup.is_empty() {
+            lookup.iter().enumerate().map(|(idx, path)| (path_key(path), idx)).collect()
+        } else {
+            on_path_paths.iter().enumerate().map(|(idx, path)| (path_key(path), idx)).collect()
+        };
         let winner = lookup
             .first()
             .or_else(|| on_path_paths.first())
@@ -575,42 +873,70 @@ pub(super) fn merge(
         for copy in copies {
             let key = path_key(&copy.path);
             let resolved = path_key(&copy.resolved);
-            let guessed = heuristics.owner(&cmd, &copy);
-            let (owner, package) = receipts.executable(&copy, &cmd, command_id, guessed);
+            let (owner, package, npm_scope) = resolve_executable(
+                &copy, &cmd, command_id, &receipts, &npm_index, &heuristics, &rows.index, platform,
+            );
             let active = winner.as_ref() == Some(&key);
+            let path_index = copy.on_path.then(|| path_order.get(&key).copied()).flatten();
+            let version = package.as_ref().map(|p| p.version.clone()).unwrap_or_default();
             if active {
-                active_paths.insert(cmd.clone(), (owner, package));
+                active_paths.insert(cmd.clone(), (owner.clone(), package.clone(), npm_scope.clone()));
             }
             if !lookup.is_empty() && copy.on_path {
-                path_copies.insert(key, (copy.path.clone(), resolved.clone(), owner));
+                path_copies.insert(key, PathCopy {
+                    path: copy.path.clone(),
+                    resolved: resolved.clone(),
+                    owner: owner.clone(),
+                    version: version.clone(),
+                    npm_scope: npm_scope.clone(),
+                });
             }
-            if !seen.insert((resolved, owner)) && !active {
+            if !seen.insert((resolved, owner.clone(), npm_scope.clone())) && !active {
                 continue;
             }
-            let id = package.and_then(|package| rows.index.package(package)).or(command_id);
+            let id = package.as_ref().and_then(|pkg| rows.index.package(pkg)).or(command_id);
             if id.is_some() || package.is_none() {
                 rows.add(id, InventoryItem {
                     id: format!("detected:command:{cmd}:{}", copy.path.display()), name: cmd.clone(),
-                    kind: "detected".to_owned(), owner: owner.to_owned(),
-                    version: package.map(|p| p.version.clone()).unwrap_or_default(),
+                    kind: "detected".to_owned(), owner: owner.clone(),
+                    version,
                     path: Some(copy.path), commands: vec![cmd.clone()],
                     managed: package.is_some() || (id.is_some() && owner != UNMANAGED), catalog_id: None,
-                }, active);
+                }, active, path_index, npm_scope);
             }
         }
         let Some((first, rest)) = lookup.split_first() else { continue; };
-        let Some((path, resolved, owner)) = path_copies.get(&path_key(first)) else { continue; };
-        let mut seen = HashSet::from([resolved]);
-        for (other_path, other_resolved, other_owner) in rest.iter()
+        let Some(first_copy) = path_copies.get(&path_key(first)) else { continue; };
+        let cmd_has_outside_npm = lookup
+            .iter()
             .filter_map(|path| path_copies.get(&path_key(path)))
-        {
-            if seen.insert(other_resolved) && !same_owner(owner, other_owner) {
+            .any(|copy| matches!(copy.npm_scope, Some(NpmCopyKind::Outside(_))));
+        let mut seen = HashSet::from([&first_copy.resolved]);
+        for other_copy in rest.iter().filter_map(|path| path_copies.get(&path_key(path))) {
+            if seen.insert(&other_copy.resolved)
+                && !same_copy_owner(
+                    &first_copy.owner,
+                    first_copy.npm_scope.as_ref(),
+                    &other_copy.owner,
+                    other_copy.npm_scope.as_ref(),
+                )
+            {
                 shadows.push(PathShadow {
                     command: cmd.clone(),
-                    winner_path: path.clone(),
-                    winner_owner: (*owner).to_owned(),
-                    shadowed_path: other_path.clone(),
-                    shadowed_owner: (*other_owner).to_owned(),
+                    winner_path: first_copy.path.clone(),
+                    winner_owner: display_copy_owner(
+                        &first_copy.owner,
+                        first_copy.npm_scope.as_ref(),
+                        cmd_has_outside_npm,
+                    ),
+                    winner_version: non_empty_version(&first_copy.version),
+                    shadowed_path: other_copy.path.clone(),
+                    shadowed_owner: display_copy_owner(
+                        &other_copy.owner,
+                        other_copy.npm_scope.as_ref(),
+                        cmd_has_outside_npm,
+                    ),
+                    shadowed_version: non_empty_version(&other_copy.version),
                 });
             }
         }
@@ -621,16 +947,19 @@ pub(super) fn merge(
         let command_id = command.as_ref().and_then(|cmd| rows.index.commands.get(cmd)).copied().flatten();
         let launcher = exec.filter(|_| app.owner.is_none()).zip(command.as_deref()).and_then(|(path, cmd)| {
             if !path.is_absolute() {
-                return active_paths.get(cmd).copied();
+                return active_paths.get(cmd).cloned();
             }
             let copy = Executable {
                 path: path.to_path_buf(), resolved: fs::canonicalize(path).ok()?, on_path: false,
             };
-            Some(receipts.executable(&copy, cmd, command_id, heuristics.owner(cmd, &copy)))
+            Some(resolve_executable(
+                &copy, cmd, command_id, &receipts, &npm_index, &heuristics, &rows.index, platform,
+            ))
         });
-        let package = receipts.app(&app, platform).or_else(|| launcher.and_then(|(_, package)| package));
-        let id = package.and_then(|package| rows.index.package(package)).or_else(|| rows.index.app(&app))
-            .or_else(|| launcher.and(command_id));
+        let package = receipts.app(&app, platform).cloned()
+            .or_else(|| launcher.as_ref().and_then(|(_, package, _)| package.clone()));
+        let id = package.as_ref().and_then(|pkg| rows.index.package(pkg)).or_else(|| rows.index.app(&app))
+            .or_else(|| launcher.as_ref().and(command_id));
         if id.is_none() && package.is_some() {
             continue;
         }
@@ -644,17 +973,21 @@ pub(super) fn merge(
                     && path.file_name().and_then(|name| name.to_str())
                         .is_some_and(|name| name.eq_ignore_ascii_case("screenpipe.app"))
             });
-        let owner = package.map(|record| record.manager.as_str()).or(app.owner)
-            .or_else(|| launcher.map(|(owner, _)| owner))
+        let owner = package.as_ref().map(|record| record.manager.as_str()).or(app.owner)
+            .or_else(|| launcher.as_ref().map(|(owner, _, _)| owner.as_str()))
             .or_else(|| is_screenpipe_app.then_some("screenpipe-dmg"))
             .unwrap_or(UNMANAGED);
+        let npm_scope = (owner == "npm").then(|| {
+            package.as_ref().map(|pkg| npm_index.scope_for_record(pkg))
+                .or_else(|| launcher.as_ref().and_then(|(_, _, scope)| scope.clone()))
+        }).flatten();
         rows.add(id, InventoryItem {
             id: format!("detected:app:{}:{}:{}", app.identity,
                 app.path.as_deref().unwrap_or_else(|| Path::new("")).display(), app.version),
             name: app.name, kind: "detected".to_owned(), owner: owner.to_owned(),
             version: app.version, path: app.path, commands: command.into_iter().collect(),
             managed: package.is_some() || (id.is_some() && owner != UNMANAGED), catalog_id: None,
-        }, false);
+        }, false, None, npm_scope);
     }
     let (items, duplicates) = rows.finish();
     (items, shadows, duplicates)

@@ -12,7 +12,7 @@ All of this stays on your computer:
 - Known user binary prefixes used by vendor CLIs (such as `~/.local/bin`, `~/.grok/bin`, `~/.opencode`, and `~/.hermes`)
 - aiup's own local state and cache directories
 
-Inventory data is used only to render `aiup list`, `aiup inventory`, `aiup owners`, `aiup duplicates`, `aiup doctor`, and update plans. It is never uploaded.
+Inventory data is used only to render `aiup list`, `aiup inventory`, `aiup owners`, `aiup duplicates`, `aiup doctor`, `aiup coverage`, and update plans. It is never uploaded.
 
 ## What aiup does not do
 
@@ -20,6 +20,19 @@ Inventory data is used only to render `aiup list`, `aiup inventory`, `aiup owner
 - No user account or cloud profile
 - No upload of local inventory or PATH data
 - No background daemon or scheduled agent installed on your behalf
+
+## Telemetry in other tools
+
+aiup collects no usage analytics. After a managed install, update, or channel switch, it tries to save the following settings for your user account. If aiup warns that it couldn't save a setting, use the command below with the intended copy of the tool.
+
+| Tool | Supported channel | Manual opt-out |
+| --- | --- | --- |
+| [Vercel CLI](https://vercel.com/docs/cli/telemetry) | aiup's npm prefix | Set `VERCEL_TELEMETRY_DISABLED=1` in your environment and run `vercel telemetry disable` |
+| [Kiro CLI](https://kiro.dev/docs/cli/reference/settings/) | Homebrew cask, AUR, Scoop, or official install script | `kiro-cli settings telemetry.enabled false` |
+| [Homebrew](https://docs.brew.sh/Analytics) | Homebrew's own update, official installer, or AUR `brew-git` | `brew analytics off` |
+| Cua Driver | Any managed channel | `cua-driver telemetry disable` |
+
+For Vercel, Kiro, and Homebrew, aiup skips bulk upgrades, system updates, and custom updaters. It can also fail to locate the expected executable, for example with multiple Homebrew installations. A failed opt-out raises a warning even if the package installed. These settings don't cover other tools or guarantee what an installer sends before the setting takes effect.
 
 ## Network requests
 
@@ -45,7 +58,7 @@ All state files stay on your computer. On macOS and Linux, aiup creates its priv
 | --- | --- | --- | --- | --- |
 | config | `~/.local/share/aiup` | `${XDG_CONFIG_HOME:-~/.config}/aiup` | `%LOCALAPPDATA%\aiup\config` | `preferences.json`, `channels.tsv`, `recipes.conf`, `recipes-approved.json`, `fleet-hosts` |
 | data | `~/.local/share/aiup` | `${XDG_DATA_HOME:-~/.local/share}/aiup` | `%LOCALAPPDATA%\aiup\data` | Isolated `npm/` prefix |
-| state | `~/.local/share/aiup` | `${XDG_STATE_HOME:-~/.local/state}/aiup` | `%LOCALAPPDATA%\aiup\state` | `logs/`, `fleet/`, `runs/`, `inventory-seen.json`, `observed-bundles.json`, `notify-last.txt`, `pnpm-store-prune.stamp` |
+| state | `~/.local/share/aiup` | `${XDG_STATE_HOME:-~/.local/state}/aiup` | `%LOCALAPPDATA%\aiup\state` | `logs/`, `fleet/`, `runs/`, `npm-links/` (macOS and Linux), `inventory-seen.json`, `observed-bundles.json`, `notify-last.txt`, `pnpm-store-prune.stamp` |
 | cache | `~/.local/share/aiup/cache` | `${XDG_CACHE_HOME:-~/.cache}/aiup` | `%LOCALAPPDATA%\aiup\cache` | `available-versions.json`, `release-notes.json`, `http-etag/`, macOS `runs/` |
 | runtime | `~/.local/share/aiup/cache/runtime` | `$XDG_RUNTIME_DIR/aiup` (if owned and mode 700, else `<cache>/run`) | `%LOCALAPPDATA%\aiup\cache\run` | Transient runtime locks and session state |
 

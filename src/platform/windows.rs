@@ -496,6 +496,67 @@ pub fn open_url(url: &str) -> Result<()> {
     Err(Error::other(format!("ShellExecuteW failed to open URL (code {code})")).into())
 }
 
+const PATH_LIMIT: usize = 32767;
+
+fn invalid_path() -> Error {
+    Error::new(ErrorKind::InvalidData, "Cannot safely update the user PATH.")
+}
+
+fn decode_path(raw: &RegValue) -> std::io::Result<String> {
+    if !matches!(raw.vtype, RegType::REG_SZ | RegType::REG_EXPAND_SZ)
+        || raw.bytes.len() % 2 != 0 || raw.bytes.len() > PATH_LIMIT * 2
+    {
+        return Err(invalid_path());
+    }
+    let mut units: Vec<_> = raw.bytes.chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    if units.pop() != Some(0) {
+        return Err(invalid_path());
+    }
+    let text = String::from_utf16(&units).map_err(|_| invalid_path())?;
+    if text.contains(['\0', '\r', '\n']) || text.matches('"').count() % 2 != 0 {
+        return Err(invalid_path());
+    }
+    Ok(text)
+}
+
+// Expand only for comparison and length checks. Keep the registry spelling intact.
+fn expand_path(text: &str, expand: bool) -> std::io::Result<String> {
+    let mut output = String::new();
+    let mut rest = text;
+    if expand {
+        while let Some((before, tail)) = rest.split_once('%') {
+            let Some((name, after)) = tail.split_once('%') else { break };
+            output.push_str(before);
+            match std::env::var(name) {
+                Ok(value) => output.push_str(&value),
+                Err(std::env::VarError::NotPresent) => output.push_str(&format!("%{name}%")),
+                Err(_) => return Err(invalid_path()),
+            }
+            if output.len() > PATH_LIMIT * 3 {
+                return Err(invalid_path());
+            }
+            rest = after;
+        }
+    }
+    output.push_str(rest);
+    if output.encode_utf16().count() >= PATH_LIMIT {
+        return Err(invalid_path());
+    }
+    Ok(output)
+}
+
+fn path_entry_key(text: &str) -> PathBuf {
+    // Path equality also handles repeated separators and interior "." components.
+    // Keep the root separator so a drive-relative "C:" stays distinct from "C:\".
+    let normalized = text.trim().replace('/', "\\").to_lowercase();
+    if let Some(unc) = normalized.strip_prefix(r"\\?\unc\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    PathBuf::from(normalized.strip_prefix(r"\\?\").unwrap_or(&normalized))
+}
+
 /// Updates `HKCU\Environment` `Path` via `winreg` and broadcasts
 /// `WM_SETTINGCHANGE` (`"Environment"`) via `SendMessageTimeoutW`.
 pub fn setup_path(dirs: &[PathBuf]) -> Result<Vec<String>> {
@@ -506,60 +567,55 @@ pub fn setup_path(dirs: &[PathBuf]) -> Result<Vec<String>> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let env_key = hkcu.open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)?;
 
-    let (current_raw, was_expand_sz) = match env_key.get_raw_value("Path") {
-        Ok(raw) => {
-            let expand = raw.vtype == RegType::REG_EXPAND_SZ;
-            let text = env_key.get_value::<String, _>("Path")?;
-            (text, expand)
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => (String::new(), false),
-        Err(err) => return Err(err.into()),
+    let read = || match env_key.get_raw_value("Path") {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     };
-
-    let mut entries: Vec<String> = current_raw
-        .split(';')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
+    let original = read()?;
+    let candidates: Vec<_> = dirs.iter().filter_map(|dir| dir.to_str()).map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '\0', ';', '"']))
         .collect();
-
-    let mut seen: HashSet<String> = entries
-        .iter()
-        .map(|e| normalize_win_path_key(e))
+    let expand = match &original {
+        Some(raw) => raw.vtype == RegType::REG_EXPAND_SZ,
+        None => candidates.iter().any(|s| s.contains('%')),
+    };
+    let mut updated = original.as_ref().map(decode_path).transpose()?.unwrap_or_default();
+    let expanded = expand_path(&updated, expand)?;
+    let mut seen: HashSet<_> = std::env::split_paths(&expanded)
+        .map(|path| path_entry_key(&path.to_string_lossy()))
         .collect();
-
-    let mut changed = false;
-    for dir in dirs {
-        let s = dir.to_string_lossy().trim().to_string();
-        if s.is_empty() || s.chars().any(|ch| matches!(ch, '\n' | '\r' | '\0' | ';')) {
-            continue;
+    let initial_len = updated.len();
+    for dir in candidates {
+        let comparison = expand_path(dir, expand)?;
+        if comparison.is_empty() || comparison.contains([';', '"', '\r', '\n']) {
+            return Err(invalid_path().into());
         }
-        let key = normalize_win_path_key(&s);
-        if seen.insert(key) {
-            entries.push(s);
-            changed = true;
+        if seen.insert(path_entry_key(&comparison)) {
+            if !updated.is_empty() && !updated.ends_with(';') {
+                updated.push(';');
+            }
+            updated.push_str(dir);
+            if updated.encode_utf16().count() >= PATH_LIMIT {
+                return Err(invalid_path().into());
+            }
         }
     }
-
-    if !changed {
+    if updated.len() == initial_len {
         return Ok(Vec::new());
     }
-
-    let updated_value = entries.join(";");
-    if was_expand_sz || updated_value.contains('%') {
-        let mut bytes: Vec<u8> = Vec::with_capacity((updated_value.len() + 1) * 2);
-        for unit in updated_value.encode_utf16() {
-            bytes.extend_from_slice(&unit.to_le_bytes());
-        }
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        let reg_val = RegValue {
-            bytes,
-            vtype: RegType::REG_EXPAND_SZ,
-        };
-        env_key.set_raw_value("Path", &reg_val)?;
-    } else {
-        env_key.set_value("Path", &updated_value)?;
+    expand_path(&updated, expand)?;
+    let value = RegValue {
+        bytes: updated.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect(),
+        vtype: if expand { RegType::REG_EXPAND_SZ } else { RegType::REG_SZ },
+    };
+    // A different writer may have changed the value while we prepared the append.
+    match (original, read()?) {
+        (None, None) => {}
+        (Some(old), Some(now)) if old.vtype == now.vtype && old.bytes == now.bytes => {}
+        _ => return Err(Error::other("The user PATH changed during setup.").into()),
     }
+    env_key.set_raw_value("Path", &value)?;
 
     let param = to_wide_nul("Environment");
     let mut result: usize = 0;
