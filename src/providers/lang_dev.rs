@@ -459,7 +459,7 @@ async fn gem_registry_latest(ctx: &ProviderContext, name: &str) -> Result<Arc<Op
     }).await
 }
 
-async fn pypi_latest_memo(ctx: &ProviderContext, name: &str) -> Result<Option<String>> {
+pub(super) async fn pypi_latest_memo(ctx: &ProviderContext, name: &str) -> Result<Option<String>> {
     let key = format!("pypi:latest:{}", normalize_python(name));
     Ok(ctx.memo.get_or_try_init(&key, || async { ctx.net.pypi_latest(name).await })
         .await?
@@ -488,7 +488,16 @@ impl Provider for PackageProvider {
         Box::pin(async move {
             if matches!(self, Self::Uv) && self.package_name(target) == "uv" {
                 let Some(path) = self.program() else { return Ok(None) };
-                let version = probe_command_version(&path.to_string_lossy(), &["--version"], 10).await.unwrap_or_default();
+                let version = ctx
+                    .memo
+                    .get_or_try_init("provider:uv:self_version", || async {
+                        Ok(probe_command_version(&path.to_string_lossy(), &["--version"], 10)
+                            .await
+                            .unwrap_or_default())
+                    })
+                    .await?
+                    .as_ref()
+                    .clone();
                 return Ok(Some(Installed { version, path: Some(path), channel: self.name().into(), ..Installed::default() }));
             }
             let packages = self.packages(ctx).await?;
@@ -809,28 +818,38 @@ fn scan_go_binary(path: &Path, allow_missing_header: bool) -> GoScan {
         {
             return Some(GoScan::NotGo);
         }
-        let mut offset = 0u64;
         let mut buffer = vec![0; 64 * 1024];
+        buffer[..4].copy_from_slice(&header);
+        let mut carry = 4usize;
+        let mut file_pos = 4u64;
+        let mut cursor_dirty = false;
         let mut legacy = false;
         let mut go_header = false;
         let mut packed = false;
         let mut stripped_go = false;
         let mut framed = None;
         let scan_end = metadata.len().min(GO_SCAN_LIMIT);
-        while offset < scan_end {
-            let len = (scan_end - offset).min(buffer.len() as u64) as usize;
-            file.seek(SeekFrom::Start(offset)).ok()?;
-            file.read_exact(&mut buffer[..len]).ok()?;
+        while file_pos < scan_end {
+            if cursor_dirty {
+                file.seek(SeekFrom::Start(file_pos)).ok()?;
+                cursor_dirty = false;
+            }
+            let to_read = (scan_end - file_pos).min((buffer.len() - carry) as u64) as usize;
+            file.read_exact(&mut buffer[carry..carry + to_read]).ok()?;
+            let block_start = file_pos - carry as u64;
+            let len = carry + to_read;
+            file_pos += to_read as u64;
             let block = &buffer[..len];
-            if offset == 0 {
+            if block_start == 0 {
                 packed = block.windows(4).any(|window| window == b"UPX!");
             }
             if allow_missing_header && !stripped_go {
                 stripped_go = block.windows(11).any(|window| window == b"Go build ID");
             }
             for (index, byte) in block.iter().enumerate().filter(|(_, byte)| **byte == 0xff || **byte == GO_MODULE_START[0]) {
-                let at = offset + index as u64;
+                let at = block_start + index as u64;
                 if *byte == 0xff && block[index..].starts_with(GO_MAGIC) {
+                    cursor_dirty = true;
                     file.seek(SeekFrom::Start(at)).ok()?;
                     let mut header = [0; 32];
                     if file.read_exact(&mut header).is_err() { continue }
@@ -854,6 +873,7 @@ fn scan_go_binary(path: &Path, allow_missing_header: bool) -> GoScan {
                         }
                     }
                 } else if block[index..].starts_with(GO_MODULE_START) {
+                    cursor_dirty = true;
                     file.seek(SeekFrom::Start(at)).ok()?;
                     let mut body = Vec::new();
                     file.by_ref().take(GO_INFO_LIMIT).read_to_end(&mut body).ok()?;
@@ -866,8 +886,10 @@ fn scan_go_binary(path: &Path, allow_missing_header: bool) -> GoScan {
                 }
             }
             // Keep enough overlap for markers that straddle two reads.
-            if offset + len as u64 == scan_end { break }
-            offset += (len - GO_MODULE_START.len() + 1) as u64;
+            if file_pos >= scan_end { break }
+            let overlap = (GO_MODULE_START.len() - 1).min(len);
+            buffer.copy_within(len - overlap..len, 0);
+            carry = overlap;
         }
         if let Some(binary) = framed {
             return Some(GoScan::Found(binary));
@@ -895,7 +917,7 @@ async fn go_read_binary(path: &Path, targeted: bool) -> Option<GoBinary> {
 async fn go_binaries(ctx: &ProviderContext) -> Result<Arc<Vec<GoBinary>>> {
     ctx.memo.get_or_try_init("provider:go:binaries", || async {
         let Some(root) = go_bin(&go_config(ctx.platform)) else { return Ok(Vec::new()) };
-        let mut binaries = Vec::new();
+        let mut paths = Vec::new();
         for entry in fs::read_dir(root).into_iter().flatten().flatten() {
             let path = entry.path();
             #[cfg(unix)]
@@ -910,10 +932,26 @@ async fn go_binaries(ctx: &ProviderContext) -> Result<Arc<Vec<GoBinary>>> {
             {
                 continue;
             }
-            if let Some(binary) = go_read_binary(&path, false).await {
+            paths.push(path);
+        }
+        let permits = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut tasks = tokio::task::JoinSet::new();
+        for path in paths {
+            let permits = Arc::clone(&permits);
+            tasks.spawn(async move {
+                let Ok(_permit) = permits.acquire_owned().await else {
+                    return None;
+                };
+                go_read_binary(&path, false).await
+            });
+        }
+        let mut binaries = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok(Some(binary)) = joined {
                 binaries.push(binary);
             }
         }
+        binaries.sort_unstable_by(|a, b| a.package.cmp(&b.package).then_with(|| a.path.cmp(&b.path)));
         Ok(binaries)
     }).await
 }
@@ -976,6 +1014,16 @@ impl GoProvider {
     }
 }
 
+async fn go_proxy_latest_memo(ctx: &ProviderContext, module: &str) -> Result<Option<String>> {
+    let key = format!("go:proxy_latest:{module}");
+    Ok(ctx
+        .memo
+        .get_or_try_init(&key, || async { ctx.net.go_proxy_latest(module).await })
+        .await?
+        .as_ref()
+        .clone())
+}
+
 impl Provider for GoProvider {
     fn name(&self) -> &'static str { "go" }
 
@@ -992,14 +1040,14 @@ impl Provider for GoProvider {
             if !go_public_request_allowed(ctx) { return Ok(None) }
             if let Some(binary) = go_target_binary(ctx, target).await? {
                 if binary.published() && valid_go_package(&binary.module) {
-                    return Ok(checked_latest(ctx.net.go_proxy_latest(&binary.module).await?, "Go module proxy"));
+                    return Ok(checked_latest(go_proxy_latest_memo(ctx, &binary.module).await?, "Go module proxy"));
                 }
                 return Ok(None);
             }
             let mut package = go_package(spec(target));
             for _ in 0..4 {
                 if !valid_go_package(package) || !package.contains('/') { break }
-                if let Some(version) = ctx.net.go_proxy_latest(package).await? {
+                if let Some(version) = go_proxy_latest_memo(ctx, package).await? {
                     return Ok(checked_latest(Some(version), "Go module proxy"));
                 }
                 let Some((parent, _)) = package.rsplit_once('/') else { break };
@@ -1310,36 +1358,51 @@ async fn editor_supports_update(ctx: &ProviderContext, program: &Path) -> bool {
 
 async fn editors(ctx: &ProviderContext) -> Result<Arc<Vec<Editor>>> {
     ctx.memo.get_or_try_init("provider:vscode-ext:editors", || async {
-        let mut found = Vec::new();
-        for &(label, command, data_name) in EDITORS {
-            let program = platform::which(command);
-            let mut editor = Editor {
-                label,
-                program,
-                disabled: editor_settings(ctx, data_name).is_some_and(|settings| extensions_disabled(&settings)),
-                supported: false,
-                extensions: Vec::new(),
-            };
-            if let Some(program) = editor.program.as_deref() {
-                if !editor.disabled {
-                    editor.supported = editor_supports_update(ctx, program).await;
+        let mut tasks = tokio::task::JoinSet::new();
+        for (index, &(label, command, data_name)) in EDITORS.iter().enumerate() {
+            let ctx = ctx.clone();
+            tasks.spawn(async move {
+                let program = platform::which(command);
+                let disabled = editor_settings(&ctx, data_name)
+                    .is_some_and(|settings| extensions_disabled(&settings));
+                let mut supported = false;
+                let mut extensions = Vec::new();
+                if let Some(program_path) = program.as_deref() {
+                    let (is_supported, listed) = tokio::join!(
+                        async {
+                            if disabled {
+                                false
+                            } else {
+                                editor_supports_update(&ctx, program_path).await
+                            }
+                        },
+                        read_cli(program_path, &["--list-extensions", "--show-versions"], READ_TIMEOUT),
+                    );
+                    supported = is_supported;
+                    if let Some(text) = listed {
+                        extensions = text.lines().filter_map(|line| {
+                            let (name, version) = line.trim().rsplit_once('@')?;
+                            if !name.contains('.') || !plain_name(name) || version.is_empty() {
+                                return None;
+                            }
+                            let mut record = package_record("vscode-ext", name, version);
+                            record.path = Some(program_path.to_path_buf());
+                            record.description = label.to_owned();
+                            Some(record)
+                        }).collect();
+                    }
                 }
-                if let Some(text) = read_cli(program, &["--list-extensions", "--show-versions"], READ_TIMEOUT).await {
-                    editor.extensions = text.lines().filter_map(|line| {
-                        let (name, version) = line.trim().rsplit_once('@')?;
-                        if !name.contains('.') || !plain_name(name) || version.is_empty() {
-                            return None;
-                        }
-                        let mut record = package_record("vscode-ext", name, version);
-                        record.path = Some(program.to_path_buf());
-                        record.description = label.to_owned();
-                        Some(record)
-                    }).collect();
-                }
-            }
-            found.push(editor);
+                (index, Editor { label, program, disabled, supported, extensions })
+            });
         }
-        Ok(found)
+        let mut indexed = Vec::with_capacity(EDITORS.len());
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok(item) = joined {
+                indexed.push(item);
+            }
+        }
+        indexed.sort_unstable_by_key(|(index, _)| *index);
+        Ok(indexed.into_iter().map(|(_, editor)| editor).collect())
     }).await
 }
 

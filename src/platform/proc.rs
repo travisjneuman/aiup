@@ -142,6 +142,7 @@ pub struct RunOptions {
     pub interactive: bool,
     pub detach_tty: bool,
     pub detect_prompts: bool,
+    pub capture_combined: bool,
 }
 
 impl Default for RunOptions {
@@ -155,6 +156,7 @@ impl Default for RunOptions {
             interactive: false,
             detach_tty: false,
             detect_prompts: true,
+            capture_combined: true,
         }
     }
 }
@@ -190,6 +192,7 @@ pub async fn run_read(
         interactive: false,
         detach_tty: true,
         detect_prompts: false,
+        capture_combined: false,
     };
     run_command(program, &owned_args, &opts, None).await
 }
@@ -314,8 +317,8 @@ pub async fn run_command(
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 
-    let mut out_buf = [0u8; 4096];
-    let mut err_buf = [0u8; 4096];
+    let mut out_buf = [0u8; 16384];
+    let mut err_buf = [0u8; 16384];
     let mut out_pending = Vec::new();
     let mut err_pending = Vec::new();
 
@@ -374,9 +377,13 @@ pub async fn run_command(
                     }
                     Ok(n) => {
                         let chunk = &out_buf[..n];
-                        last_activity = tokio::time::Instant::now();
+                        if idle_duration.is_some() && is_meaningful_activity(chunk) {
+                            last_activity = tokio::time::Instant::now();
+                        }
                         append_capped(&mut stdout_acc, chunk, opts.max_bytes);
-                        append_capped(&mut combined_acc, chunk, opts.max_bytes);
+                        if opts.capture_combined {
+                            append_capped(&mut combined_acc, chunk, opts.max_bytes);
+                        }
                         process_stream_chunk(
                             chunk,
                             false,
@@ -399,9 +406,13 @@ pub async fn run_command(
                     }
                     Ok(n) => {
                         let chunk = &err_buf[..n];
-                        last_activity = tokio::time::Instant::now();
+                        if idle_duration.is_some() && is_meaningful_activity(chunk) {
+                            last_activity = tokio::time::Instant::now();
+                        }
                         append_capped(&mut stderr_acc, chunk, opts.max_bytes);
-                        append_capped(&mut combined_acc, chunk, opts.max_bytes);
+                        if opts.capture_combined {
+                            append_capped(&mut combined_acc, chunk, opts.max_bytes);
+                        }
                         process_stream_chunk(
                             chunk,
                             true,
@@ -677,7 +688,7 @@ fn process_stream_chunk(
             *deadline = grace_deadline;
         }
 
-        if !pending.is_empty() {
+        if !pending.is_empty() && pending.len() <= MAX_PARTIAL_PROMPT_BYTES {
             let partial = String::from_utf8_lossy(pending);
             // If carriage-return redraws are present, check the active segment.
             let active = partial.rsplit('\r').next().unwrap_or(&partial);
@@ -708,6 +719,53 @@ fn flush_pending_line(
         cb(&line, is_stderr);
     }
     pending.clear();
+}
+
+/// Returns `false` when `chunk` contains only spinner/progress-bar redraw noise
+/// (CR, whitespace, backspace, ASCII spinner glyphs, Braille spinners, block progress
+/// characters, and ANSI escape sequences without a newline), so an in-place spinning
+/// bar cannot defeat `idle_timeout_secs` while a child installer is hung.
+fn is_meaningful_activity(chunk: &[u8]) -> bool {
+    if chunk.is_empty() {
+        return false;
+    }
+    if chunk.contains(&b'\n') {
+        return true;
+    }
+    let text = String::from_utf8_lossy(chunk);
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            match chars.next() {
+                Some('[') => {
+                    for part in chars.by_ref() {
+                        if ('@'..='~').contains(&part) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    let mut esc = false;
+                    for part in chars.by_ref() {
+                        if part == '\u{7}' || (esc && part == '\\') {
+                            break;
+                        }
+                        esc = part == '\u{1b}';
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let is_noise = ch.is_whitespace()
+            || matches!(ch, '\u{0008}' | '\u{FEFF}' | '-' | '\\' | '|' | '/')
+            || ('\u{2800}'..='\u{28FF}').contains(&ch)
+            || ('\u{2580}'..='\u{259F}').contains(&ch);
+        if !is_noise {
+            return true;
+        }
+    }
+    false
 }
 
 fn match_hard_prompt_line(raw: &str) -> Option<String> {

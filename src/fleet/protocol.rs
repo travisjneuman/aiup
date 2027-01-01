@@ -17,6 +17,7 @@ use crate::{platform, redact, timeutil};
 pub const FLEET_EVENTS_SCHEMA: &str = "aiup-events-v2";
 pub(super) const MAX_LINE: usize = 8 * 1024;
 const ATTACH_POLL: Duration = Duration::from_millis(150);
+const ATTACH_META_POLL: Duration = Duration::from_secs(1);
 const ATTACH_KEEPALIVE: Duration = Duration::from_secs(15);
 const DETACHED_WORKER: &str = "AIUP_FLEET_DETACHED_WORKER";
 const DETACHED_NO_BREAKAWAY: &str = "AIUP_FLEET_DETACHED_NO_BREAKAWAY";
@@ -610,9 +611,9 @@ struct Replay {
 }
 
 impl Replay {
-    fn read_available(
+    fn read_available_raw(
         &mut self, reader: &mut BufReader<File>, run_id: &str,
-        mut on_event: impl FnMut(FleetEvent) -> Result<bool>,
+        mut on_event: impl FnMut(FleetEvent, &[u8]) -> Result<bool>,
     ) -> Result<bool> {
         if self.terminal.is_some() {
             return Ok(true);
@@ -633,6 +634,7 @@ impl Replay {
             if newline.is_none() {
                 continue;
             }
+            let mut keep_reading = true;
             if !self.overlong {
                 if let Ok(event) = serde_json::from_slice::<FleetEvent>(&self.pending) {
                     if event.is_valid_for(run_id) && event.seq > self.seen_seq {
@@ -640,18 +642,26 @@ impl Replay {
                         if event.is_terminal() {
                             self.terminal = Some(event.terminal_code());
                         }
-                        if !on_event(event)? {
-                            return Ok(false);
-                        }
+                        keep_reading = on_event(event, &self.pending)?;
                     }
                 }
             }
             self.pending.clear();
             self.overlong = false;
+            if !keep_reading {
+                return Ok(false);
+            }
             if self.terminal.is_some() {
                 return Ok(true);
             }
         }
+    }
+
+    fn read_available(
+        &mut self, reader: &mut BufReader<File>, run_id: &str,
+        mut on_event: impl FnMut(FleetEvent) -> Result<bool>,
+    ) -> Result<bool> {
+        self.read_available_raw(reader, run_id, |event, _| on_event(event))
     }
 }
 
@@ -702,22 +712,13 @@ pub async fn attach_run(paths: &Paths, run_id: &str, from_seq: u64, wait: bool) 
     let (_, meta_path) = run_paths(paths, run_id)?;
     let mut last_meta = read_meta_retry(&meta_path, run_id).await?;
     let mut last_stdout = tokio::time::Instant::now();
+    let mut last_meta_check: Option<tokio::time::Instant> = None;
     let mut meta_err_streak = 0u8;
     loop {
-        match read_meta(&meta_path, run_id) {
-            Ok(meta) => {
-                last_meta = meta;
-                meta_err_streak = 0;
-            }
-            Err(err) if is_transient_meta_err(&err) && meta_err_streak < 10 => {
-                meta_err_streak += 1;
-            }
-            Err(err) => return Err(err),
-        }
-        if !stream.read_available(|event| {
+        if !stream.read_available_raw(|event, raw| {
             if event.seq > from_seq {
                 last_stdout = tokio::time::Instant::now();
-                Ok(write_stdout(&event.encode_line()?)?)
+                Ok(write_stdout(raw)?)
             } else {
                 Ok(true)
             }
@@ -731,30 +732,45 @@ pub async fn attach_run(paths: &Paths, run_id: &str, from_seq: u64, wait: bool) 
                 return Ok(final_meta.exit_code.unwrap_or(exit_code));
             }
         }
-        let alive = worker_alive(paths, run_id, &last_meta);
-        if !alive {
-            // Drain once more after observing !alive so a just-written terminal line is not missed.
-            if !stream.read_available(|event| {
-                if event.seq > from_seq {
-                    last_stdout = tokio::time::Instant::now();
-                    Ok(write_stdout(&event.encode_line()?)?)
-                } else {
-                    Ok(true)
+        let should_check_meta = !wait
+            || last_meta_check.is_none_or(|checked| checked.elapsed() >= ATTACH_META_POLL);
+        if should_check_meta {
+            last_meta_check = Some(tokio::time::Instant::now());
+            match read_meta(&meta_path, run_id) {
+                Ok(meta) => {
+                    last_meta = meta;
+                    meta_err_streak = 0;
                 }
-            })? {
-                return Ok(0);
+                Err(err) if is_transient_meta_err(&err) && meta_err_streak < 10 => {
+                    meta_err_streak += 1;
+                }
+                Err(err) => return Err(err),
             }
-            if let Some(exit_code) = stream.replay.terminal {
-                let final_meta = read_meta(&meta_path, run_id).unwrap_or_else(|_| last_meta.clone());
-                return Ok(final_meta.exit_code.unwrap_or(exit_code));
+            let alive = worker_alive(paths, run_id, &last_meta);
+            if !alive {
+                // Drain once more after observing !alive so a just-written terminal line is not missed.
+                if !stream.read_available_raw(|event, raw| {
+                    if event.seq > from_seq {
+                        last_stdout = tokio::time::Instant::now();
+                        Ok(write_stdout(raw)?)
+                    } else {
+                        Ok(true)
+                    }
+                })? {
+                    return Ok(0);
+                }
+                if let Some(exit_code) = stream.replay.terminal {
+                    let final_meta = read_meta(&meta_path, run_id).unwrap_or_else(|_| last_meta.clone());
+                    return Ok(final_meta.exit_code.unwrap_or(exit_code));
+                }
+                let mut aborted = FleetEvent::new("run_aborted");
+                aborted.run_id = run_id.to_owned();
+                aborted.seq = stream.replay.seen_seq.max(from_seq).saturating_add(1);
+                aborted.message = Some("run ended without a summary".to_owned());
+                aborted.exit_code = Some(1);
+                let _ = write_stdout(&aborted.encode_line()?)?;
+                return Ok(1);
             }
-            let mut aborted = FleetEvent::new("run_aborted");
-            aborted.run_id = run_id.to_owned();
-            aborted.seq = stream.replay.seen_seq.max(from_seq).saturating_add(1);
-            aborted.message = Some("run ended without a summary".to_owned());
-            aborted.exit_code = Some(1);
-            let _ = write_stdout(&aborted.encode_line()?)?;
-            return Ok(1);
         }
         if !wait {
             return Ok(0);
@@ -791,6 +807,12 @@ impl RunStream {
             replay: Replay::default(),
             run_id: run_id.to_owned(),
         })
+    }
+
+    fn read_available_raw(
+        &mut self, on_event: impl FnMut(FleetEvent, &[u8]) -> Result<bool>,
+    ) -> Result<bool> {
+        self.replay.read_available_raw(&mut self.reader, &self.run_id, on_event)
     }
 
     pub(super) fn read_available(

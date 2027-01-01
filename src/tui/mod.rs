@@ -21,7 +21,7 @@ use ratatui::{Frame, Terminal, backend::CrosstermBackend};
 use crate::error::{AiupError, Result};
 use crate::platform::term;
 
-const ACTIVE_POLL: Duration = Duration::from_millis(80);
+const ACTIVE_POLL: Duration = Duration::from_millis(90);
 const IDLE_POLL: Duration = Duration::from_millis(250);
 const ASCII_BORDER: symbols::border::Set = symbols::border::Set {
     top_left: "+",
@@ -199,37 +199,62 @@ fn panel_block<'a>(title: impl Into<Line<'a>>, color: bool, ascii: bool, focused
         .title(title)
 }
 
+fn advance_wrapped_runs(
+    chars: impl Iterator<Item = char>,
+    max_width: usize,
+    rows: &mut usize,
+    row_len: &mut usize,
+) {
+    let mut run_ws: Option<bool> = None;
+    let mut token_len = 0usize;
+
+    let flush = |is_ws: bool, token_len: usize, rows: &mut usize, row_len: &mut usize| {
+        if is_ws && *row_len > 0 && *row_len + token_len > max_width {
+            *rows += 1;
+            *row_len = 0;
+        } else if token_len > max_width {
+            if *row_len > 0 {
+                *rows += 1;
+            }
+            *rows += (token_len - 1) / max_width;
+            *row_len = ((token_len - 1) % max_width) + 1;
+        } else if *row_len + token_len > max_width {
+            *rows += 1;
+            *row_len = token_len;
+        } else {
+            *row_len += token_len;
+        }
+    };
+
+    for ch in chars {
+        let is_ws = ch.is_whitespace();
+        match run_ws {
+            Some(prev_ws) if prev_ws == is_ws => {
+                token_len += 1;
+            }
+            Some(prev_ws) => {
+                flush(prev_ws, token_len, rows, row_len);
+                run_ws = Some(is_ws);
+                token_len = 1;
+            }
+            None => {
+                run_ws = Some(is_ws);
+                token_len = 1;
+            }
+        }
+    }
+    if let Some(prev_ws) = run_ws {
+        flush(prev_ws, token_len, rows, row_len);
+    }
+}
+
 fn wrapped_str_lines(text: &str, max_width: usize) -> usize {
     if max_width == 0 || text.is_empty() {
         return 1;
     }
-    let chars: Vec<char> = text.chars().collect();
     let mut rows = 1usize;
     let mut row_len = 0usize;
-    let mut idx = 0usize;
-    while idx < chars.len() {
-        let is_ws = chars[idx].is_whitespace();
-        let start = idx;
-        while idx < chars.len() && chars[idx].is_whitespace() == is_ws {
-            idx += 1;
-        }
-        let token_len = idx - start;
-        if is_ws && row_len > 0 && row_len + token_len > max_width {
-            rows += 1;
-            row_len = 0;
-        } else if token_len > max_width {
-            if row_len > 0 {
-                rows += 1;
-            }
-            rows += (token_len - 1) / max_width;
-            row_len = ((token_len - 1) % max_width) + 1;
-        } else if row_len + token_len > max_width {
-            rows += 1;
-            row_len = token_len;
-        } else {
-            row_len += token_len;
-        }
-    }
+    advance_wrapped_runs(text.chars(), max_width, &mut rows, &mut row_len);
     rows
 }
 
@@ -241,13 +266,16 @@ fn wrapped_line_count(lines: &[Line<'_>], inner_width: u16) -> usize {
     lines
         .iter()
         .map(|line| {
-            let mut text = String::new();
-            for span in &line.spans {
-                text.push_str(span.content.as_ref());
-            }
-            let by_words = wrapped_str_lines(&text, max_width);
+            let mut rows = 1usize;
+            let mut row_len = 0usize;
+            advance_wrapped_runs(
+                line.spans.iter().flat_map(|span| span.content.chars()),
+                max_width,
+                &mut rows,
+                &mut row_len,
+            );
             let by_display = line.width().div_ceil(max_width).max(1);
-            by_words.max(by_display)
+            rows.max(by_display)
         })
         .sum()
 }

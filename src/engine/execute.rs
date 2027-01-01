@@ -44,6 +44,7 @@ struct Progress {
     winget_results: HashMap<String, WingetResult>,
     verbose: bool,
     any_step_ran: bool,
+    updated_channels: BTreeSet<String>,
 }
 
 impl Progress {
@@ -126,6 +127,7 @@ async fn run_inner(ctx: &EngineContext, req: &RunRequest, jobs: Option<Vec<Plann
         reboot_reasons: BTreeSet::new(), winget_results: HashMap::new(),
         verbose: req.verbose && !req.json,
         any_step_ran: false,
+        updated_channels: BTreeSet::new(),
     }));
     progress_lock(&progress).emit(FleetEvent {
         phase: Some("planning".into()),
@@ -239,7 +241,14 @@ async fn schedule(
         }
     }
     #[cfg(target_os = "macos")]
-    if !*rx.borrow() && !ctx.provider_ctx.dry_run {
+    let involves_brew_cask = jobs.iter().any(|job| {
+        job.action.target.channel == "brew-cask"
+            && (!job.action.steps.is_empty()
+                || job.action.system_covered
+                || !ctx.paths.observed_bundles_file().is_file())
+    });
+    #[cfg(target_os = "macos")]
+    if !*rx.borrow() && !ctx.provider_ctx.dry_run && involves_brew_cask {
         tokio::select! {
             biased;
             _ = stopped(rx) => {}
@@ -329,10 +338,11 @@ async fn schedule(
         }
     }
     if !*rx.borrow() && !ctx.provider_ctx.dry_run && any_step_ran && matches!(report.mode.as_str(), "update" | "full" | "core") {
+        let updated_channels = progress_lock(progress).updated_channels.clone();
         tokio::select! {
             biased;
             _ = stopped(rx) => {}
-            result = super::cleanup::run_cache_cleanup(ctx) => match result {
+            result = super::cleanup::run_cache_cleanup(ctx, &updated_channels) => match result {
                 Ok(bytes) => report.freed_bytes = bytes,
                 Err(err) => report.note = format!("Cache cleanup stopped. {}", sanitize_and_redact(&err.to_string())),
             }
@@ -416,7 +426,7 @@ async fn pending_unrun_system_updates(
         let permits = Arc::clone(&permits);
         tasks.spawn(async move {
             let _permit = permits.acquire().await.ok()?;
-            if !provider.is_available(&provider_ctx).await {
+            if !super::channels::provider_available(&provider_ctx, provider.as_ref()).await {
                 return None;
             }
             let summary = match provider.outdated(&provider_ctx).await {
@@ -908,10 +918,16 @@ async fn perform(
     let mut settled = None;
     let mut verify_note = None;
     let mut failure = None;
+    let mut succeeded_steps = 0usize;
+    let mut partial_failures: Vec<String> = Vec::new();
     for step in &action.steps {
+        if *rx.borrow() {
+            return make_row(job, "cancelled", "Interrupted.");
+        }
         performed = true;
         match run_step(ctx, &action.target, step, progress, options).await {
             Ok(outcome) => {
+                succeeded_steps += 1;
                 warning |= outcome.warning;
                 if outcome.settled.is_some() {
                     settled = outcome.settled;
@@ -922,11 +938,36 @@ async fn perform(
                     break;
                 }
             }
+            Err((status, note)) if step.continue_on_error => {
+                let label = if step.description.trim().is_empty() {
+                    step.program.as_str()
+                } else {
+                    step.description.trim()
+                };
+                let detail = if !label.is_empty() && note.starts_with(label) {
+                    note
+                } else if !label.is_empty() {
+                    format!("{label}: {note}")
+                } else {
+                    note
+                };
+                log_progress_line(
+                    progress,
+                    &action.target.id,
+                    &format!("Step failed ({status}), continuing: {detail}"),
+                    true,
+                );
+                partial_failures.push(detail);
+                warning = true;
+            }
             Err((status, note)) => {
                 failure = Some((status, note));
                 break;
             }
         }
+    }
+    if failure.is_none() && !partial_failures.is_empty() && succeeded_steps == 0 {
+        failure = Some(("failed", format_partial_failures(&partial_failures)));
     }
     if performed {
         ctx.provider_ctx.invalidate_provider(&action.target.channel).await;
@@ -964,6 +1005,15 @@ async fn perform(
     if let Some((status, note)) = settled {
         let mut row = make_row(job, status, note);
         row.warning = warning;
+        if !partial_failures.is_empty() {
+            row.result = "updated".into();
+            row.warning = true;
+            let summary = format_partial_failures(&partial_failures);
+            if !row.note.is_empty() {
+                row.note.push(' ');
+            }
+            row.note.push_str(&sanitize_and_redact(&summary));
+        }
         return row;
     }
     if !action.target.is_bulk {
@@ -977,6 +1027,16 @@ async fn perform(
     if action.target.is_system {
         if action.target.channel == "apt" && action.note == SCOPED_APT_NOTE {
             return finish_scoped_apt(ctx, job, provider.as_ref(), progress, options).await;
+        }
+        if !partial_failures.is_empty() {
+            row.result = "updated".into();
+            row.warning = true;
+            let summary = format_partial_failures(&partial_failures);
+            if !row.note.is_empty() {
+                row.note.push(' ');
+            }
+            row.note.push_str(&sanitize_and_redact(&summary));
+            return row;
         }
         row.result = if !performed {
             "unchanged"
@@ -1017,6 +1077,11 @@ async fn perform(
             row.warning |= row.bulk.as_ref().is_some_and(|bulk| bulk.updated > 0);
             if !row.note.is_empty() { row.note.push(' '); }
             row.note.push_str(&sanitize_and_redact(&note));
+        } else if !partial_failures.is_empty() {
+            row.result = "updated".into();
+            row.warning = true;
+            if !row.note.is_empty() { row.note.push(' '); }
+            row.note.push_str(&sanitize_and_redact(&format_partial_failures(&partial_failures)));
         }
         if let Ok(Some(after)) = installed { row.after = sanitize_and_redact(&after.version); }
         return row;
@@ -1152,6 +1217,12 @@ async fn perform(
         if !row.note.is_empty() { row.note.push(' '); }
         row.note.push_str(&sanitize_and_redact(&note));
     }
+    if !partial_failures.is_empty() {
+        row.result = "updated".into();
+        row.warning = true;
+        if !row.note.is_empty() { row.note.push(' '); }
+        row.note.push_str(&sanitize_and_redact(&format_partial_failures(&partial_failures)));
+    }
     row.warning |= row.result == "downgraded";
     if win_ts_verify {
         let before_log = if row.before.is_empty() { "unknown" } else { row.before.as_str() };
@@ -1228,7 +1299,7 @@ async fn after_system(
     }
     let manager = job.system_manager.as_deref().unwrap_or(&target.channel);
     let system_status = system.get(manager).map(String::as_str);
-    if !matches!(system_status, Some("completed" | "unchanged")) {
+    if !matches!(system_status, Some("completed" | "updated" | "unchanged")) {
         let note = match system_status {
             Some("failed") => format!("Deferred because system:{manager} failed."),
             Some("deferred") => format!("Deferred because system:{manager} was deferred."),
@@ -1362,6 +1433,26 @@ fn summarize_bulk(
     (summary, anomalies)
 }
 
+fn format_partial_failures(failures: &[String]) -> String {
+    const MAX_SHOWN: usize = 3;
+    let shown: Vec<String> = failures
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|entry| truncate_utf8_bytes(&sanitize_and_redact(entry), 160).to_owned())
+        .collect();
+    let count = failures.len();
+    let label = if count == 1 { "1 step failed" } else { "steps failed" };
+    let mut out = if count == 1 {
+        format!("{label}: {}", shown.join("; "))
+    } else {
+        format!("{count} {label}: {}", shown.join("; "))
+    };
+    if count > MAX_SHOWN {
+        out.push_str(&format!(" (+{} more)", count - MAX_SHOWN));
+    }
+    out
+}
+
 async fn finish_scoped_apt(
     ctx: &EngineContext,
     job: &PlannedJob,
@@ -1376,16 +1467,70 @@ async fn finish_scoped_apt(
     let mut names: Vec<_> = outdated.into_keys().collect();
     names.sort_unstable();
     let mut row = make_row(job, "unchanged", &job.action.note);
-    let mut apt_ran = false;
+    let mut eligible = Vec::new();
     for name in names {
         let id = format!("pkg:apt:{name}");
-        if package_id(&id).is_none() { continue; }
+        if package_id(&id).is_none() || name.is_empty() || name.starts_with('-') {
+            continue;
+        }
         let target = Target { id, spec: name, channel: "apt".into(), ..Target::default() };
         if transport(&target)
             || target_policy_reason(&ctx.prefs, &ctx.catalog, ctx.provider_ctx.platform, &target).is_some()
         {
             continue;
         }
+        eligible.push(target);
+    }
+    if eligible.is_empty() {
+        ctx.provider_ctx.invalidate_provider("apt").await;
+        return row;
+    }
+
+    let mut apt_ran = false;
+    if eligible.len() > 1 {
+        let mut args = vec![
+            "install".to_owned(),
+            "--only-upgrade".to_owned(),
+            "-y".to_owned(),
+            "--no-remove".to_owned(),
+            "--".to_owned(),
+        ];
+        args.extend(eligible.iter().map(|target| target.spec.clone()));
+        let mut batch_step = Step {
+            program: "apt-get".to_owned(),
+            args,
+            privilege: Privilege::Sudo,
+            timeout_secs: Some(7200),
+            description: format!("Upgrade {} apt packages", eligible.len()),
+            ..Step::default()
+        };
+        batch_step
+            .env
+            .insert("DEBIAN_FRONTEND".to_owned(), "noninteractive".to_owned());
+        apt_ran = true;
+        match run_step(ctx, &job.action.target, &batch_step, progress, options).await {
+            Ok(outcome) => {
+                row.warning |= outcome.warning;
+                row.result = "completed".into();
+                ctx.provider_ctx.invalidate_provider("apt").await;
+                return row;
+            }
+            Err(("deferred", note)) => {
+                ctx.provider_ctx.invalidate_provider("apt").await;
+                return make_row(job, "deferred", &note);
+            }
+            Err((_, note)) => {
+                log_progress_line(
+                    progress,
+                    &job.action.target.id,
+                    &format!("Batched apt-get upgrade failed ({note}); retrying packages individually."),
+                    true,
+                );
+            }
+        }
+    }
+
+    for target in eligible {
         let action = match provider.update(&ctx.provider_ctx, &target).await {
             Ok(action) if action.result.is_empty() && !action.steps.is_empty() => action,
             Ok(action) => {
@@ -1548,7 +1693,13 @@ async fn run_step(
     if prompt {
         let _ = writeln!(io::stderr().lock(), "Administrator access may be required for {tool}.");
     }
-    progress_lock(progress).any_step_ran = true;
+    {
+        let mut progress = progress_lock(progress);
+        progress.any_step_ran = true;
+        if !target.channel.is_empty() {
+            progress.updated_channels.insert(target.channel.clone());
+        }
+    }
     let detach_tty = !attached && !(run.authenticated && uses_sudo);
     let opts = RunOptions {
         cwd: step.cwd.clone(),
@@ -1558,6 +1709,7 @@ async fn run_step(
         max_bytes: ctx.config.provider_max_bytes,
         interactive: attached, detach_tty,
         detect_prompts: !attached,
+        ..RunOptions::default()
     };
     let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let limit = ctx.config.provider_max_bytes;
@@ -1573,6 +1725,9 @@ async fn run_step(
     let output = output.map_err(|err| ("failed", err.to_string()))?;
     if tool == "system:winget" {
         let mut progress = progress_lock(progress);
+        if !output.timed_out && !output.idle_timed_out && winget_needs_restart(output.exit_code as u32) {
+            progress.reboot_reasons.insert(WINGET_REBOOT_REASON);
+        }
         // Combined output can interleave stderr with stdout in the middle of a line.
         for (id, result) in output.combined.lines().chain(output.stdout.lines()).filter_map(parse_winget_result) {
             if winget_needs_restart(result.code) {
@@ -1616,24 +1771,30 @@ async fn run_step(
         // Claude Code prints this and still exits 0 when DISABLE_UPDATES is set.
         return Err(("deferred", "This copy has updates turned off, so its updater did nothing.".into()));
     }
-    if let Some(exit) = known_exit(target, &step.program, output.exit_code) {
-        let warning = has_real_warning(&output.combined);
-        return Ok(match exit {
-            KnownExit::Settled(result, note, reboot_needed) => {
-                if reboot_needed {
-                    progress_lock(progress).reboot_reasons.insert(note);
+    let allowed_exit = !output.timed_out
+        && !output.idle_timed_out
+        && output.prompt_detected.is_none()
+        && step.allow_exit_codes.contains(&output.exit_code);
+    if !allowed_exit {
+        if let Some(exit) = known_exit(target, &step.program, output.exit_code) {
+            let warning = has_real_warning(&output.combined);
+            return Ok(match exit {
+                KnownExit::Settled(result, note, reboot_needed) => {
+                    if reboot_needed {
+                        progress_lock(progress).reboot_reasons.insert(note);
+                    }
+                    StepOutcome { warning, settled: Some((result, note)), verify_note: None }
                 }
-                StepOutcome { warning, settled: Some((result, note)), verify_note: None }
-            }
-            KnownExit::ContinueVerify(note, reboot_needed) => {
-                if reboot_needed {
-                    progress_lock(progress).reboot_reasons.insert(note);
+                KnownExit::ContinueVerify(note, reboot_needed) => {
+                    if reboot_needed {
+                        progress_lock(progress).reboot_reasons.insert(note);
+                    }
+                    StepOutcome { warning, settled: None, verify_note: Some(note) }
                 }
-                StepOutcome { warning, settled: None, verify_note: Some(note) }
-            }
-        });
+            });
+        }
     }
-    if output.exit_code != 0 {
+    if output.exit_code != 0 && !allowed_exit {
         let detail = output.combined.lines().rev().find(|line| !line.trim().is_empty())
             .map(|line| truncate_utf8_bytes(line.trim(), 300)).unwrap_or("");
         return Err(("failed", format!("{} exited with status {}. {detail}", step.description, output.exit_code)));

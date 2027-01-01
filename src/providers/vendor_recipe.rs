@@ -1,5 +1,6 @@
 //! Official self-updaters, reviewed installer sources, and approved local recipes.
 
+use std::collections::HashSet;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -16,10 +17,10 @@ use super::{
 };
 use super::cua_driver;
 use super::win_system::powershell_env;
-use super::lang_dev::{path_within, uv_bin_dir, uv_tools_root};
+use super::lang_dev::{path_within, pypi_latest_memo, uv_bin_dir, uv_tools_root};
 use super::lang_js::{
-    STEP_TIMEOUT_SECS, checked_latest, env_path, executable_in, pnpm_home, read_json, read_text, spec,
-    step_action,
+    STEP_TIMEOUT_SECS, checked_latest, env_path, executable_in, npm_latest, pnpm_home, read_json,
+    read_text, spec, step_action,
 };
 use crate::catalog::{self, Catalog, recipes::{self, RecipeEntry, RecipeStatus}};
 use crate::engine::prefs::load_preferences;
@@ -196,23 +197,65 @@ fn uv_receipt_re() -> &'static regex_lite::Regex {
     })
 }
 
-fn uv_receipt_owns(path: &Path, platform: PlatformKind) -> bool {
-    let Some(bin) = uv_bin_dir() else { return false };
-    if !path_owned_by(path, &bin) { return false }
-    let Some(root) = uv_tools_root(platform) else { return false };
-    let pattern = uv_receipt_re();
-    fs::read_dir(root).into_iter().flatten().flatten().any(|entry| {
-        let Some(receipt) = read_text(&entry.path().join("uv-receipt.toml"), 256 * 1024) else { return false };
-        pattern.captures_iter(&receipt).any(|capture| {
-            let quoted = &capture[1];
-            let path_text = if quoted.starts_with('\'') {
-                quoted.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).map(str::to_owned)
-            } else {
-                serde_json::from_str::<String>(quoted).ok()
-            };
-            path_text.is_some_and(|text| path_same(path, Path::new(&text)))
+fn normalize_receipt_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let normalized = path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        PathBuf::from(normalized)
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+async fn uv_receipt_paths(ctx: &ProviderContext) -> Result<Arc<HashSet<PathBuf>>> {
+    ctx.memo
+        .get_or_try_init("provider:uv:receipt_paths", || async {
+            let platform = ctx.platform;
+            tokio::task::spawn_blocking(move || {
+                let mut paths = HashSet::new();
+                let Some(root) = uv_tools_root(platform) else {
+                    return paths;
+                };
+                let pattern = uv_receipt_re();
+                for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+                    let Some(receipt) = read_text(&entry.path().join("uv-receipt.toml"), 256 * 1024) else {
+                        continue;
+                    };
+                    for capture in pattern.captures_iter(&receipt) {
+                        let quoted = &capture[1];
+                        let path_text = if quoted.starts_with('\'') {
+                            quoted.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).map(str::to_owned)
+                        } else {
+                            serde_json::from_str::<String>(quoted).ok()
+                        };
+                        if let Some(text) = path_text {
+                            paths.insert(normalize_receipt_path(Path::new(&text)));
+                        }
+                    }
+                }
+                paths
+            })
+            .await
+            .map_err(|err| AiupError::Other(format!("Could not read uv tool receipts: {err}")))
         })
-    })
+        .await
+}
+
+async fn uv_receipt_owns(ctx: &ProviderContext, path: &Path) -> bool {
+    let Some(bin) = uv_bin_dir() else { return false };
+    if !path_owned_by(path, &bin) {
+        return false;
+    }
+    let Ok(paths) = uv_receipt_paths(ctx).await else {
+        return false;
+    };
+    paths.contains(&normalize_receipt_path(path))
 }
 
 fn go_bin_dirs(platform: PlatformKind, home: Option<&Path>) -> Vec<PathBuf> {
@@ -271,6 +314,19 @@ fn go_bin_dirs(platform: PlatformKind, home: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
+async fn go_bin_dirs_cached(ctx: &ProviderContext) -> Arc<Vec<PathBuf>> {
+    ctx.memo
+        .get_or_try_init("go:bin_dirs", || async {
+            let home = Paths::home_dir().ok();
+            Ok(go_bin_dirs(ctx.platform, home.as_deref()))
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let home = Paths::home_dir().ok();
+            Arc::new(go_bin_dirs(ctx.platform, home.as_deref()))
+        })
+}
+
 fn python_venv_script(path: &Path) -> bool {
     let Some(bin) = path.parent() else { return false };
     let Some(root) = bin.parent() else { return false };
@@ -279,7 +335,7 @@ fn python_venv_script(path: &Path) -> bool {
         || (bin_name == "bin" && root.join("pyvenv.cfg").is_file())
 }
 
-fn vendor_copy(ctx: &ProviderContext, path: &Path, allow_uv: bool) -> bool {
+async fn vendor_copy(ctx: &ProviderContext, path: &Path, allow_uv: bool) -> bool {
     if !path.is_file() || python_venv_script(path) {
         return false;
     }
@@ -308,7 +364,7 @@ fn vendor_copy(ctx: &ProviderContext, path: &Path, allow_uv: bool) -> bool {
         Some(ctx.paths.npm_prefix.join("node_modules")),
         Some(ctx.paths.npm_prefix.join("lib/node_modules")),
     ];
-    let go_roots = go_bin_dirs(ctx.platform, home.as_deref());
+    let go_roots = go_bin_dirs_cached(ctx).await;
     let bun_bin = env_path("BUN_INSTALL").map(|root| root.join("bin"));
     for candidate in [path, &resolved] {
         if ctx.platform != PlatformKind::Windows && [
@@ -359,7 +415,7 @@ fn vendor_copy(ctx: &ProviderContext, path: &Path, allow_uv: bool) -> bool {
             }
         }
     }
-    if !allow_uv && uv_receipt_owns(path, ctx.platform) {
+    if !allow_uv && uv_receipt_owns(ctx, path).await {
         return false;
     }
     if let Some(home) = pnpm_home(ctx.platform) {
@@ -449,17 +505,18 @@ async fn linux_package_owned(ctx: &ProviderContext, path: &Path) -> bool {
 
 async fn find_vendor(ctx: &ProviderContext, command: &str, allow_uv: bool) -> Option<PathBuf> {
     if ctx.platform == PlatformKind::Windows && command.eq_ignore_ascii_case("tailscale") {
-        if let Some(path) = program_files_roots().iter()
-            .map(|root| root.join("Tailscale/tailscale.exe")).find(|path| vendor_copy(ctx, path, false))
-        {
-            return Some(path);
+        for root in program_files_roots() {
+            let path = root.join("Tailscale/tailscale.exe");
+            if vendor_copy(ctx, &path, false).await {
+                return Some(path);
+            }
         }
     }
     let dirs = vendor_dirs(ctx, command);
     for path in platform::which_all(command).into_iter()
         .chain(dirs.iter().filter_map(|dir| executable_in(dir, command)))
     {
-        if vendor_copy(ctx, &path, allow_uv) && !linux_package_owned(ctx, &path).await {
+        if vendor_copy(ctx, &path, allow_uv).await && !linux_package_owned(ctx, &path).await {
             return Some(path);
         }
     }
@@ -472,12 +529,13 @@ struct VendorProbe {
     version: String,
 }
 
-fn peer_vendor_channel(channel: &str) -> Option<&'static str> {
-    match channel {
-        "vendor" => Some("script"),
-        "script" => Some("vendor"),
-        _ => None,
-    }
+fn vendor_probe_key(channel: &str, allow_uv: bool, command: &str) -> String {
+    let owner = if matches!(channel, "vendor" | "script") {
+        "vendor"
+    } else {
+        channel
+    };
+    format!("provider:{owner}:installed:{allow_uv}:{command}")
 }
 
 async fn find_vendor_cached(
@@ -486,7 +544,7 @@ async fn find_vendor_cached(
     command: &str,
     allow_uv: bool,
 ) -> Option<PathBuf> {
-    let key = format!("provider:{channel}:installed:{allow_uv}:{command}");
+    let key = vendor_probe_key(channel, allow_uv, command);
     if let Some(cached) = ctx.memo.get::<Option<VendorProbe>>(&key).await {
         return cached.as_ref().as_ref().map(|probe| probe.path.clone());
     }
@@ -499,30 +557,29 @@ async fn probe_vendor_command(
     command: &str,
     allow_uv: bool,
 ) -> Option<VendorProbe> {
-    let key = format!("provider:{channel}:installed:{allow_uv}:{command}");
-    if let Some(cached) = ctx.memo.get::<Option<VendorProbe>>(&key).await {
-        return (*cached).clone();
-    }
-    let probed = match find_vendor(ctx, command, allow_uv).await {
-        Some(path) => {
-            let args: &[&str] = if command == "tailscale" {
-                &["version"]
-            } else {
-                &["--version"]
+    let key = vendor_probe_key(channel, allow_uv, command);
+    ctx.memo
+        .get_or_try_init(&key, || async {
+            let probed = match find_vendor(ctx, command, allow_uv).await {
+                Some(path) => {
+                    let args: &[&str] = if command == "tailscale" {
+                        &["version"]
+                    } else {
+                        &["--version"]
+                    };
+                    let version =
+                        probe_command_version(&path.to_string_lossy(), args, COMMAND_READ_TIMEOUT)
+                            .await
+                            .unwrap_or_default();
+                    Some(VendorProbe { path, version })
+                }
+                None => None,
             };
-            let version = probe_command_version(&path.to_string_lossy(), args, COMMAND_READ_TIMEOUT)
-                .await
-                .unwrap_or_default();
-            Some(VendorProbe { path, version })
-        }
-        None => None,
-    };
-    let stored = ctx.memo.insert(key, probed).await;
-    if let Some(peer) = peer_vendor_channel(channel) {
-        let peer_key = format!("provider:{peer}:installed:{allow_uv}:{command}");
-        ctx.memo.insert(peer_key, (*stored).clone()).await;
-    }
-    (*stored).clone()
+            Ok(probed)
+        })
+        .await
+        .ok()
+        .and_then(|cached| (*cached).clone())
 }
 
 async fn installed_vendor(ctx: &ProviderContext, target: &Target, channel: &str) -> Result<Option<Installed>> {
@@ -692,15 +749,15 @@ async fn release_latest(ctx: &ProviderContext, target: &Target) -> Result<Option
                     .await
                 }
                 cua_driver::ID => Ok(checked_latest(
-                    ctx.net.npm_latest(cua_driver::NPM_PACKAGE).await?,
+                    npm_latest(ctx, cua_driver::NPM_PACKAGE).await?,
                     "npm registry",
                 )),
                 "opencode" => Ok(checked_latest(
-                    ctx.net.npm_latest("@opencode/cli").await?,
+                    npm_latest(ctx, "@opencode/cli").await?,
                     "npm registry",
                 )),
                 "aider" => Ok(checked_latest(
-                    ctx.net.pypi_latest("aider-chat").await?,
+                    pypi_latest_memo(ctx, "aider-chat").await?,
                     "PyPI",
                 )),
                 "tailscale" => tailscale_latest(ctx).await,
@@ -717,15 +774,15 @@ async fn release_latest(ctx: &ProviderContext, target: &Target) -> Result<Option
                         return Ok(None);
                     };
                     let release = ctx.net.github_latest_release(&repo).await?;
-                    Ok(release.map(|release| Latest {
-                        version: release.version,
-                        source: release.url,
-                        release_notes: ctx
-                            .config
-                            .release_notes
-                            .then_some(release.body)
-                            .filter(|text| !text.is_empty()),
-                        checked: true,
+                    Ok(release.map(|release| {
+                        let release_notes = (ctx.config.release_notes && !release.url.is_empty())
+                            .then(|| release.url.clone());
+                        Latest {
+                            version: release.version,
+                            source: release.url,
+                            release_notes,
+                            checked: true,
+                        }
                     }))
                 }
             }
@@ -775,7 +832,7 @@ pub(crate) fn own_updater_step(id: &str, path: &str) -> Option<Step> {
     Some(step)
 }
 
-fn absolute_paths_for_removal(ctx: &ProviderContext, command: &str, path: &Path) -> Vec<PathBuf> {
+async fn absolute_paths_for_removal(ctx: &ProviderContext, command: &str, path: &Path) -> Vec<PathBuf> {
     if command == "brew" {
         return Vec::new();
     }
@@ -797,7 +854,7 @@ fn absolute_paths_for_removal(ctx: &ProviderContext, command: &str, path: &Path)
         for shim in ["pnpm", "pn", "pnpx", "pnx"] {
             for suffix in if ctx.platform == PlatformKind::Windows { &["", ".exe", ".cmd", ".ps1"][..] } else { &[""][..] } {
                 let candidate = parent.join(format!("{shim}{suffix}"));
-                if !paths.contains(&candidate) && (candidate == path || vendor_copy(ctx, &candidate, false)) {
+                if !paths.contains(&candidate) && (candidate == path || vendor_copy(ctx, &candidate, false).await) {
                     paths.push(candidate);
                 }
             }
@@ -837,7 +894,7 @@ async fn remove_vendor(ctx: &ProviderContext, target: &Target, channel: &str) ->
             Some("skipped"),
         ));
     }
-    if allow_uv && !vendor_copy(ctx, &path, false) {
+    if allow_uv && !vendor_copy(ctx, &path, false).await {
         let uv = platform::which("uv").or_else(|| executable_in(&uv_bin_dir()?, "uv"));
         let package = catalog.get(entry_id(target)).and_then(|entry| {
             entry.targets_for(ctx.platform).iter().find(|target| target.channel == "uv")
@@ -854,7 +911,7 @@ async fn remove_vendor(ctx: &ProviderContext, target: &Target, channel: &str) ->
         }
         return Ok(empty_action(target, "remove", "The uv package for this installer could not be identified.", Some("skipped")));
     }
-    let paths = absolute_paths_for_removal(ctx, command, &path);
+    let paths = absolute_paths_for_removal(ctx, command, &path).await;
     if paths.is_empty() {
         return Ok(empty_action(target, "remove", "This command is outside the vendor's user installation folders.", Some("skipped")));
     }
@@ -1228,6 +1285,9 @@ impl Provider for VendorProvider {
                         return Ok(transport_action("Run the Tailscale update from an elevated Windows session."));
                     }
                     return Ok(empty_action(target, "update", "Run this updater from an elevated Windows session.", Some("deferred")));
+                }
+                if command == "brew" && args.first().map(String::as_str) == Some("update") {
+                    ctx.memo.insert("brew:self_update_planned", true).await;
                 }
                 let mut action = step_action(target, "update", self.name(), &path, args);
                 if transport {

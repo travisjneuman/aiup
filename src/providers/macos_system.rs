@@ -233,12 +233,13 @@ async fn resolve_mas_install(
         ctx.memo.invalidate(&path_key).await;
     }
 
-    match mas_rows(ctx, false).await {
+    let (rows_res, bundles_res) = tokio::join!(mas_rows(ctx, false), mas_app_bundles(ctx));
+    let bundles = bundles_res.ok();
+    match rows_res {
         Ok(rows) => {
             let Some(row) = rows.iter().find(|row| row.id == id) else {
                 return Ok(None);
             };
-            let bundles = mas_app_bundles(ctx).await.ok();
             let bundle = bundles.as_deref().and_then(|bundles| {
                 find_mas_app(bundles, &row.name).or_else(|| {
                     if row.name != known_name {
@@ -255,8 +256,8 @@ async fn resolve_mas_install(
             Ok(Some(mas_installed(row.version.clone(), None, "mas list")))
         }
         Err(err) => {
-            if let Ok(bundles) = mas_app_bundles(ctx).await {
-                if let Some((path, version)) = find_mas_app(&bundles, known_name) {
+            if let Some(bundles) = bundles.as_deref() {
+                if let Some((path, version)) = find_mas_app(bundles, known_name) {
                     ctx.memo.insert(path_key, path.clone()).await;
                     return Ok(Some(mas_installed(version, Some(path), "App bundle")));
                 }
@@ -318,10 +319,21 @@ impl Provider for MasProvider {
     fn update<'a>(&'a self, ctx: &'a ProviderContext, target: &'a Target) -> BoxFuture<'a, Result<Action>> {
         Box::pin(async move {
             let id = mas_id(target).ok_or_else(|| AiupError::Usage("Invalid App Store app ID.".into()))?;
+            if ctx.no_sudo && !platform::is_root() {
+                let mut action = empty_action(
+                    target,
+                    "update",
+                    "App Store updates require administrator access.",
+                    Some("deferred"),
+                );
+                action.lane = ExecutionLane::User("mas".into());
+                return Ok(action);
+            }
             let reported_name = mas_rows(ctx, true).await.ok()
                 .and_then(|rows| rows.iter().find(|row| row.id == id).map(|row| row.name.clone()));
             let _ = resolve_mas_install(ctx, id, reported_name.as_deref().unwrap_or(&target.label)).await?;
-            let step = make_step("mas", vec!["upgrade".into(), id.into()], Privilege::None, 1800, "Update App Store app");
+            let mut step = make_step("mas", vec!["upgrade".into(), id.into()], Privilege::HelperSudo, 1800, "Update App Store app");
+            step.needs_tty = ctx.interactive;
             Ok(single_step_action(target, "update", step, ExecutionLane::User("mas".into())))
         })
     }
@@ -332,6 +344,17 @@ impl Provider for MasProvider {
             if rows.is_empty() {
                 return Ok(None);
             }
+            let target = system_target("mas", "App Store updates");
+            if ctx.no_sudo && !platform::is_root() {
+                let mut action = empty_action(
+                    &target,
+                    "update",
+                    "App Store updates require administrator access.",
+                    Some("deferred"),
+                );
+                action.lane = ExecutionLane::System;
+                return Ok(Some(action));
+            }
             if let Ok(bundles) = mas_app_bundles(ctx).await {
                 for row in rows.iter() {
                     if let Some((path, _)) = find_mas_app(&bundles, &row.name) {
@@ -339,8 +362,8 @@ impl Provider for MasProvider {
                     }
                 }
             }
-            let target = system_target("mas", "App Store updates");
-            let step = make_step("mas", vec!["upgrade".into()], Privilege::None, 3600, "Update App Store apps");
+            let mut step = make_step("mas", vec!["upgrade".into()], Privilege::HelperSudo, 3600, "Update App Store apps");
+            step.needs_tty = ctx.interactive;
             Ok(Some(system_action(&target, step)))
         })
     }
@@ -734,10 +757,15 @@ impl ScreenpipeDmgProvider {
         })?;
         let bundle = screenpipe_bundle()?;
         let current = bundle.as_ref().and_then(AppBundleInfo::best_version);
-        if current.is_some() && platform::running_app_paths().iter().any(|path| {
-            path.to_string_lossy().eq_ignore_ascii_case(SCREENPIPE_APP)
-        }) {
-            return Ok(empty_action(target, kind, "Close Screenpipe and run aiup again.", Some("deferred")));
+        if current.is_some() {
+            let screenpipe = PathBuf::from(SCREENPIPE_APP);
+            let canonical = screenpipe.canonicalize().unwrap_or(screenpipe);
+            let running = super::macos_brew::running_app_paths_cached(ctx).await;
+            if running.iter().any(|path| {
+                path == &canonical || path.to_string_lossy().eq_ignore_ascii_case(SCREENPIPE_APP)
+            }) {
+                return Ok(empty_action(target, kind, "Close Screenpipe and run aiup again.", Some("deferred")));
+            }
         }
 
         let privilege = screenpipe_privilege(current.is_some());

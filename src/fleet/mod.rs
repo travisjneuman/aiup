@@ -42,15 +42,63 @@ pub struct FleetOptions {
     pub yes: bool,
 }
 
+mod arc_lines {
+    use std::sync::Arc;
+
+    use serde::ser::SerializeSeq;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(
+        lines: &Arc<Vec<Arc<str>>>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(lines.len()))?;
+        for line in lines.iter() {
+            seq.serialize_element::<str>(line)?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> std::result::Result<Arc<Vec<Arc<str>>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Vec::<String>::deserialize(deserializer)?;
+        Ok(Arc::new(raw.into_iter().map(Arc::<str>::from).collect()))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FleetHostPhase {
     Connecting,
     Running,
+    Waiting,
     Reconnecting,
     Done,
     Failed,
     CouldNotConnect,
     DisconnectedActive,
+}
+
+impl FleetHostPhase {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Done
+                | Self::Failed
+                | Self::CouldNotConnect
+                | Self::DisconnectedActive
+        )
+    }
+
+    pub fn is_active(self) -> bool {
+        !self.is_terminal()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,7 +118,8 @@ pub struct FleetHostState {
     pub reconnected: bool,
     pub reboot_needed: bool,
     pub deferred_reasons: Vec<String>,
-    pub log_lines: Vec<String>,
+    #[serde(with = "arc_lines")]
+    pub log_lines: Arc<Vec<Arc<str>>>,
     pub summary_note: String,
     pub exit_code: Option<i32>,
 }
@@ -319,13 +368,19 @@ async fn local_hostname() -> String {
     }
     #[cfg(not(unix))]
     {
+        if let Some(name) = std::env::var("COMPUTERNAME")
+            .ok()
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+        {
+            return name;
+        }
         run_read("hostname", &[], 5, 1024)
             .await
             .ok()
             .filter(|value| value.exit_code == 0)
             .map(|value| value.stdout.trim().to_owned())
             .filter(|name| !name.is_empty())
-            .or_else(|| std::env::var("COMPUTERNAME").ok())
             .unwrap_or_default()
     }
 }
@@ -353,13 +408,18 @@ async fn ssh_hostname(host: &str) -> Option<String> {
         .map(str::trim).map(str::to_owned)
 }
 
-async fn resolve_ssh_hostnames(entries: &[String], local: &LocalNames) -> Vec<Option<String>> {
+async fn resolve_ssh_hostnames(
+    entries: &[String],
+    local: &LocalNames,
+    only: &[String],
+    exclude: &[String],
+) -> Vec<Option<String>> {
     let mut resolved = vec![None; entries.len()];
     let semaphore = Arc::new(Semaphore::new(SSH_RESOLVE_CONCURRENCY));
     let mut jobs = JoinSet::new();
     for (index, host) in entries.iter().enumerate() {
         let destination = host.rsplit('@').next().unwrap_or(host);
-        if local.matches(destination) {
+        if local.matches(destination) || !selected(&[host.as_str(), destination], only, exclude) {
             continue;
         }
         let host = host.clone();
@@ -386,7 +446,7 @@ pub(super) async fn resolve_local_hosts(
         async { tailscale_status().await.ok() },
     );
     let local = build_local_names(&hostname, tailnet.as_ref());
-    let resolved_entries = resolve_ssh_hostnames(&entries, &local).await;
+    let resolved_entries = resolve_ssh_hostnames(&entries, &local, &[], &[]).await;
     let mut local_labels = Vec::new();
     for (entry_host, resolved) in entries.into_iter().zip(resolved_entries) {
         let destination = entry_host.rsplit('@').next().unwrap_or(&entry_host);
@@ -425,7 +485,7 @@ pub(super) async fn targets(
         async { if entries.is_empty() { None } else { tailscale_status().await.ok() } },
     );
     let local = build_local_names(&hostname, tailnet.as_ref());
-    let resolved_entries = resolve_ssh_hostnames(&entries, &local).await;
+    let resolved_entries = resolve_ssh_hostnames(&entries, &local, only, exclude).await;
 
     let mut local_labels = Vec::new();
     let mut remote = Vec::new();

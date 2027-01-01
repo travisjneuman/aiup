@@ -150,7 +150,7 @@ impl Reporter {
             reconnected: false,
             reboot_needed: false,
             deferred_reasons: Vec::new(),
-            log_lines: Vec::new(),
+            log_lines: Arc::new(Vec::new()),
             summary_note: String::new(),
             exit_code: None,
         }).collect();
@@ -317,19 +317,20 @@ struct FollowupBaseline {
 
 fn push_state_line(state: &mut FleetHostState, line: String, log_bytes: &mut usize) {
     *log_bytes = log_bytes.saturating_add(line.len());
-    state.log_lines.push(line);
-    if state.log_lines.len() <= LOG_LINE_LIMIT && *log_bytes <= LIVE_LOG_BYTES {
+    let lines = Arc::make_mut(&mut state.log_lines);
+    lines.push(Arc::<str>::from(line));
+    if lines.len() <= LOG_LINE_LIMIT && *log_bytes <= LIVE_LOG_BYTES {
         return;
     }
     let mut bytes = 0;
-    let keep = state.log_lines.iter().rev().take(LOG_LINE_LIMIT)
+    let keep = lines.iter().rev().take(LOG_LINE_LIMIT)
         .take_while(|line| {
             bytes += line.len();
             bytes <= LIVE_LOG_BYTES
         }).count();
-    let excess = state.log_lines.len() - keep;
-    drop(state.log_lines.drain(..excess));
-    *log_bytes = state.log_lines.iter().map(String::len).sum();
+    let excess = lines.len() - keep;
+    drop(lines.drain(..excess));
+    *log_bytes = lines.iter().map(|line| line.len()).sum();
 }
 
 struct HostRun {
@@ -337,7 +338,8 @@ struct HostRun {
     index: usize,
     host: String,
     run_id: String,
-    started: Instant,
+    active_elapsed: Duration,
+    active_since: Option<Instant>,
     started_epoch: u64,
     raw_seen: usize,
     log: Option<FleetLog>,
@@ -356,7 +358,8 @@ impl HostRun {
         let path = log_path_for_mode(paths, &state.host, mode, dry_run);
         let log = FleetLog::create(&path, &state.run_id);
         let mut run = Self {
-            reporter, index, host: state.host, run_id: state.run_id, started: Instant::now(),
+            reporter, index, host: state.host, run_id: state.run_id,
+            active_elapsed: Duration::ZERO, active_since: Some(Instant::now()),
             started_epoch: timeutil::unix_secs(), raw_seen: 0, log: None, log_bytes: 0,
             seen_failed: 0, seen_cancelled: 0, breakaway_degraded: false, baseline: None,
         };
@@ -367,9 +370,29 @@ impl HostRun {
         run
     }
 
+    fn elapsed_secs(&self) -> u64 {
+        let running = self
+            .active_since
+            .map_or(Duration::ZERO, |since| since.elapsed());
+        self.active_elapsed.saturating_add(running).as_secs()
+    }
+
+    fn pause_timer(&mut self) {
+        if let Some(since) = self.active_since.take() {
+            self.active_elapsed = self.active_elapsed.saturating_add(since.elapsed());
+        }
+    }
+
+    fn resume_timer(&mut self) {
+        if self.active_since.is_none() {
+            self.active_since = Some(Instant::now());
+        }
+    }
+
     fn change(&self, update: impl FnOnce(&mut FleetHostState)) {
+        let elapsed = self.elapsed_secs();
         self.reporter.change(self.index, |state| {
-            state.elapsed_secs = self.started.elapsed().as_secs().max(state.elapsed_secs);
+            state.elapsed_secs = elapsed.max(state.elapsed_secs);
             update(state);
         });
     }
@@ -410,7 +433,7 @@ impl HostRun {
     fn line(&mut self, line: &str) {
         let (line, labelled) = self.format_log_line(clean_line(line));
         self.append_file_log(&labelled);
-        let elapsed = self.started.elapsed().as_secs();
+        let elapsed = self.elapsed_secs();
         let log_bytes = &mut self.log_bytes;
         self.reporter.change(self.index, |state| {
             state.elapsed_secs = elapsed.max(state.elapsed_secs);
@@ -427,7 +450,7 @@ impl HostRun {
         if let Some((_, labelled)) = &formatted {
             self.append_file_log(labelled);
         }
-        let elapsed = self.started.elapsed().as_secs();
+        let elapsed = self.elapsed_secs();
         let log_bytes = &mut self.log_bytes;
         let line_for_state = formatted.as_ref().map(|(line, _)| line.clone());
         self.reporter.change(self.index, |state| {
@@ -512,7 +535,7 @@ impl HostRun {
         }
         let seen_failed_total = self.seen_failed.saturating_add(self.seen_cancelled);
         let baseline = self.baseline;
-        let elapsed_now = self.started.elapsed().as_secs();
+        let elapsed_now = self.elapsed_secs();
         let line_for_state = formatted.as_ref().map(|(line, _)| line.clone());
         let log_bytes = &mut self.log_bytes;
         self.reporter.change(self.index, |state| {
@@ -575,6 +598,9 @@ impl HostRun {
                 if let Some(deferred) = event.deferred { state.deferred = deferred; }
             }
             if let Some(reboot_needed) = event.reboot_needed { state.reboot_needed |= reboot_needed; }
+            if event.event_type == "summary" {
+                state.current_tool.clear();
+            }
             if event.is_terminal() {
                 if let Some(message) = message.or(event.reason.as_deref()) {
                     state.summary_note = clean_line(message);
@@ -1299,7 +1325,7 @@ async fn run_remote(run: &mut HostRun, opts: &FleetOptions, mode: &str) {
             }
         }
     }
-    let elapsed = duration_label(run.started.elapsed().as_secs());
+    let elapsed = duration_label(run.elapsed_secs());
     let note = if run.breakaway_degraded {
         format!("disconnected at {elapsed} (Windows job breakaway was unavailable; check: aiup fleet status)")
     } else {
@@ -1558,7 +1584,17 @@ async fn run_local(
             reports.push(report);
             if !deferred.is_empty() && !interrupted {
                 run.line("waiting for remote runs before updating Tailscale");
+                run.pause_timer();
+                run.change(|state| {
+                    state.phase = Phase::Waiting;
+                    state.current_tool = "waiting for remotes (tailscale)".into();
+                });
                 if remote_barrier.await.is_ok() {
+                    run.resume_timer();
+                    run.change(|state| {
+                        state.phase = Phase::Running;
+                        state.current_tool.clear();
+                    });
                     run.line("remote sessions ended; continuing the Tailscale update");
                     ctx.provider_ctx.fleet_coordinator = false;
                     let followup_id = timeutil::new_uuid_v4();
@@ -1589,6 +1625,7 @@ fn phase_text(phase: Phase) -> &'static str {
     match phase {
         Phase::Connecting => "connecting",
         Phase::Running => "running",
+        Phase::Waiting => "waiting",
         Phase::Reconnecting => "reconnecting",
         Phase::Done => "done",
         Phase::Failed => "failed",

@@ -104,7 +104,13 @@ pub(crate) fn package_dir(root: &Path, name: &str) -> PathBuf {
     name.split('/').fold(root.to_owned(), |path, part| path.join(part))
 }
 
-fn package_in(root: &Path, manager: &str, name: &str, requested: Option<&str>) -> Option<GlobalPackage> {
+fn package_in(
+    root: &Path,
+    real_root: Option<&Path>,
+    manager: &str,
+    name: &str,
+    requested: Option<&str>,
+) -> Option<GlobalPackage> {
     if !valid_package(name) {
         return None;
     }
@@ -116,9 +122,9 @@ fn package_in(root: &Path, manager: &str, name: &str, requested: Option<&str>) -
         Some(Value::String(_)) => vec![name.rsplit('/').next()?.to_owned()],
         _ => Vec::new(),
     };
-    let real_root = fs::canonicalize(root).ok();
-    let external_link = fs::canonicalize(&folder).ok().zip(real_root)
-        .is_some_and(|(resolved, root)| !resolved.starts_with(root));
+    let external_link = real_root
+        .and_then(|root| fs::canonicalize(&folder).ok().map(|resolved| !resolved.starts_with(root)))
+        .unwrap_or(false);
     let local = external_link || requested.is_some_and(non_registry_spec)
         || metadata.get("_resolved").and_then(Value::as_str).is_some_and(non_registry_resolution);
     Some(GlobalPackage {
@@ -189,7 +195,7 @@ fn extras(globals: &Globals) -> Vec<PackageRecord> {
     globals.values().filter(|pkg| !pkg.local).map(|pkg| pkg.record.clone()).collect()
 }
 
-async fn npm_latest(ctx: &ProviderContext, name: &str) -> Result<Option<String>> {
+pub(super) async fn npm_latest(ctx: &ProviderContext, name: &str) -> Result<Option<String>> {
     if !valid_package(name) {
         return Ok(None);
     }
@@ -261,7 +267,8 @@ fn canonical_path_key(path: &Path) -> PathBuf {
 }
 
 pub(crate) fn npm_package_in(root: &Path, name: &str) -> Option<PackageRecord> {
-    package_in(root, "npm", name, None).map(|package| package.record)
+    let real_root = fs::canonicalize(root).ok();
+    package_in(root, real_root.as_deref(), "npm", name, None).map(|package| package.record)
 }
 
 pub(crate) fn npm_roots(ctx: &ProviderContext) -> Vec<PathBuf> {
@@ -311,11 +318,12 @@ async fn npm_inventory(ctx: &ProviderContext) -> Result<Arc<NpmInventory>> {
         let mut seen_folders: HashSet<(String, PathBuf)> = HashSet::new();
         for (index, root) in npm_roots(ctx).iter().enumerate() {
             let managed = index == 0;
+            let real_root = fs::canonicalize(root).ok();
             for name in names_in(root) {
                 if index > 0 && matches!(name.as_str(), "npm" | "corepack") {
                     continue;
                 }
-                if let Some(package) = package_in(root, "npm", &name, None) {
+                if let Some(package) = package_in(root, real_root.as_deref(), "npm", &name, None) {
                     let folder_key = package
                         .record
                         .path
@@ -359,7 +367,8 @@ impl NpmProvider {
             return Ok(empty_action(target, kind, "Expected an npm registry package name.", Some("skipped")));
         }
         let managed = npm_modules(&ctx.paths.npm_prefix, ctx.platform);
-        let installed = package_in(&managed, self.name(), name, None);
+        let managed_real = fs::canonicalize(&managed).ok();
+        let installed = package_in(&managed, managed_real.as_deref(), self.name(), name, None);
         if kind == "remove" && installed.is_none() {
             return Ok(empty_action(target, kind, "No copy in aiup's npm prefix.", Some("skipped")));
         }
@@ -394,22 +403,37 @@ impl NpmProvider {
             if ctx.config.npm_provenance_check {
                 if let Some(current) = current {
                     if let Some(latest) = npm_latest(ctx, name).await? {
-                        if latest != current.record.version
-                            && npm_provenance(ctx, name, &current.record.version).await == Some(true)
-                            && npm_provenance(ctx, name, &latest).await == Some(false)
-                        {
-                            note = format!(
-                                "{name} {latest} has no provenance record. Installed version {} has one.",
-                                current.record.version
-                            );
-                            if !ctx.dry_run {
-                                let approved = ctx.interactive && confirm_provenance(note.clone()).await;
-                                if !approved {
-                                    return Ok(empty_action(target, kind,
-                                        format!("{note} Run aiup only {} in a terminal to review the release.", target.id),
-                                        Some("deferred")));
+                        if latest != current.record.version {
+                            let current_key = format!("npm:provenance:{name}:{}", current.record.version);
+                            let (current_prov, latest_prov) =
+                                if let Some(cached) = ctx.memo.get::<Option<bool>>(&current_key).await {
+                                    let cp = *cached;
+                                    let lp = if cp == Some(true) {
+                                        npm_provenance(ctx, name, &latest).await
+                                    } else {
+                                        None
+                                    };
+                                    (cp, lp)
+                                } else {
+                                    tokio::join!(
+                                        npm_provenance(ctx, name, &current.record.version),
+                                        npm_provenance(ctx, name, &latest),
+                                    )
+                                };
+                            if current_prov == Some(true) && latest_prov == Some(false) {
+                                note = format!(
+                                    "{name} {latest} has no provenance record. Installed version {} has one.",
+                                    current.record.version
+                                );
+                                if !ctx.dry_run {
+                                    let approved = ctx.interactive && confirm_provenance(note.clone()).await;
+                                    if !approved {
+                                        return Ok(empty_action(target, kind,
+                                            format!("{note} Run aiup only {} in a terminal to review the release.", target.id),
+                                            Some("deferred")));
+                                    }
+                                    note.push_str(" Approved in the terminal.");
                                 }
-                                note.push_str(" Approved in the terminal.");
                             }
                         }
                     }
@@ -599,15 +623,16 @@ fn pnpm_projects(ctx: &ProviderContext) -> Vec<PathBuf> {
 
 fn project_packages(project: &Path, manager: &str, allow_unlisted: bool) -> Globals {
     let root = project.join("node_modules");
+    let real_root = fs::canonicalize(&root).ok();
     let requested = requested_packages(project);
     if requested.is_empty() && allow_unlisted && !project.join("package.json").is_file() {
         return names_in(&root).into_iter().filter_map(|name| {
-            let package = package_in(&root, manager, &name, None)?;
+            let package = package_in(&root, real_root.as_deref(), manager, &name, None)?;
             Some((name, package))
         }).collect();
     }
     requested.into_iter().filter_map(|(name, requested)| {
-        let package = package_in(&root, manager, &name, Some(&requested))?;
+        let package = package_in(&root, real_root.as_deref(), manager, &name, Some(&requested))?;
         Some((name, package))
     }).collect()
 }

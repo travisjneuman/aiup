@@ -303,26 +303,16 @@ fn process_info(_pid: libc::pid_t) -> Option<ProcessInfo> {
     None
 }
 
-/// Enumerates running `.app` bundle paths on macOS (via `libproc`) or running
-/// executable paths from `/proc/<pid>/exe` on Linux.
-pub fn running_app_paths() -> Vec<PathBuf> {
+/// Enumerates running executable paths on macOS (via `libproc`) or Linux
+/// (`/proc/<pid>/exe`).
+pub fn running_exe_paths() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for path in macos_running_exe_paths() {
-            if let Some(bundle) = extract_app_bundle_path(&path) {
-                if seen.insert(bundle.clone()) {
-                    out.push(bundle);
-                }
-            }
-        }
-        out
+        macos_running_exe_paths()
     }
 
     #[cfg(target_os = "linux")]
     {
-        let mut seen = HashSet::new();
         let mut out = Vec::new();
         let Ok(entries) = fs::read_dir("/proc") else {
             return out;
@@ -336,9 +326,7 @@ pub fn running_app_paths() -> Vec<PathBuf> {
                 continue;
             }
             if let Ok(exe) = fs::read_link(entry.path().join("exe")) {
-                if seen.insert(exe.clone()) {
-                    out.push(exe);
-                }
+                out.push(exe);
             }
         }
         out
@@ -350,20 +338,68 @@ pub fn running_app_paths() -> Vec<PathBuf> {
     }
 }
 
-/// Enumerates running process basenames on macOS (`libproc`) or Linux (`/proc`).
-pub fn running_process_names() -> Vec<String> {
+/// Extracts unique `.app` bundle paths (macOS) or unique executable paths (Linux)
+/// from a previously captured `running_exe_paths()` snapshot.
+pub fn app_paths_from_exe_paths(exe_paths: &[PathBuf]) -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for path in macos_running_exe_paths() {
-            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                if !name.is_empty() && seen.insert(name.to_string()) {
-                    out.push(name.to_string());
+        for path in exe_paths {
+            if let Some(bundle) = extract_app_bundle_path(path) {
+                if seen.insert(bundle.clone()) {
+                    out.push(bundle);
                 }
             }
         }
         out
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for exe in exe_paths {
+            if seen.insert(exe.clone()) {
+                out.push(exe.clone());
+            }
+        }
+        out
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = exe_paths;
+        Vec::new()
+    }
+}
+
+/// Extracts unique executable basenames from a previously captured
+/// `running_exe_paths()` snapshot.
+pub fn process_names_from_exe_paths(exe_paths: &[PathBuf]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for path in exe_paths {
+        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+            if !name.is_empty() && seen.insert(name.to_string()) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Enumerates running `.app` bundle paths on macOS (via `libproc`) or running
+/// executable paths from `/proc/<pid>/exe` on Linux.
+pub fn running_app_paths() -> Vec<PathBuf> {
+    app_paths_from_exe_paths(&running_exe_paths())
+}
+
+/// Enumerates running process basenames on macOS (`libproc`) or Linux (`/proc`).
+pub fn running_process_names() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        process_names_from_exe_paths(&macos_running_exe_paths())
     }
 
     #[cfg(target_os = "linux")]

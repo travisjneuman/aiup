@@ -3,10 +3,12 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
+use tokio::task::JoinSet;
+
 use crate::error::{AiupError, Result};
 use crate::model::{CatalogEntry, Installed, PlatformKind, Target};
 use crate::paths::Paths;
-use crate::providers::OWNER_ORDER;
+use crate::providers::{OWNER_ORDER, Provider, ProviderContext};
 use crate::versions::{cross_channel_upstream_cmp, cross_channel_upstream_is_greater};
 
 use super::EngineContext;
@@ -194,6 +196,33 @@ pub(crate) fn best_copy<'a>(
     best
 }
 
+pub(crate) async fn provider_available(
+    ctx: &ProviderContext,
+    provider: &dyn Provider,
+) -> bool {
+    let key = format!("provider:available:{}", provider.name());
+    ctx.memo
+        .get_or_try_init(&key, || async { Ok(provider.is_available(ctx).await) })
+        .await
+        .map(|available| *available)
+        .unwrap_or(false)
+}
+
+pub(crate) async fn mark_channel_warm(ctx: &ProviderContext, channel: &str) {
+    if !channel.is_empty() {
+        ctx.memo
+            .insert(format!("engine:channel_warm:{channel}"), true)
+            .await;
+    }
+}
+
+async fn is_channel_warm(ctx: &ProviderContext, channel: &str) -> bool {
+    ctx.memo
+        .get::<bool>(&format!("engine:channel_warm:{channel}"))
+        .await
+        .is_some_and(|warm| *warm)
+}
+
 pub(crate) async fn resolve_channel_with_errors(
     ctx: &EngineContext,
     entry: &CatalogEntry,
@@ -202,12 +231,15 @@ pub(crate) async fn resolve_channel_with_errors(
     let mut read_errors: Vec<(String, String)> = Vec::new();
     for target in entry_targets(entry, ctx.provider_ctx.platform) {
         let Some(provider) = ctx.registry.get(&target.channel) else { continue };
-        if !provider.is_available(&ctx.provider_ctx).await {
+        if !provider_available(&ctx.provider_ctx, provider.as_ref()).await {
             continue;
         }
         resolution.alternatives.push(target.clone());
         match provider.installed(&ctx.provider_ctx, &target).await {
-            Ok(Some(installed)) => resolution.copies.push((target, installed)),
+            Ok(Some(installed)) => {
+                mark_channel_warm(&ctx.provider_ctx, &target.channel).await;
+                resolution.copies.push((target, installed));
+            }
             Ok(None) => {}
             Err(err) => {
                 read_errors.push((target.channel.clone(), err.to_string()));
@@ -305,7 +337,27 @@ pub async fn resolve_channel(ctx: &EngineContext, entry: &CatalogEntry) -> Chann
 fn installed_only_latest(channel: &str) -> bool {
     matches!(
         channel,
-        "winget" | "choco" | "mas" | "mise" | "appx" | "windows-update" | "softwareupdate" | "recipe"
+        "pacman"
+            | "apt"
+            | "dnf"
+            | "zypper"
+            | "flatpak"
+            | "snap"
+            | "winget"
+            | "choco"
+            | "mas"
+            | "mise"
+            | "appx"
+            | "windows-update"
+            | "softwareupdate"
+            | "recipe"
+    )
+}
+
+fn slow_hint_channel(channel: &str) -> bool {
+    matches!(
+        channel,
+        "pacman" | "apt" | "dnf" | "zypper" | "winget" | "mas" | "brew" | "brew-cask"
     )
 }
 
@@ -330,8 +382,11 @@ pub async fn cross_channel_hint(
         .map(|entry| default_provider_channel(entry, ctx.provider_ctx.platform))
         .unwrap_or_default();
 
-    let mut best: Option<(String, String, String)> = None;
-    for target in alternatives.iter().filter(|target| target.channel != channel) {
+    let mut probes = JoinSet::new();
+    for (index, target) in alternatives.iter().enumerate() {
+        if target.channel == channel {
+            continue;
+        }
         if matches!((channel, target.channel.as_str()), ("vendor", "script") | ("script", "vendor")) {
             continue;
         }
@@ -341,37 +396,61 @@ pub async fn cross_channel_hint(
         ) {
             continue;
         }
+        if slow_hint_channel(&target.channel)
+            && !is_channel_warm(&ctx.provider_ctx, &target.channel).await
+        {
+            continue;
+        }
         let Some(provider) = ctx.registry.get(&target.channel) else { continue };
-        if !provider.is_available(&ctx.provider_ctx).await {
-            continue;
-        }
-        if installed_only_latest(&target.channel) {
-            match provider.installed(&ctx.provider_ctx, target).await {
-                Ok(Some(_)) => {}
-                _ => continue,
+        let pctx = ctx.provider_ctx.clone();
+        let target = target.clone();
+        probes.spawn(async move {
+            if !provider_available(&pctx, provider.as_ref()).await {
+                return None;
             }
+            if installed_only_latest(&target.channel) {
+                match provider.installed(&pctx, &target).await {
+                    Ok(Some(_)) => {}
+                    _ => return None,
+                }
+            }
+            let Ok(Some(latest)) = provider.latest(&pctx, &target).await else {
+                return None;
+            };
+            if !has_known_version(&latest.version) {
+                return None;
+            }
+            Some((index, latest.version, target.channel, target.id))
+        });
+    }
+
+    let mut candidates = Vec::new();
+    while let Some(joined) = probes.join_next().await {
+        if let Ok(Some(candidate)) = joined {
+            candidates.push(candidate);
         }
-        let Ok(Some(latest)) = provider.latest(&ctx.provider_ctx, target).await else { continue };
-        if !has_known_version(&latest.version) {
-            continue;
-        }
+    }
+    candidates.sort_by_key(|(index, _, _, _)| *index);
+
+    let mut best: Option<(String, String, String)> = None;
+    for (_, latest_version, alt_channel, tool_id) in candidates {
         let (baseline, baseline_channel) = best
             .as_ref()
             .map(|(ver, ch, _)| (ver.as_str(), ch.as_str()))
             .unwrap_or((version, channel));
-        let norm_target = norm_channel(&target.channel);
+        let norm_target = norm_channel(&alt_channel);
         let norm_base = norm_channel(baseline_channel);
-        let better = if cross_channel_upstream_is_greater(&latest.version, baseline, norm_target, norm_base) {
+        let better = if cross_channel_upstream_is_greater(&latest_version, baseline, norm_target, norm_base) {
             true
         } else {
             best.is_some()
-                && target.channel == default_channel
+                && alt_channel == default_channel
                 && baseline_channel != default_channel
-                && !cross_channel_upstream_is_greater(baseline, &latest.version, norm_base, norm_target)
-                && cross_channel_upstream_cmp(&latest.version, baseline, norm_target, norm_base) == Ordering::Equal
+                && !cross_channel_upstream_is_greater(baseline, &latest_version, norm_base, norm_target)
+                && cross_channel_upstream_cmp(&latest_version, baseline, norm_target, norm_base) == Ordering::Equal
         };
         if better {
-            best = Some((latest.version, target.channel.clone(), target.id.clone()));
+            best = Some((latest_version, alt_channel, tool_id));
         }
     }
     best.map(|(version, channel, tool_id)| {

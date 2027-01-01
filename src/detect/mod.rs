@@ -74,7 +74,7 @@ pub async fn collect_inventory(
     registry: &ProviderRegistry,
     refresh: bool,
 ) -> Result<Inventory> {
-    Ok(collect(ctx, catalog, registry, refresh).await?.0)
+    Ok(collect(ctx, Arc::new(catalog.clone()), registry, refresh, false).await?.0)
 }
 
 pub async fn collect_inventory_with_warnings(
@@ -83,18 +83,42 @@ pub async fn collect_inventory_with_warnings(
     registry: &ProviderRegistry,
     refresh: bool,
 ) -> Result<(Inventory, Vec<String>)> {
-    collect(ctx, catalog, registry, refresh).await
+    collect(ctx, Arc::new(catalog.clone()), registry, refresh, false).await
+}
+
+pub async fn collect_inventory_with_memo(
+    ctx: &crate::engine::EngineContext,
+    refresh: bool,
+) -> Result<(Inventory, Vec<String>)> {
+    collect(
+        &ctx.provider_ctx,
+        Arc::clone(&ctx.catalog),
+        &ctx.registry,
+        refresh,
+        true,
+    )
+    .await
 }
 
 async fn collect(
     ctx: &ProviderContext,
-    catalog: &Catalog,
+    catalog: Arc<Catalog>,
     registry: &ProviderRegistry,
     refresh: bool,
+    reuse_memo: bool,
 ) -> Result<(Inventory, Vec<String>)> {
     let sources = Arc::new(scan::Sources::new(ctx));
-    let fingerprint = (ctx.config.inventory_cache_ttl > 0)
-        .then(|| sources.fingerprint(catalog, registry));
+    let provider_names: Arc<[&'static str]> = registry.all().iter().map(|p| p.name()).collect();
+    let fingerprint = if ctx.config.inventory_cache_ttl > 0 {
+        scan::fingerprint_blocking(
+            Arc::clone(&sources),
+            Arc::clone(&catalog),
+            Arc::clone(&provider_names),
+        )
+        .await
+    } else {
+        None
+    };
     if let Some(fp) = fingerprint {
         if !refresh && !ctx.refresh {
             if let Some(inventory) = scan::load_cache(ctx, fp) {
@@ -105,11 +129,17 @@ async fn collect(
 
     let mut provider_ctx = ctx.clone();
     provider_ctx.refresh |= refresh;
-    // Each fresh snapshot shares its own memo, so a changed source cannot reuse an old read,
-    // while preserving session-level launch diagnostics (such as winget os error 1920).
-    provider_ctx.memo = Arc::default();
-    if let Some(error) = ctx.memo.get::<String>(WINGET_LAUNCH_ERROR_KEY).await {
-        provider_ctx.memo.insert(WINGET_LAUNCH_ERROR_KEY, (*error).clone()).await;
+    if !reuse_memo {
+        // Each fresh snapshot shares its own memo, so a changed source cannot reuse an old read,
+        // while preserving session-level launch diagnostics (such as winget os error 1920).
+        provider_ctx.memo = Arc::default();
+        if let Some(error) = ctx
+            .memo
+            .get::<crate::providers::win_system::WingetLaunchError>(WINGET_LAUNCH_ERROR_KEY)
+            .await
+        {
+            provider_ctx.memo.insert(WINGET_LAUNCH_ERROR_KEY, (*error).clone()).await;
+        }
     }
     let command_sources = sources.clone();
     let app_sources = sources.clone();
@@ -118,13 +148,19 @@ async fn collect(
     let (commands, apps, (packages, npm_copies, warnings)) = tokio::join!(
         commands, apps, scan::packages(&provider_ctx, registry),
     );
-    if let Some(error) = provider_ctx.memo.get::<String>(WINGET_LAUNCH_ERROR_KEY).await {
-        ctx.memo.insert(WINGET_LAUNCH_ERROR_KEY, (*error).clone()).await;
+    if !reuse_memo {
+        if let Some(error) = provider_ctx
+            .memo
+            .get::<crate::providers::win_system::WingetLaunchError>(WINGET_LAUNCH_ERROR_KEY)
+            .await
+        {
+            ctx.memo.insert(WINGET_LAUNCH_ERROR_KEY, (*error).clone()).await;
+        }
     }
     let commands = commands.map_err(|err| AiupError::Other(format!("Could not scan PATH: {err}")))?;
     let apps = apps.map_err(|err| AiupError::Other(format!("Could not scan applications: {err}")))?;
     let merge_sources = sources.clone();
-    let merge_catalog = catalog.clone();
+    let merge_catalog = Arc::clone(&catalog);
     let platform = ctx.platform;
     let (items, shadows, duplicates) = tokio::task::spawn_blocking(move || {
         owners::merge(&merge_catalog, platform, &merge_sources, &packages, &npm_copies, commands, apps)
@@ -133,7 +169,15 @@ async fn collect(
 
     // Avoid caching an incomplete scan or one that overlapped an installation change.
     if let Some(fp) = fingerprint {
-        if warnings.is_empty() && sources.fingerprint(catalog, registry) == fp {
+        if warnings.is_empty()
+            && scan::fingerprint_blocking(
+                Arc::clone(&sources),
+                Arc::clone(&catalog),
+                Arc::clone(&provider_names),
+            )
+            .await
+                == Some(fp)
+        {
             scan::save_cache(ctx, fp, &inventory);
         }
     }
@@ -173,7 +217,8 @@ pub(crate) async fn run_doctor_with_duplicates(
     registry: &ProviderRegistry,
     details: bool,
 ) -> Result<(DoctorReport, Vec<PathShadow>)> {
-    let (inventory, mut warnings) = collect(ctx, catalog, registry, ctx.refresh).await?;
+    let (inventory, mut warnings) =
+        collect(ctx, Arc::new(catalog.clone()), registry, ctx.refresh, false).await?;
     let mut missing_tools = Vec::new();
     let expected_manager = match ctx.platform {
         PlatformKind::MacOs => Some("/usr/sbin/softwareupdate"),

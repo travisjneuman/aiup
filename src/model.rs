@@ -221,6 +221,12 @@ pub struct Step {
     /// The program may end its output with one JSON line that names the outcome.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reports_state: bool,
+    /// Continue executing remaining steps in this action even if this step fails or times out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continue_on_error: bool,
+    /// Non-zero exit codes treated as non-fatal success for this step (e.g. winget unchanged/no-applicable).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_exit_codes: Vec<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

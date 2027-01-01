@@ -16,7 +16,7 @@ use crate::redact::sanitize_and_redact;
 use crate::versions::{channel_vercmp, version_is_greater};
 
 use super::channels::{
-    best_copy, default_provider_channel, entry_targets, resolve_channel,
+    best_copy, default_provider_channel, entry_targets, provider_available, resolve_channel,
     resolve_channel_with_errors,
 };
 use super::prefs::{Preferences, valid_name, valid_package};
@@ -393,7 +393,7 @@ where
         let permits = Arc::clone(&permits);
         tasks.spawn(async move {
             let _permit = permits.acquire().await.ok()?;
-            if !provider.is_available(&provider_ctx).await {
+            if !provider_available(&provider_ctx, provider.as_ref()).await {
                 return None;
             }
             let result = provider.extras(&provider_ctx).await;
@@ -814,7 +814,7 @@ pub async fn build_plan(ctx: &EngineContext, req: &RunRequest) -> Result<Vec<Pla
                 }
                 continue;
             };
-            if !provider.is_available(&ctx.provider_ctx).await {
+            if !provider_available(&ctx.provider_ctx, provider.as_ref()).await {
                 if explicitly_targeted {
                     push_settled(
                         settled(target, None, "skipped", "The package manager is unavailable.".into()),
@@ -911,9 +911,14 @@ pub async fn build_plan(ctx: &EngineContext, req: &RunRequest) -> Result<Vec<Pla
             format!("Could not check {}.", join_prose(&parts))
         };
         let preferred_id = format!("system:{channel}");
-        let has_system_job = settled_jobs
+        let system_job_result = settled_jobs
             .iter()
-            .any(|(_, job)| job.action.target.id == preferred_id);
+            .find(|(_, job)| job.action.target.id == preferred_id)
+            .map(|(_, job)| job.action.result.as_str());
+        if system_job_result == Some("deferred") && !failure.system_failed {
+            continue;
+        }
+        let has_system_job = system_job_result.is_some();
         let id = if has_system_job {
             format!("provider:{channel}")
         } else {
@@ -1113,7 +1118,7 @@ pub async fn build_plan(ctx: &EngineContext, req: &RunRequest) -> Result<Vec<Pla
                     && ctx.prefs.extras_mode(manager) != "off"
                 {
                     if let Some(provider) = ctx.registry.get(manager) {
-                        if provider.is_available(&ctx.provider_ctx).await {
+                        if provider_available(&ctx.provider_ctx, provider.as_ref()).await {
                             push_plan(
                                 package_target(manager, "*"),
                                 None,
@@ -1225,7 +1230,7 @@ pub async fn build_plan(ctx: &EngineContext, req: &RunRequest) -> Result<Vec<Pla
     }
 
     if !plan_queue.is_empty() {
-        let permits = Arc::new(Semaphore::new(ctx.config.check_workers.max(1)));
+        let permits = Arc::new(Semaphore::new(ctx.config.http_check_workers.max(1)));
         let ctx_arc = Arc::new(ctx.clone());
         let req_arc = Arc::new(req.clone());
         let coverage_arc = Arc::new(coverage);
@@ -1413,10 +1418,10 @@ async fn reserve_transport(ctx: &EngineContext, action: &mut Action, installed: 
             ));
         }
         let platform = ctx.provider_ctx.platform;
-        let mut kept = Vec::new();
+        let mut kept_steps = Vec::with_capacity(action.steps.len());
         let mut removed_any = false;
         let mut saw_ids = false;
-        for step in &mut action.steps {
+        for mut step in std::mem::take(&mut action.steps) {
             if let Some(raw_ids) = step.env.get("AIUP_WINGET_IDS").cloned() {
                 saw_ids = true;
                 let mut step_kept = Vec::new();
@@ -1431,17 +1436,31 @@ async fn reserve_transport(ctx: &EngineContext, action: &mut Action, installed: 
                 if !step_kept.is_empty() {
                     step.env.insert("AIUP_WINGET_IDS".into(), step_kept.join("\n"));
                     step.description = format!("Upgrade {} Winget packages individually", step_kept.len());
+                    kept_steps.push(step);
                 }
-                kept.extend(step_kept);
+            } else if let Some(id) = step
+                .args
+                .windows(2)
+                .find_map(|pair| (pair[0] == "--id").then_some(pair[1].as_str()))
+            {
+                saw_ids = true;
+                let target = package_target("winget", id);
+                if target_policy_reason(&ctx.prefs, &ctx.catalog, platform, &target).is_some() {
+                    removed_any = true;
+                } else {
+                    kept_steps.push(step);
+                }
+            } else {
+                kept_steps.push(step);
             }
         }
+        action.steps = kept_steps;
         if !saw_ids {
             return Err(AiupError::PlatformUnsupported(
                 "Cannot exclude held winget packages from a blanket system upgrade.".into(),
             ));
         }
-        if removed_any && kept.is_empty() {
-            action.steps.clear();
+        if removed_any && action.steps.is_empty() {
             action.result = "skipped".into();
             if action.note.is_empty() {
                 action.note = "All available Winget updates are held or excluded.".into();
@@ -1659,7 +1678,7 @@ async fn plan_one(
     let Some(provider) = ctx.registry.get(&target.channel) else {
         return result(display_installed(installed), "skipped", "No provider for this platform.".into());
     };
-    if !provider.is_available(&ctx.provider_ctx).await {
+    if !provider_available(&ctx.provider_ctx, provider.as_ref()).await {
         return result(display_installed(installed), "skipped", "The package manager is unavailable.".into());
     }
     let is_cask = target.channel == "brew-cask";

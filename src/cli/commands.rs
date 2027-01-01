@@ -1363,6 +1363,7 @@ fn fleet_summary(paths: &Paths, hosts: &[fleet::FleetHostState]) -> String {
         let state = match host.phase {
             Phase::Connecting => "connecting",
             Phase::Running => "running",
+            Phase::Waiting => "waiting",
             Phase::Reconnecting => "reconnecting",
             Phase::Done if host.reconnected => "reconnected, done",
             Phase::Done => "done",

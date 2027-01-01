@@ -1,5 +1,15 @@
 # Changelog
 
+## 2027.01.01-01
+
+- On Windows, `system:winget` now runs each package upgrade as its own isolated step with a 7-minute wall timeout, a 3-minute spinner-filtered idle watchdog, and a strict Job Object without breakaway escape. A hung installer (such as a silent NSIS prompt over SSH) stops cleanly and the rest of the host's winget upgrades continue instead of stalling the fleet or deferring every remaining package.
+- When Windows blocks `winget` over SSH with `os error 1920`, aiup now marks `system:winget` deferred instead of failing the host, while preserving the saved coverage inventory. Local terminal 1920 errors still fail normally.
+- On macOS, mutating Homebrew commands now set `HOMEBREW_FORCE_API_AUTO_UPDATE=1` (with a 60-second staleness window) and refresh third-party taps once per run, fixing false `unverified` warnings when Homebrew's local API cache is behind `formulae.brew.sh`.
+- On macOS, `mas` upgrades now run with `HelperSudo` so `aiup fleet` inherits the local coordinator's sudo ticket instead of deferring App Store updates with a missing-terminal error.
+- PyPI version checks now stream `/pypi/<pkg>/json` up to 16 MiB, extract `info.version` early as soon as the top-level `info` block closes, and cache a compact 30-byte JSON entry with the response ETag. Large packages such as `pymobiledevice3`, `uv`, and `ruff` no longer fail the 1 MiB response cap.
+- Fleet TUI now shows a calm `Waiting` state (with paused local elapsed time) while the local coordinator waits at the `transport-last` barrier for remote hosts to finish before updating Tailscale. Fleet snapshots share `Arc` log buffers, wrap counting avoids per-frame `Vec<char>` allocations, and `attach` forwards validated spool lines directly without redundant re-encoding.
+- Engine and provider efficiency: HTTP disk cache now short-circuits fresh TTL hits with per-URL singleflight coalescing and non-fsync atomic cache writes; Homebrew API parsing uses streaming typed structs in `spawn_blocking` (cutting peak macOS RSS by ~150 to 250 MiB); `which()` short-circuits on the first hit; read-only subprocesses skip `combined` buffer duplication; HTTP check workers decouple from slow CLI permits; post-update coverage reuses inventory memoization; cache cleanup runs concurrently for touched managers only; `apt-get` upgrades batch into one command; and VS Code, Go, npm provenance, and Linux system probes run in parallel.
+
 ## 2026.12.31-01
 
 - On macOS and Linux, aiup links verified npm commands into your local bin directory without replacing existing files. It cleans up its own links when a command goes away. On Windows, it appends the npm directory to your user PATH. Restart your terminal. An older copy can still come first.

@@ -25,6 +25,7 @@ pub struct Config {
     pub log_limit: usize,
     pub heartbeat_seconds: u64,
     pub check_workers: usize,
+    pub http_check_workers: usize,
     pub tui_prefetch_workers: usize,
     pub inventory_cache_ttl: u64,
     pub tui_cache_ttl: u64,
@@ -73,6 +74,11 @@ impl Config {
             None => (cpus / 2).clamp(2, 6),
         };
 
+        let http_check_workers = match parse_ascii_usize(&get, "AIUP_HTTP_CHECK_WORKERS") {
+            Some(v) => v.clamp(2, 32),
+            None => 16,
+        };
+
         let log_limit = parse_ascii_usize(&get, "AIUP_LOG_LIMIT")
             .unwrap_or(20)
             .clamp(1, 100);
@@ -109,6 +115,7 @@ impl Config {
             log_limit,
             heartbeat_seconds,
             check_workers,
+            http_check_workers,
             tui_prefetch_workers,
             inventory_cache_ttl: parse_ascii_u64(&get, "AIUP_INVENTORY_CACHE_TTL").unwrap_or(300),
             tui_cache_ttl: parse_ascii_u64(&get, "AIUP_TUI_CACHE_TTL").unwrap_or(300),

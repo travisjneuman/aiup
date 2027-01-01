@@ -417,9 +417,96 @@ fn cmp_char_segment(one: &[char], two: &[char], digits: bool) -> Ordering {
     one.cmp(two)
 }
 
+fn scan_byte_segment(bytes: &[u8], start: usize, digits: bool) -> usize {
+    let mut end = start;
+    while end < bytes.len() {
+        let ok = if digits {
+            bytes[end].is_ascii_digit()
+        } else {
+            bytes[end].is_ascii_alphabetic()
+        };
+        if !ok {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
+fn cmp_byte_segment(one: &[u8], two: &[u8], digits: bool) -> Ordering {
+    if digits {
+        let s1 = one
+            .iter()
+            .position(|&b| b != b'0')
+            .map_or(&one[one.len()..], |idx| &one[idx..]);
+        let s2 = two
+            .iter()
+            .position(|&b| b != b'0')
+            .map_or(&two[two.len()..], |idx| &two[idx..]);
+        return s1.len().cmp(&s2.len()).then_with(|| s1.cmp(s2));
+    }
+    one.cmp(two)
+}
+
+fn alpm_segment_cmp_ascii(ab: &[u8], bb: &[u8]) -> Ordering {
+    let mut i = 0;
+    let mut j = 0;
+
+    while i < ab.len() && j < bb.len() {
+        let start_i = i;
+        let start_j = j;
+        while i < ab.len() && !ab[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        while j < bb.len() && !bb[j].is_ascii_alphanumeric() {
+            j += 1;
+        }
+        if i >= ab.len() || j >= bb.len() {
+            break;
+        }
+        let sep_a = i - start_i;
+        let sep_b = j - start_j;
+        if sep_a != sep_b {
+            return sep_a.cmp(&sep_b);
+        }
+        let digits = ab[i].is_ascii_digit();
+        let end_i = scan_byte_segment(ab, i, digits);
+        let end_j = scan_byte_segment(bb, j, digits);
+        if end_j == j {
+            return if digits {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            };
+        }
+        let ord = cmp_byte_segment(&ab[i..end_i], &bb[j..end_j], digits);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+        i = end_i;
+        j = end_j;
+    }
+
+    if i >= ab.len() && j >= bb.len() {
+        return Ordering::Equal;
+    }
+    let rest_a = ab.get(i).copied();
+    let rest_b = bb.get(j).copied();
+    let a_is_alpha = rest_a.is_some_and(|b| b.is_ascii_alphabetic());
+    let b_is_alpha = rest_b.is_some_and(|b| b.is_ascii_alphabetic());
+    if (rest_a.is_none() && !b_is_alpha) || a_is_alpha {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    }
+}
+
 fn alpm_segment_cmp(a: &str, b: &str) -> Ordering {
     if a == b {
         return Ordering::Equal;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return alpm_segment_cmp_ascii(a.as_bytes(), b.as_bytes());
     }
     let ac: Vec<char> = a.chars().collect();
     let bc: Vec<char> = b.chars().collect();
@@ -498,9 +585,83 @@ pub fn alpm_vercmp(a: &str, b: &str) -> Ordering {
     Ordering::Equal
 }
 
+fn rpm_segment_cmp_ascii(ab: &[u8], bb: &[u8]) -> Ordering {
+    let mut i = 0;
+    let mut j = 0;
+
+    while i < ab.len() || j < bb.len() {
+        while i < ab.len() && !ab[i].is_ascii_alphanumeric() && ab[i] != b'~' && ab[i] != b'^' {
+            i += 1;
+        }
+        while j < bb.len() && !bb[j].is_ascii_alphanumeric() && bb[j] != b'~' && bb[j] != b'^' {
+            j += 1;
+        }
+        let ca = ab.get(i).copied();
+        let cb = bb.get(j).copied();
+        if ca == Some(b'~') || cb == Some(b'~') {
+            if ca != Some(b'~') {
+                return Ordering::Greater;
+            }
+            if cb != Some(b'~') {
+                return Ordering::Less;
+            }
+            i += 1;
+            j += 1;
+            continue;
+        }
+        if ca == Some(b'^') || cb == Some(b'^') {
+            if ca.is_none() {
+                return Ordering::Less;
+            }
+            if cb.is_none() {
+                return Ordering::Greater;
+            }
+            if ca != Some(b'^') {
+                return Ordering::Greater;
+            }
+            if cb != Some(b'^') {
+                return Ordering::Less;
+            }
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let (Some(ca), Some(_)) = (ca, cb) else {
+            break;
+        };
+        let digits = ca.is_ascii_digit();
+        let end_i = scan_byte_segment(ab, i, digits);
+        let end_j = scan_byte_segment(bb, j, digits);
+        if end_j == j {
+            return if digits {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            };
+        }
+        let ord = cmp_byte_segment(&ab[i..end_i], &bb[j..end_j], digits);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+        i = end_i;
+        j = end_j;
+    }
+
+    if i >= ab.len() && j >= bb.len() {
+        Ordering::Equal
+    } else if i >= ab.len() {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    }
+}
+
 fn rpm_segment_cmp(a: &str, b: &str) -> Ordering {
     if a == b {
         return Ordering::Equal;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return rpm_segment_cmp_ascii(a.as_bytes(), b.as_bytes());
     }
     let ac: Vec<char> = a.chars().collect();
     let bc: Vec<char> = b.chars().collect();
@@ -624,7 +785,71 @@ fn dpkg_char_order(c: Option<char>) -> i32 {
     }
 }
 
+fn dpkg_byte_order(b: Option<u8>) -> i32 {
+    match b {
+        None => 0,
+        Some(ch) if ch.is_ascii_digit() => 0,
+        Some(ch) if ch.is_ascii_alphabetic() => ch as i32,
+        Some(b'~') => -1,
+        Some(ch) => (ch as i32) + 256,
+    }
+}
+
+fn dpkg_part_cmp_ascii(ab: &[u8], bb: &[u8]) -> Ordering {
+    let mut i = 0;
+    let mut j = 0;
+
+    while i < ab.len() || j < bb.len() {
+        while (i < ab.len() && !ab[i].is_ascii_digit())
+            || (j < bb.len() && !bb[j].is_ascii_digit())
+        {
+            let ao = dpkg_byte_order(ab.get(i).copied());
+            let bo = dpkg_byte_order(bb.get(j).copied());
+            if ao != bo {
+                return ao.cmp(&bo);
+            }
+            i += 1;
+            j += 1;
+        }
+        while i < ab.len() && ab[i] == b'0' {
+            i += 1;
+        }
+        while j < bb.len() && bb[j] == b'0' {
+            j += 1;
+        }
+        let mut first_diff = Ordering::Equal;
+        while i < ab.len()
+            && ab[i].is_ascii_digit()
+            && j < bb.len()
+            && bb[j].is_ascii_digit()
+        {
+            if first_diff == Ordering::Equal {
+                first_diff = ab[i].cmp(&bb[j]);
+            }
+            i += 1;
+            j += 1;
+        }
+        if i < ab.len() && ab[i].is_ascii_digit() {
+            return Ordering::Greater;
+        }
+        if j < bb.len() && bb[j].is_ascii_digit() {
+            return Ordering::Less;
+        }
+        if first_diff != Ordering::Equal {
+            return first_diff;
+        }
+    }
+
+    Ordering::Equal
+}
+
 fn dpkg_part_cmp(a: &str, b: &str) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return dpkg_part_cmp_ascii(a.as_bytes(), b.as_bytes());
+    }
     let ac: Vec<char> = a.chars().collect();
     let bc: Vec<char> = b.chars().collect();
     let mut i = 0;

@@ -82,9 +82,79 @@ pub fn init_process() {
     term::init_terminal();
 }
 
+#[cfg(unix)]
+fn is_unix_exec(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(p)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn is_windows_exec(p: &Path) -> bool {
+    if let Ok(m) = fs::metadata(p) {
+        return m.is_file();
+    }
+    // App Execution Aliases are reparse points that `metadata` can reject.
+    fs::symlink_metadata(p)
+        .map(|m| !m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
 /// Finds the first executable matching `cmd` in `PATH` (handling Windows `PATHEXT`).
 pub fn which(cmd: &str) -> Option<PathBuf> {
-    which_all(cmd).into_iter().next()
+    if cmd.is_empty() || cmd.contains('\0') {
+        return None;
+    }
+
+    #[cfg(unix)]
+    {
+        if cmd.contains('/') {
+            let p = PathBuf::from(cmd);
+            return is_unix_exec(&p).then_some(p);
+        }
+
+        let path_var = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(cmd);
+            if is_unix_exec(&candidate) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    #[cfg(windows)]
+    {
+        let pathext = windows_pathext();
+        if cmd.contains('\\') || cmd.contains('/') || cmd.contains(':') {
+            return windows_executable_candidates(Path::new(cmd), &pathext)
+                .into_iter()
+                .find(|candidate| is_windows_exec(candidate));
+        }
+
+        let path_var = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let base = dir.join(cmd);
+            for candidate in windows_executable_candidates(&base, &pathext) {
+                if is_windows_exec(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
 }
 
 /// Finds all executables matching `cmd` across `PATH` in search order.
@@ -95,17 +165,9 @@ pub fn which_all(cmd: &str) -> Vec<PathBuf> {
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-
-        let is_exec = |p: &Path| -> bool {
-            fs::metadata(p)
-                .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-                .unwrap_or(false)
-        };
-
         if cmd.contains('/') {
             let p = PathBuf::from(cmd);
-            return if is_exec(&p) { vec![p] } else { Vec::new() };
+            return if is_unix_exec(&p) { vec![p] } else { Vec::new() };
         }
 
         let Some(path_var) = std::env::var_os("PATH") else {
@@ -117,7 +179,7 @@ pub fn which_all(cmd: &str) -> Vec<PathBuf> {
                 continue;
             }
             let candidate = dir.join(cmd);
-            if is_exec(&candidate) {
+            if is_unix_exec(&candidate) {
                 found.push(candidate);
             }
         }
@@ -127,19 +189,9 @@ pub fn which_all(cmd: &str) -> Vec<PathBuf> {
     #[cfg(windows)]
     {
         let pathext = windows_pathext();
-        let is_exec_file = |p: &Path| -> bool {
-            if let Ok(m) = fs::metadata(p) {
-                return m.is_file();
-            }
-            // App Execution Aliases are reparse points that `metadata` can reject.
-            fs::symlink_metadata(p)
-                .map(|m| !m.is_dir() && !m.file_type().is_symlink())
-                .unwrap_or(false)
-        };
-
         if cmd.contains('\\') || cmd.contains('/') || cmd.contains(':') {
             for candidate in windows_executable_candidates(Path::new(cmd), &pathext) {
-                if is_exec_file(&candidate) {
+                if is_windows_exec(&candidate) {
                     return vec![candidate];
                 }
             }
@@ -156,7 +208,7 @@ pub fn which_all(cmd: &str) -> Vec<PathBuf> {
             }
             let base = dir.join(cmd);
             for candidate in windows_executable_candidates(&base, &pathext) {
-                if is_exec_file(&candidate) {
+                if is_windows_exec(&candidate) {
                     found.push(candidate);
                     break;
                 }

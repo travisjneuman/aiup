@@ -169,6 +169,12 @@ pub(crate) async fn coverage_diff_with_incomplete(
     Ok((diff, incomplete))
 }
 
+async fn collect_coverage_inventory(
+    ctx: &EngineContext,
+) -> Result<(crate::detect::Inventory, Vec<String>)> {
+    crate::detect::collect_inventory_with_memo(ctx, ctx.provider_ctx.refresh).await
+}
+
 pub(crate) async fn coverage_with_inventory(
     ctx: &EngineContext,
     save: bool,
@@ -181,17 +187,12 @@ pub(crate) async fn coverage_with_inventory(
             value.get("schema").and_then(Value::as_str) == Some("aiup-seen-v1")
                 || value.get("platform").and_then(Value::as_str) == Some(platform)
         });
-    // Run provider target discovery first so session-level launch diagnostics
-    // (such as winget os error 1920) populate ctx.memo before detection runs.
+    // Run provider target discovery first so provider inventories and session-level
+    // launch diagnostics (such as winget os error 1920) populate ctx.provider_ctx.memo
+    // before detection runs.
     let (targets, mut failed_providers, mut unknown_failure) =
         plan::installed_targets_with_errors(ctx).await?;
-    let (inventory, detect_warnings) = crate::detect::collect_inventory_with_warnings(
-        &ctx.provider_ctx,
-        &ctx.catalog,
-        &ctx.registry,
-        ctx.provider_ctx.refresh,
-    )
-    .await?;
+    let (inventory, detect_warnings) = collect_coverage_inventory(ctx).await?;
     for warning in &detect_warnings {
         if let Some(provider) = warning
             .strip_prefix("Could not read ")

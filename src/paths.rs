@@ -186,6 +186,10 @@ impl Paths {
         write_private_atomic(path, data)
     }
 
+    pub fn write_private_atomic_nosync(path: &Path, data: &[u8]) -> Result<()> {
+        write_private_atomic_nosync(path, data)
+    }
+
     pub fn home_dir() -> Result<PathBuf> {
         home_dir()
     }
@@ -452,6 +456,16 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
 /// Atomically writes `data` to `path` via a mode 0600 sibling temp file and rename.
 /// Refuses symbolic links at the target path and parent directory.
 pub fn write_private_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    write_private_atomic_impl(path, data, true)
+}
+
+/// Atomically writes `bytes` to `path` via a mode 0600 sibling temp file and rename
+/// without calling `sync_all`. Intended for rebuildable caches.
+pub fn write_private_atomic_nosync(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_private_atomic_impl(path, bytes, false)
+}
+
+fn write_private_atomic_impl(path: &Path, data: &[u8], sync: bool) -> Result<()> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -510,7 +524,9 @@ pub fn write_private_atomic(path: &Path, data: &[u8]) -> Result<()> {
 
     let write_res = (|| -> Result<()> {
         file.write_all(data)?;
-        file.sync_all()?;
+        if sync {
+            file.sync_all()?;
+        }
         Ok(())
     })();
 

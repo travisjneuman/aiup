@@ -1,6 +1,7 @@
 //! Live fleet progress table and per-host log drawer.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
@@ -67,10 +68,14 @@ pub fn watch(
                     .selected()
                     .and_then(|index| hosts.get(index))
                     .map(|host| host.host.clone());
-                let old_lines = selected_host
-                    .as_deref()
-                    .and_then(|name| hosts.iter().find(|item| item.host == name))
-                    .map(|item| item.log_lines.clone());
+                let old_lines = if log.open && log.top.is_some() {
+                    selected_host
+                        .as_deref()
+                        .and_then(|name| hosts.iter().find(|item| item.host == name))
+                        .map(|item| Arc::clone(&item.log_lines))
+                } else {
+                    None
+                };
                 hosts = receiver.borrow_and_update().clone();
                 selected.select(
                     selected_host
@@ -85,8 +90,8 @@ pub fn watch(
                         if let Some(updated) = hosts.iter().find(|item| item.host == name) {
                             log.top = Some(adjust_log_top(
                                 top,
-                                old,
-                                &updated.log_lines,
+                                old.as_slice(),
+                                updated.log_lines.as_slice(),
                                 log.inner_width,
                             ));
                         }
@@ -243,7 +248,12 @@ pub fn watch(
     }
 }
 
-fn adjust_log_top(top: usize, old_lines: &[String], new_lines: &[String], inner_width: u16) -> usize {
+fn adjust_log_top(
+    top: usize,
+    old_lines: &[Arc<str>],
+    new_lines: &[Arc<str>],
+    inner_width: u16,
+) -> usize {
     if old_lines.is_empty() || new_lines.starts_with(old_lines) {
         return top;
     }
@@ -259,28 +269,22 @@ fn adjust_log_top(top: usize, old_lines: &[String], new_lines: &[String], inner_
 }
 
 fn update_clocks(
-    clocks: &mut BTreeMap<String, (u64, Instant)>,
+    clocks: &mut BTreeMap<String, (u64, FleetHostPhase, Instant)>,
     hosts: &[FleetHostState],
     now: Instant,
 ) {
     for host in hosts {
         let clock = clocks
             .entry(host.host.clone())
-            .or_insert((host.elapsed_secs, now));
-        if clock.0 != host.elapsed_secs {
-            *clock = (host.elapsed_secs, now);
+            .or_insert((host.elapsed_secs, host.phase, now));
+        if clock.0 != host.elapsed_secs || clock.1 != host.phase {
+            *clock = (host.elapsed_secs, host.phase, now);
         }
     }
 }
 
 fn terminal_phase(phase: FleetHostPhase) -> bool {
-    matches!(
-        phase,
-        FleetHostPhase::Done
-            | FleetHostPhase::Failed
-            | FleetHostPhase::CouldNotConnect
-            | FleetHostPhase::DisconnectedActive
-    )
+    phase.is_terminal()
 }
 
 fn phase_label(
@@ -326,6 +330,15 @@ fn phase_label(
             };
             (frames[spinner % frames.len()], Color::Cyan, true)
         }
+        FleetHostPhase::Waiting => {
+            let label = match (ascii, compact) {
+                (false, false) => "◷ Waiting",
+                (true, false) => "~ Waiting",
+                (false, true) => "◷ Wait",
+                (true, true) => "~ Wait",
+            };
+            (label, Color::Yellow, false)
+        }
         FleetHostPhase::Reconnecting => {
             let label = match (ascii, compact) {
                 (false, false) => "↻ Reconnecting",
@@ -363,6 +376,7 @@ fn fleet_title(hosts: &[FleetHostState], width: u16) -> String {
         match host.phase {
             FleetHostPhase::Connecting
             | FleetHostPhase::Running
+            | FleetHostPhase::Waiting
             | FleetHostPhase::Reconnecting => active += 1,
             FleetHostPhase::Done => done += 1,
             FleetHostPhase::Failed | FleetHostPhase::CouldNotConnect => failed += 1,
@@ -399,7 +413,7 @@ fn draw(
     selected: &mut TableState,
     log: &mut LogViewState,
     spinner: usize,
-    clocks: &BTreeMap<String, (u64, Instant)>,
+    clocks: &BTreeMap<String, (u64, FleetHostPhase, Instant)>,
     color: bool,
     ascii: bool,
 ) {
@@ -444,7 +458,9 @@ fn draw(
             } else if host.phase == FleetHostPhase::DisconnectedActive {
                 "Remote run may still be active"
             } else if host.phase == FleetHostPhase::Running {
-                host.log_lines.last().map_or("Starting", String::as_str)
+                host.log_lines
+                    .last()
+                    .map_or("Starting", AsRef::<str>::as_ref)
             } else {
                 ""
             };
@@ -495,12 +511,12 @@ fn draw(
                 cells.push(Cell::from(bar));
             }
             if show_elapsed {
-                let elapsed = if terminal_phase(host.phase) {
+                let elapsed = if terminal_phase(host.phase) || host.phase == FleetHostPhase::Waiting {
                     host.elapsed_secs
                 } else {
                     let extra = clocks
                         .get(&host.host)
-                        .map_or(0, |(_, instant)| instant.elapsed().as_secs());
+                        .map_or(0, |(_, _, instant)| instant.elapsed().as_secs());
                     host.elapsed_secs.saturating_add(extra)
                 };
                 cells.push(Cell::from(format!("{}:{:02}", elapsed / 60, elapsed % 60)));
@@ -567,7 +583,7 @@ fn draw(
             } else {
                 host.log_lines
                     .iter()
-                    .map(|line| Line::from(line.as_str()))
+                    .map(|line| Line::from(AsRef::<str>::as_ref(line)))
                     .collect()
             };
             let total_visual = wrapped_line_count(&text, inner_w);

@@ -1,4 +1,4 @@
-# Catalog (2026.12.31-01)
+# Catalog (2027.01.01-01)
 
 Generated from `aiup catalog --markdown`.
 

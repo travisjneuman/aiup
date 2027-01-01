@@ -7,13 +7,14 @@ use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
 use crate::catalog::Catalog;
 use crate::model::{PackageRecord, PlatformKind};
-use crate::paths::{home_dir, write_private_atomic};
+use crate::paths::{Paths, home_dir};
 use crate::providers::lang_js::{NpmPackageCopy, npm_modules, npm_package_copies, npm_roots};
 use crate::providers::{ProviderContext, ProviderRegistry};
 use crate::timeutil::unix_secs;
@@ -159,7 +160,7 @@ impl Sources {
         }
     }
 
-    pub(super) fn fingerprint(&self, catalog: &Catalog, registry: &ProviderRegistry) -> u64 {
+    pub(super) fn fingerprint(&self, catalog: &Catalog, provider_names: &[&str]) -> u64 {
         let mut state = DefaultHasher::new();
         // Increment this when changing the cache's merge or on-disk format.
         3_u8.hash(&mut state);
@@ -206,8 +207,8 @@ impl Sources {
         ] {
             env::var_os(key).hash(&mut state);
         }
-        for provider in registry.all() {
-            provider.name().hash(&mut state);
+        for name in provider_names {
+            name.hash(&mut state);
         }
         catalog.version.hash(&mut state);
         for entry in catalog.all_for_platform(self.platform) {
@@ -468,6 +469,16 @@ impl Sources {
     }
 }
 
+pub(super) async fn fingerprint_blocking(
+    sources: Arc<Sources>,
+    catalog: Arc<Catalog>,
+    provider_names: Arc<[&'static str]>,
+) -> Option<u64> {
+    tokio::task::spawn_blocking(move || sources.fingerprint(&catalog, &provider_names))
+        .await
+        .ok()
+}
+
 fn env_path(key: &str) -> Option<PathBuf> {
     env::var_os(key).filter(|value| !value.is_empty()).map(PathBuf::from)
 }
@@ -656,7 +667,10 @@ pub(super) fn save_cache(ctx: &ProviderContext, fingerprint: u64, inventory: &In
         return;
     }
     if let Ok(data) = serde_json::to_vec(&Cache { fingerprint, inventory }) {
-        let _ = write_private_atomic(&ctx.paths.cache_dir.join("inventory-cache.json"), &data);
+        let _ = Paths::write_private_atomic_nosync(
+            &ctx.paths.cache_dir.join("inventory-cache.json"),
+            &data,
+        );
     }
 }
 

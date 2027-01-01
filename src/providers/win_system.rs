@@ -26,6 +26,9 @@ use crate::versions::version_is_greater;
 
 const READ_TIMEOUT: u64 = 120;
 const STEP_TIMEOUT: u64 = 3600;
+const WINGET_SYSTEM_STEP_TIMEOUT: u64 = 420;
+const WINGET_SINGLE_STEP_TIMEOUT: u64 = 600;
+const WINGET_IDLE_TIMEOUT: u64 = 180;
 const MAX_OUTPUT: usize = 8 * 1024 * 1024;
 
 /// Providers available for registration on Windows.
@@ -166,6 +169,7 @@ async fn powershell_read(exe: &str, script: &str, timeout_secs: u64) -> Result<R
         max_bytes: MAX_OUTPUT,
         detach_tty: true,
         detect_prompts: false,
+        capture_combined: false,
         ..RunOptions::default()
     };
     run_command(exe, &powershell_args(script), &options, None).await
@@ -225,9 +229,25 @@ struct WingetProvider;
 
 const WINGET_READ_FLAGS: &[&str] = &["--accept-source-agreements", "--disable-interactivity"];
 const WINGET_EMPTY_CODES: &[i32] = &[0, 0x8A15_0014u32 as i32, 0x8A15_002Bu32 as i32];
+const WINGET_UPGRADE_OK_CODES: &[i32] = &[
+    0x8A15_002Bu32 as i32,
+    0x8A15_004Fu32 as i32,
+    0x8A15_0050u32 as i32,
+    0x8A15_0068u32 as i32,
+    0x8A15_008Eu32 as i32,
+    0x8A15_0109u32 as i32,
+    0x8A15_010Au32 as i32,
+    0x8A15_010Bu32 as i32,
+];
 // Refreshing package lists cannot repair an inaccessible executable in this session.
-const WINGET_LAUNCH_ERROR_KEY: &str = "session:winget:launch_error";
+pub(crate) const WINGET_LAUNCH_ERROR_KEY: &str = "session:winget:launch_error";
 const WINGET_LAUNCH_GATE_KEY: &str = "session:winget:launch_gate";
+
+#[derive(Debug, Clone)]
+pub(crate) struct WingetLaunchError {
+    pub(crate) message: String,
+    pub(crate) ssh_session_blocked: bool,
+}
 
 struct WingetLaunchGate {
     ready: AtomicBool,
@@ -253,20 +273,25 @@ fn is_winget_launch_1920(err: &AiupError) -> bool {
     matches!(err, AiupError::Io(io_err) if io_err.raw_os_error() == Some(1920))
 }
 
-fn winget_launch_1920_message(ctx: &ProviderContext, exe: &str) -> String {
+fn winget_launch_1920_error(ctx: &ProviderContext, exe: &str) -> WingetLaunchError {
     let is_alias = exe.to_ascii_lowercase().contains("windowsapps");
-    match (is_alias, ctx.is_ssh()) {
+    let ssh_session_blocked = is_alias && ctx.is_ssh();
+    let message = match (is_alias, ctx.is_ssh()) {
         (true, true) => "Windows could not start winget over SSH (os error 1920). The WindowsApps alias may be inaccessible in this session. Try a local terminal.".into(),
         (true, false) => "Windows could not start winget (os error 1920). Check the WindowsApps alias and App Installer.".into(),
         (false, _) => "Windows could not start winget.exe (os error 1920). Check the executable and App Installer.".into(),
+    };
+    WingetLaunchError {
+        message,
+        ssh_session_blocked,
     }
 }
 
-async fn remembered_winget_launch_error(ctx: &ProviderContext) -> Option<AiupError> {
+async fn remembered_winget_launch_error(ctx: &ProviderContext) -> Option<WingetLaunchError> {
     ctx.memo
-        .get::<String>(WINGET_LAUNCH_ERROR_KEY)
+        .get::<WingetLaunchError>(WINGET_LAUNCH_ERROR_KEY)
         .await
-        .map(|message| AiupError::Other((*message).clone()))
+        .map(|err| (*err).clone())
 }
 
 async fn winget_read(
@@ -276,7 +301,7 @@ async fn winget_read(
     description: &str,
 ) -> Result<RunOutput> {
     if let Some(err) = remembered_winget_launch_error(ctx).await {
-        return Err(err);
+        return Err(AiupError::Other(err.message));
     }
     let gate = winget_launch_gate(ctx).await?;
     let initial_guard = if gate.ready.load(Ordering::Acquire) {
@@ -284,7 +309,7 @@ async fn winget_read(
     } else {
         let guard = gate.initial.lock().await;
         if let Some(err) = remembered_winget_launch_error(ctx).await {
-            return Err(err);
+            return Err(AiupError::Other(err.message));
         }
         if gate.ready.load(Ordering::Acquire) {
             drop(guard);
@@ -302,8 +327,9 @@ async fn winget_read(
             Ok(output)
         }
         Err(err) if is_winget_launch_1920(&err) => {
-            let message = winget_launch_1920_message(ctx, exe);
-            ctx.memo.insert(WINGET_LAUNCH_ERROR_KEY, message.clone()).await;
+            let launch = winget_launch_1920_error(ctx, exe);
+            let message = launch.message.clone();
+            ctx.memo.insert(WINGET_LAUNCH_ERROR_KEY, launch).await;
             Err(AiupError::Other(message))
         }
         Err(err) => Err(err),
@@ -467,7 +493,7 @@ fn parse_winget(output: &str, upgrades: bool) -> Vec<WingetRow> {
 impl WingetProvider {
     async fn rows(&self, ctx: &ProviderContext, upgrades: bool) -> Result<Arc<Vec<WingetRow>>> {
         if let Some(err) = remembered_winget_launch_error(ctx).await {
-            return Err(err);
+            return Err(AiupError::Other(err.message));
         }
         let (key, verb) = if upgrades {
             ("provider:winget:outdated", "upgrade")
@@ -485,7 +511,10 @@ impl WingetProvider {
 
     async fn action(&self, ctx: &ProviderContext, target: &Target, kind: &str, verb: &str) -> Result<Action> {
         if let Some(err) = remembered_winget_launch_error(ctx).await {
-            return Err(err);
+            if err.ssh_session_blocked {
+                return Ok(empty_action(target, kind, err.message, Some("deferred")));
+            }
+            return Err(AiupError::Other(err.message));
         }
         let exe = winget(ctx).ok_or_else(|| AiupError::PlatformUnsupported("Winget is unavailable.".into()))?;
         let (source, id) = winget_spec(target)
@@ -504,40 +533,20 @@ impl WingetProvider {
         } else {
             ExecutionLane::System
         };
-        let step = make_step(exe, argv, Privilege::None, STEP_TIMEOUT, format!("winget {verb} {id}"));
+        let mut step = make_step(
+            exe,
+            argv,
+            Privilege::None,
+            WINGET_SINGLE_STEP_TIMEOUT,
+            format!("winget {verb} {id}"),
+        );
+        step.idle_timeout_secs = Some(WINGET_IDLE_TIMEOUT);
+        if verb == "upgrade" {
+            step.allow_exit_codes = WINGET_UPGRADE_OK_CODES.to_vec();
+        }
         Ok(single_step_action(target, kind, step, lane))
     }
 }
-
-// One invocation per package keeps later upgrades running after an installer
-// failure. Send data through the environment instead of interpolating PS code.
-const WINGET_UPGRADE_BATCH: &str = r#"
-$ErrorActionPreference='Continue'
-$failed=$false
-foreach($id in ($env:AIUP_WINGET_IDS -split "\n")){
-    if(!$id){continue}
-    Write-Output "Upgrading $id."
-    $LASTEXITCODE=1
-    & $env:AIUP_WINGET_EXE upgrade --id $id --exact --source winget --accept-package-agreements --accept-source-agreements --silent --disable-interactivity
-    $code=$LASTEXITCODE
-    $hex='0x{0:X8}' -f [int]$code
-    $state=switch($hex){
-        '0x00000000' { 'updated' }
-        '0x8A15002B' { 'unchanged' }
-        '0x8A15004F' { 'unchanged' }
-        '0x8A150050' { 'skipped' }
-        '0x8A150068' { 'skipped' }
-        '0x8A15008E' { 'skipped' }
-        '0x8A15010A' { 'deferred' }
-        '0x8A150109' { 'updated' }
-        '0x8A15010B' { 'updated' }
-        default { $failed=$true; 'failed' }
-    }
-    Write-Output "winget result: $id | $state | $hex"
-}
-if($failed){exit 1}
-exit 0
-"#;
 
 impl Provider for WingetProvider {
     fn name(&self) -> &'static str { "winget" }
@@ -567,7 +576,7 @@ impl Provider for WingetProvider {
             }
             // A narrow read also recovers IDs truncated in the bulk table.
             if let Some(err) = remembered_winget_launch_error(ctx).await {
-                return Err(err);
+                return Err(AiupError::Other(err.message));
             }
             let key = format!("provider:winget:item:{source}:{}", id.to_ascii_lowercase());
             let row = ctx.memo.get_or_try_init(&key, || async {
@@ -637,12 +646,30 @@ impl Provider for WingetProvider {
 
     fn system_upgrade<'a>(&'a self, ctx: &'a ProviderContext) -> BoxFuture<'a, Result<Option<Action>>> {
         Box::pin(async move {
+            let target = system_target(self.name());
             if let Some(err) = remembered_winget_launch_error(ctx).await {
-                return Err(err);
+                if err.ssh_session_blocked {
+                    return Ok(Some(empty_action(&target, "update", err.message, Some("deferred"))));
+                }
+                return Err(AiupError::Other(err.message));
             }
             let Some(exe) = winget(ctx) else { return Ok(None); };
-            let target = system_target(self.name());
-            let outdated = self.outdated(ctx).await?;
+            let outdated = match self.outdated(ctx).await {
+                Ok(outdated) => outdated,
+                Err(err) => {
+                    if let Some(launch) = remembered_winget_launch_error(ctx).await {
+                        if launch.ssh_session_blocked {
+                            return Ok(Some(empty_action(
+                                &target,
+                                "update",
+                                launch.message,
+                                Some("deferred"),
+                            )));
+                        }
+                    }
+                    return Err(err);
+                }
+            };
             let (mut ids, mut transport): (Vec<_>, Vec<_>) = outdated.into_keys()
                 .partition(|id| !is_transport_last(id, id));
             let remote = ctx.is_ssh() || ctx.fleet_coordinator;
@@ -665,17 +692,42 @@ impl Provider for WingetProvider {
             } else {
                 ExecutionLane::System
             };
-            let ps = powershell(ctx).ok_or_else(|| {
-                AiupError::PlatformUnsupported("Windows PowerShell is required for Winget system upgrades.".into())
-            })?;
-            let mut step = make_step(
-                ps.as_str(), powershell_args(WINGET_UPGRADE_BATCH), Privilege::None, STEP_TIMEOUT,
-                format!("Upgrade {} Winget packages individually", ids.len()),
-            );
-            step.env = powershell_env(&ps);
-            step.env.insert("AIUP_WINGET_EXE".into(), exe);
-            step.env.insert("AIUP_WINGET_IDS".into(), ids.join("\n"));
-            let mut action = single_step_action(&target, "update", step, lane);
+            let steps: Vec<Step> = ids
+                .into_iter()
+                .map(|id| {
+                    let mut step = make_step(
+                        exe.as_str(),
+                        args(&[
+                            "upgrade",
+                            "--id",
+                            &id,
+                            "--exact",
+                            "--source",
+                            "winget",
+                            "--accept-package-agreements",
+                            "--accept-source-agreements",
+                            "--silent",
+                            "--disable-interactivity",
+                        ]),
+                        Privilege::None,
+                        WINGET_SYSTEM_STEP_TIMEOUT,
+                        format!("winget upgrade {id}"),
+                    );
+                    step.idle_timeout_secs = Some(WINGET_IDLE_TIMEOUT);
+                    step.continue_on_error = true;
+                    step.allow_exit_codes = WINGET_UPGRADE_OK_CODES.to_vec();
+                    step
+                })
+                .collect();
+            let mut action = Action {
+                target,
+                kind: "update".to_owned(),
+                steps,
+                note: String::new(),
+                result: String::new(),
+                system_covered: false,
+                lane,
+            };
             if deferred {
                 action.note = "Tailscale is reserved for the final transport update.".into();
             }
@@ -832,6 +884,7 @@ async fn scoop_read(exe: &str, prefix: &[String], verb: &str) -> Result<RunOutpu
             max_bytes: MAX_OUTPUT,
             detach_tty: true,
             detect_prompts: false,
+            capture_combined: false,
             ..RunOptions::default()
         };
         run_command(exe, &argv, &options, None).await?

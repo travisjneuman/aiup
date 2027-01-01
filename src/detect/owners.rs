@@ -202,20 +202,37 @@ fn windows_npm_shim(
         .filter(|record| record.commands.iter().any(|name| command_key(name) == cmd))
 }
 
+#[cfg(windows)]
+fn windows_pathext() -> &'static [String] {
+    static PATHEXT: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    PATHEXT.get_or_init(|| {
+        let pathext = std::env::var("PATHEXT").unwrap_or_default();
+        let parsed: Vec<String> = pathext
+            .split(';')
+            .map(str::trim)
+            .filter_map(|part| part.strip_prefix('.'))
+            .filter(|part| !part.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if parsed.is_empty() {
+            vec![
+                "exe".to_owned(),
+                "com".to_owned(),
+                "cmd".to_owned(),
+                "bat".to_owned(),
+            ]
+        } else {
+            parsed
+        }
+    })
+}
+
 pub(super) fn command_key(command: &str) -> String {
     #[cfg(windows)]
     {
         let command = command.to_ascii_lowercase();
         let Some((stem, ext)) = command.rsplit_once('.') else { return command; };
-        let pathext = std::env::var("PATHEXT").unwrap_or_default();
-        let mut extensions = pathext.split(';').map(str::trim)
-            .filter_map(|part| part.strip_prefix('.')).filter(|part| !part.is_empty())
-            .peekable();
-        let recognized = if extensions.peek().is_none() {
-            matches!(ext, "exe" | "com" | "cmd" | "bat")
-        } else {
-            extensions.any(|part| part.eq_ignore_ascii_case(ext))
-        };
+        let recognized = windows_pathext().iter().any(|part| part == ext);
         if recognized { stem.to_owned() } else { command }
     }
     #[cfg(not(windows))]

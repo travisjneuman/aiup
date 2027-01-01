@@ -22,7 +22,7 @@ use crate::versions::{bundle_relation, channel_vercmp, upstream_version, version
 
 use super::channels::{
     best_copy, cross_channel_hint, default_provider_channel, entry_targets, has_known_version,
-    resolve_channel_with_errors,
+    mark_channel_warm, provider_available, resolve_channel_with_errors,
 };
 use super::plan::{
     SYSTEM_ORDER, automatic_extras, canonical_package_key, direct_target, target_policy_reason,
@@ -102,7 +102,8 @@ async fn check_work(
         BTreeMap::new()
     };
     let links = Arc::new(Mutex::new((initial_links, false)));
-    let permits = Arc::new(Semaphore::new(ctx.config.check_workers.max(1)));
+    let http_permits = Arc::new(Semaphore::new(ctx.config.http_check_workers.max(1)));
+    let subprocess_permits = Arc::new(Semaphore::new(ctx.config.check_workers.clamp(2, 6)));
     let explicit = !tools.is_empty();
 
     let requested_systems: BTreeSet<&str> = tools.iter()
@@ -134,7 +135,7 @@ async fn check_work(
     };
 
     for (index, id) in work.into_iter().enumerate() {
-        let (ctx, permits, links) = (Arc::clone(ctx), Arc::clone(&permits), Arc::clone(&links));
+        let (ctx, permits, links) = (Arc::clone(ctx), Arc::clone(&http_permits), Arc::clone(&links));
         tasks.spawn(async move {
             let _permit = permits.acquire().await.ok()?;
             let outcome = check_one(&ctx, &id, None, explicit, plan_mode, &links).await?;
@@ -146,11 +147,11 @@ async fn check_work(
         if !tools.is_empty() {
             return Ok::<_, AiupError>((Vec::new(), Vec::new()));
         }
-        let (extra_targets, extra_errors) = automatic_extra_targets(ctx, &permits).await;
+        let (extra_targets, extra_errors) = automatic_extra_targets(ctx, &subprocess_permits).await;
         let mut extra_tasks = JoinSet::new();
         for (index, (target, installed)) in extra_targets.into_iter().enumerate() {
             let id = target.id.clone();
-            let (ctx, permits, links) = (Arc::clone(ctx), Arc::clone(&permits), Arc::clone(&links));
+            let (ctx, permits, links) = (Arc::clone(ctx), Arc::clone(&http_permits), Arc::clone(&links));
             extra_tasks.spawn(async move {
                 let _permit = permits.acquire().await.ok()?;
                 let outcome = check_one(&ctx, &id, Some((target, installed)), false, plan_mode, &links).await?;
@@ -173,9 +174,9 @@ async fn check_work(
 
     let system_future = async {
         if include_system {
-            system_updates_with_permits(ctx, &permits, None).await
+            system_updates_with_permits(ctx, &subprocess_permits, None).await
         } else if !requested_systems.is_empty() {
-            system_updates_with_permits(ctx, &permits, Some(&requested_systems)).await
+            system_updates_with_permits(ctx, &subprocess_permits, Some(&requested_systems)).await
         } else {
             Vec::new()
         }
@@ -362,7 +363,7 @@ async fn automatic_extra_targets(
         let permits = Arc::clone(permits);
         tasks.spawn(async move {
             let _permit = permits.acquire().await.ok()?;
-            if !provider.is_available(&pctx).await {
+            if !provider_available(&pctx, provider.as_ref()).await {
                 return None;
             }
             let result = provider.extras(&pctx).await;
@@ -389,6 +390,9 @@ async fn automatic_extra_targets(
                 continue;
             }
         };
+        if records.iter().any(|record| record.explicit) {
+            mark_channel_warm(&ctx.provider_ctx, manager).await;
+        }
         for record in records {
             let canonical = canonical_package_key(manager, &record.name);
             let raw = record.name.to_ascii_lowercase();
@@ -614,7 +618,7 @@ async fn check_one(
             row.note = "The channel is unavailable or disabled.".into();
             return explicit.then_some(CheckOutcome { row: Some(row), read_errors: Vec::new(), installed_any: false });
         };
-        if !provider.is_available(&ctx.provider_ctx).await {
+        if !provider_available(&ctx.provider_ctx, provider.as_ref()).await {
             row.channel = target.channel.clone();
             row.result = "skipped".into();
             row.note = "The channel is unavailable or disabled.".into();
@@ -736,6 +740,7 @@ async fn check_one(
         return Some(CheckOutcome { row: Some(row), read_errors, installed_any: true });
     }
     let provider = ctx.registry.get(&target.channel)?;
+    mark_channel_warm(&ctx.provider_ctx, &target.channel).await;
     match provider.latest(&ctx.provider_ctx, &target).await {
         Ok(Some(latest)) if !latest.version.is_empty() => {
             row.latest = sanitize_and_redact(&latest.version);
@@ -843,7 +848,7 @@ async fn system_updates_with_permits(
         let permits = Arc::clone(permits);
         tasks.spawn(async move {
             let _permit = permits.acquire().await.ok()?;
-            if !provider.is_available(&ctx).await { return None; }
+            if !provider_available(&ctx, provider.as_ref()).await { return None; }
             let summary = match provider.outdated(&ctx).await {
                 Ok(updates) if updates.is_empty() => return None,
                 Ok(updates) => {

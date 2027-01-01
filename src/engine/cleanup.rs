@@ -1,11 +1,12 @@
 //! Post-update cache cleanup and ownership-checked macOS cleanup.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use tokio::task::JoinSet;
 use walkdir::WalkDir;
 
 use crate::error::{AiupError, Result};
@@ -23,8 +24,22 @@ struct CacheTask {
     cwd: Option<PathBuf>,
 }
 
-pub async fn run_cache_cleanup(ctx: &EngineContext) -> Result<u64> {
-    if !ctx.config.cleanup_caches || ctx.prefs.cleanup != "auto" || ctx.provider_ctx.dry_run {
+fn cache_task_matches(program: &str, updated_channels: &BTreeSet<String>) -> bool {
+    match program {
+        "brew" => updated_channels.contains("brew") || updated_channels.contains("brew-cask"),
+        other => updated_channels.contains(other),
+    }
+}
+
+pub async fn run_cache_cleanup(
+    ctx: &EngineContext,
+    updated_channels: &BTreeSet<String>,
+) -> Result<u64> {
+    if !ctx.config.cleanup_caches
+        || ctx.prefs.cleanup != "auto"
+        || ctx.provider_ctx.dry_run
+        || updated_channels.is_empty()
+    {
         return Ok(0);
     }
     let home = Paths::home_dir()?;
@@ -36,7 +51,10 @@ pub async fn run_cache_cleanup(ctx: &EngineContext) -> Result<u64> {
     ];
     let available: Vec<_> = candidates
         .into_iter()
-        .filter(|task| platform::which(task.program).is_some())
+        .filter(|task| {
+            cache_task_matches(task.program, updated_channels)
+                && platform::which(task.program).is_some()
+        })
         .collect();
     if available.is_empty() {
         return Ok(0);
@@ -50,68 +68,110 @@ pub async fn run_cache_cleanup(ctx: &EngineContext) -> Result<u64> {
             lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
         })
         .collect();
-    let mut freed: u64 = 0;
-    for task in available {
-        if has_active_manager(task.program, &running) {
-            continue;
-        }
-        let stamp = if task.program == "pnpm" {
-            Some(ctx.paths.state_dir.join("pnpm-store-prune.stamp"))
-        } else {
-            None
-        };
-        let _pnpm_lock = if task.program == "pnpm" {
-            Paths::ensure_private_dir(&ctx.paths.state_dir)?;
-            let lock = ctx.paths.state_dir.join("pnpm-store-prune.lock");
-            match PidLock::open(lock) {
-                Ok(lock) => Some(lock),
-                Err(err) => match err {
-                    AiupError::Io(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                    other => return Err(other),
-                },
-            }
-        } else {
-            None
-        };
-        if let Some(stamp) = &stamp {
-            migrate_pnpm_stamp(stamp)?;
-            if fresh(stamp) { continue; }
-        }
-        let mut options = RunOptions {
-            cwd: task.cwd,
-            timeout_secs: ctx.config.run_provider_timeout.max(1),
-            max_bytes: 32 * 1024,
-            detach_tty: true,
-            detect_prompts: false,
-            ..RunOptions::default()
-        };
-        if task.program == "brew" {
-            options.env.push(("HOMEBREW_NO_AUTO_UPDATE".into(), "1".into()));
-            options.env.push(("HOMEBREW_NO_ENV_HINTS".into(), "1".into()));
-        }
-        let locate = task.locate.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-        let Ok(output) = run_command(task.program, &locate, &options, None).await else { continue };
-        if output.exit_code != 0 || output.timed_out {
-            continue;
-        }
-        let Some(dir) = cache_path(output.stdout.trim(), &home) else { continue };
-        if !dir.is_dir() {
+    let eligible: Vec<_> = available
+        .into_iter()
+        .filter(|task| !has_active_manager(task.program, &running))
+        .collect();
+    if eligible.is_empty() {
+        return Ok(0);
+    }
+
+    let state_dir = ctx.paths.state_dir.clone();
+    let locate_timeout = ctx.config.run_provider_timeout.max(1);
+    let mut tasks = JoinSet::new();
+    for task in eligible {
+        let home = home.clone();
+        let state_dir = state_dir.clone();
+        tasks.spawn(async move {
+            let stamp = if task.program == "pnpm" {
+                Some(state_dir.join("pnpm-store-prune.stamp"))
+            } else {
+                None
+            };
+            let _pnpm_lock = if task.program == "pnpm" {
+                Paths::ensure_private_dir(&state_dir)?;
+                let lock = state_dir.join("pnpm-store-prune.lock");
+                match PidLock::open(lock) {
+                    Ok(lock) => Some(lock),
+                    Err(err) => match err {
+                        AiupError::Io(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                            return Ok::<u64, AiupError>(0);
+                        }
+                        other => return Err(other),
+                    },
+                }
+            } else {
+                None
+            };
             if let Some(stamp) = &stamp {
-                Paths::write_private_atomic(stamp, b"")?;
+                migrate_pnpm_stamp(stamp)?;
+                if fresh(stamp) {
+                    return Ok(0);
+                }
             }
-            continue;
-        }
-        let before = size(&dir).await;
-        options.timeout_secs = 600;
-        let prune = task.prune.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-        let Ok(output) = run_command(task.program, &prune, &options, None).await else { continue };
-        let after = size(&dir).await;
-        freed = freed.saturating_add(before.saturating_sub(after));
-        if let Some(stamp) = &stamp {
-            if output.exit_code == 0 && !output.timed_out {
-                Paths::write_private_atomic(stamp, b"")?;
+            let mut options = RunOptions {
+                cwd: task.cwd,
+                timeout_secs: locate_timeout,
+                max_bytes: 32 * 1024,
+                detach_tty: true,
+                detect_prompts: false,
+                ..RunOptions::default()
+            };
+            if task.program == "brew" {
+                options.env.push(("HOMEBREW_NO_AUTO_UPDATE".into(), "1".into()));
+                options.env.push(("HOMEBREW_NO_ENV_HINTS".into(), "1".into()));
+            }
+            let locate = task.locate.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+            let Ok(output) = run_command(task.program, &locate, &options, None).await else {
+                return Ok(0);
+            };
+            if output.exit_code != 0 || output.timed_out {
+                return Ok(0);
+            }
+            let Some(dir) = cache_path(output.stdout.trim(), &home) else {
+                return Ok(0);
+            };
+            if !dir.is_dir() {
+                if let Some(stamp) = &stamp {
+                    Paths::write_private_atomic(stamp, b"")?;
+                }
+                return Ok(0);
+            }
+            let before = size(&dir).await;
+            options.timeout_secs = 600;
+            let prune = task.prune.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+            let Ok(output) = run_command(task.program, &prune, &options, None).await else {
+                return Ok(0);
+            };
+            let after = size(&dir).await;
+            if let Some(stamp) = &stamp {
+                if output.exit_code == 0 && !output.timed_out {
+                    Paths::write_private_atomic(stamp, b"")?;
+                }
+            }
+            Ok(before.saturating_sub(after))
+        });
+    }
+
+    let mut freed: u64 = 0;
+    let mut first_err: Option<AiupError> = None;
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(Ok(bytes)) => freed = freed.saturating_add(bytes),
+            Ok(Err(err)) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(AiupError::Other(format!("Cache cleanup task failed. {err}")));
+                }
             }
         }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
     Ok(freed)
 }

@@ -267,7 +267,7 @@ impl Provider for LinuxProvider {
                             return Ok(None);
                         }
                     }
-                    let review = aur_review(ctx);
+                    let review = aur_review(ctx).await;
                     if review && !ctx.interactive {
                         return Ok(Some(deferred(&target, "update", "AUR review needs a terminal.")));
                     }
@@ -466,7 +466,7 @@ impl LinuxProvider {
                     return Ok(deferred(target, kind, "Omarchy manages AUR updates through aiup system."));
                 }
                 let helper = required_program(aur_helper(), "paru or yay")?;
-                let review = kind != "remove" && aur_review(ctx);
+                let review = kind != "remove" && aur_review(ctx).await;
                 if review && !ctx.interactive {
                     return Ok(deferred(target, kind, "AUR review needs a terminal."));
                 }
@@ -909,7 +909,7 @@ async fn aur_versions(ctx: &ProviderContext) -> Result<Arc<Updates>> {
     }).await
 }
 
-fn aur_review(ctx: &ProviderContext) -> bool {
+async fn aur_review(ctx: &ProviderContext) -> bool {
     if let Ok(mode) = std::env::var("AIUP_AUR_MODE") {
         match mode.trim() {
             "review" => return true,
@@ -917,12 +917,18 @@ fn aur_review(ctx: &ProviderContext) -> bool {
             _ => {}
         }
     }
-    let path = ctx.paths.config_dir.join("preferences.json");
-    path.symlink_metadata().is_ok_and(|meta| meta.is_file() && meta.len() <= 1_048_576)
-        && fs::File::open(path).ok().and_then(|file| {
-            serde_json::from_reader::<_, Value>(file.take(1_048_576)).ok()
-        }).and_then(|data| data.get("aur").and_then(Value::as_str).map(|mode| mode == "review"))
-        .unwrap_or(false)
+    ctx.memo
+        .get_or_try_init("linux:aur_review_pref", || async {
+            let path = ctx.paths.config_dir.join("preferences.json");
+            let review = path.symlink_metadata().is_ok_and(|meta| meta.is_file() && meta.len() <= 1_048_576)
+                && fs::File::open(path).ok().and_then(|file| {
+                    serde_json::from_reader::<_, Value>(file.take(1_048_576)).ok()
+                }).and_then(|data| data.get("aur").and_then(Value::as_str).map(|mode| mode == "review"))
+                .unwrap_or(false);
+            Ok(review)
+        })
+        .await
+        .is_ok_and(|review| *review)
 }
 
 fn aur_step(ctx: &ProviderContext, helper: &str, operation: &[&str], name: Option<&str>, review: bool) -> Step {
@@ -1106,29 +1112,34 @@ fn dnf_program() -> Option<&'static str> {
 async fn rpm_packages(ctx: &ProviderContext, manager: &str) -> Result<Arc<Packages>> {
     let key = format!("provider:{manager}:inventory");
     ctx.memo.get_or_try_init(&key, || async {
-        let output = read_ok(ctx, "rpm", &[
-            "-qa", "--qf", "%{NAME}\\t%{EPOCHNUM}\\t%{VERSION}\\t%{RELEASE}\\t%{ARCH}\\n",
-        ]).await?;
-        let explicit = if manager == "dnf" {
-            if let Some(dnf) = dnf_program() {
-                read_ok(ctx, dnf, &["-C", "repoquery", "--userinstalled", "--qf", "%{name}\\n"]).await
-                    .map(|text| text.split_whitespace().map(str::to_owned).collect::<HashSet<_>>())
-                    .unwrap_or_default()
-            } else {
-                HashSet::new()
+        let (output_res, explicit) = tokio::join!(
+            read_ok(ctx, "rpm", &[
+                "-qa", "--qf", "%{NAME}\\t%{EPOCHNUM}\\t%{VERSION}\\t%{RELEASE}\\t%{ARCH}\\n",
+            ]),
+            async {
+                if manager == "dnf" {
+                    if let Some(dnf) = dnf_program() {
+                        read_ok(ctx, dnf, &["-C", "repoquery", "--userinstalled", "--qf", "%{name}\\n"]).await
+                            .map(|text| text.split_whitespace().map(str::to_owned).collect::<HashSet<_>>())
+                            .unwrap_or_default()
+                    } else {
+                        HashSet::new()
+                    }
+                } else {
+                    read_ok(ctx, "zypper", &[
+                        "--non-interactive", "--no-refresh", "search", "--userinstalled", "--type", "package",
+                    ]).await.map(|text| {
+                        text.lines().filter_map(|line| {
+                            let mut cols = line.split('|');
+                            let status = cols.next()?.trim();
+                            let name = cols.next()?.trim();
+                            status.starts_with('i').then(|| name.to_owned())
+                        }).collect()
+                    }).unwrap_or_default()
+                }
             }
-        } else {
-            read_ok(ctx, "zypper", &[
-                "--non-interactive", "--no-refresh", "search", "--userinstalled", "--type", "package",
-            ]).await.map(|text| {
-                text.lines().filter_map(|line| {
-                    let mut cols = line.split('|');
-                    let status = cols.next()?.trim();
-                    let name = cols.next()?.trim();
-                    status.starts_with('i').then(|| name.to_owned())
-                }).collect()
-            }).unwrap_or_default()
-        };
+        );
+        let output = output_res?;
 
         let mut best: HashMap<&str, (&str, String)> = HashMap::new();
         let mut versions = HashMap::new();
@@ -1249,15 +1260,18 @@ fn service_units(output: &str) -> Vec<String> {
 
 async fn dnf_reboot(ctx: &ProviderContext) -> Result<Option<RebootStatus>> {
     let dnf = required_program(dnf_program(), "dnf5 or dnf")?;
-    let output = read(ctx, dnf, &["-C", "needs-restarting", "-r"]).await?;
+    let (reboot_res, services_res) = tokio::join!(
+        read(ctx, dnf, &["-C", "needs-restarting", "-r"]),
+        read_ok(ctx, dnf, &["-C", "needs-restarting", "-s"]),
+    );
+    let output = reboot_res?;
     let report = output.combined.to_ascii_lowercase();
     let needed = match output.exit_code {
         0 => false,
         1 if report.contains("reboot is required") || report.contains("reboot is recommended") => true,
         _ => return Ok(None),
     };
-    let services = read_ok(ctx, dnf, &["-C", "needs-restarting", "-s"]).await
-        .map(|output| service_units(&output)).unwrap_or_default();
+    let services = services_res.map(|output| service_units(&output)).unwrap_or_default();
     let reason = if needed { "DNF reports that core packages changed since boot." } else { "" };
     Ok(Some(RebootStatus { needed, reason: reason.to_owned(), services }))
 }
@@ -1345,9 +1359,13 @@ async fn firmware_updates(ctx: &ProviderContext) -> Result<Updates> {
 }
 
 async fn firmware_reboot(ctx: &ProviderContext) -> Result<Option<RebootStatus>> {
+    let (devices_res, history_res) = tokio::join!(
+        read(ctx, "fwupdmgr", &["get-devices", "--json"]),
+        read(ctx, "fwupdmgr", &["get-history", "--json"]),
+    );
     let mut complete = true;
-    for command in ["get-devices", "get-history"] {
-        let output = read(ctx, "fwupdmgr", &[command, "--json"]).await?;
+    for result in [devices_res, history_res] {
+        let output = result?;
         if output.exit_code == 2 {
             continue;
         }
@@ -1415,10 +1433,15 @@ async fn flatpak_remote_scope(ctx: &ProviderContext, remote: &str) -> Result<Opt
     if remote.is_empty() || remote.starts_with('-') {
         return Err(AiupError::Usage("invalid Flatpak remote name".to_owned()));
     }
-    for scope in ["--user", "--system"] {
-        if flatpak_remotes(ctx, scope).await?.contains(remote) {
-            return Ok(Some(scope));
-        }
+    let (user_res, system_res) = tokio::join!(
+        flatpak_remotes(ctx, "--user"),
+        flatpak_remotes(ctx, "--system"),
+    );
+    if user_res?.contains(remote) {
+        return Ok(Some("--user"));
+    }
+    if system_res?.contains(remote) {
+        return Ok(Some("--system"));
     }
     Ok(None)
 }

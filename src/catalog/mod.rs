@@ -8,7 +8,7 @@ pub use recipes::*;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use flate2::read::DeflateDecoder;
 use serde::Deserialize;
@@ -18,7 +18,7 @@ use crate::config::Config;
 use crate::error::{AiupError, Result};
 
 static EMBEDDED_CATALOG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/catalog.deflate"));
-static EMBEDDED_PARSED: OnceLock<Catalog> = OnceLock::new();
+static EMBEDDED_PARSED: OnceLock<Arc<Catalog>> = OnceLock::new();
 
 #[derive(Deserialize)]
 struct EmbeddedTsvs {
@@ -42,23 +42,33 @@ pub fn load(cfg: &Config) -> Result<Catalog> {
     load_embedded()
 }
 
-pub fn load_embedded() -> Result<Catalog> {
+pub fn load_arc(cfg: &Config) -> Result<Arc<Catalog>> {
+    if let Some(dir) = cfg.catalog_dir.as_deref() {
+        return Ok(Arc::new(load_from_dir(dir)?));
+    }
+    load_embedded_arc()
+}
+
+pub fn load_embedded_arc() -> Result<Arc<Catalog>> {
     if let Some(cached) = EMBEDDED_PARSED.get() {
-        return Ok(cached.clone());
+        return Ok(Arc::clone(cached));
     }
     let decoder = DeflateDecoder::new(EMBEDDED_CATALOG);
     let bundle: EmbeddedTsvs = serde_json::from_reader(decoder).map_err(|err| {
         AiupError::Catalog(format!("failed to decode embedded catalog: {err}"))
     })?;
-    let catalog = loader::parse_all(
+    let catalog = Arc::new(loader::parse_all(
         &bundle.manifest,
         Some(&bundle.platforms),
         &bundle.categories,
         &bundle.tool_meta,
         Some(AIUP_VERSION),
-    )?;
-    let _ = EMBEDDED_PARSED.set(catalog.clone());
-    Ok(catalog)
+    )?);
+    Ok(Arc::clone(EMBEDDED_PARSED.get_or_init(|| catalog)))
+}
+
+pub fn load_embedded() -> Result<Catalog> {
+    Ok((*load_embedded_arc()?).clone())
 }
 
 pub fn load_from_dir(dir: &Path) -> Result<Catalog> {

@@ -1,11 +1,14 @@
 //! Homebrew inventory, update metadata and actions for macOS and Linux.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde::Deserialize;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
 use super::{
@@ -96,13 +99,19 @@ impl<const CASK: bool> BrewProvider<CASK> {
         ctx.memo.get_or_try_init(&key, || async {
             let (program, prefix) = brew_location()?;
             if CASK {
-                match read_caskroom(&prefix) {
+                let result = tokio::task::spawn_blocking(move || read_caskroom(&prefix))
+                    .await
+                    .map_err(|err| AiupError::Other(format!("Could not read Homebrew Caskroom: {err}")))?;
+                match result {
                     Ok(packages) => Ok(packages),
                     Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
                     Err(err) => Err(err.into()),
                 }
             } else {
-                match read_cellar(&prefix) {
+                let result = tokio::task::spawn_blocking(move || read_cellar(&prefix))
+                    .await
+                    .map_err(|err| AiupError::Other(format!("Could not read Homebrew Cellar: {err}")))?;
+                match result {
                     Ok(packages) => Ok(packages),
                     Err(_) => {
                         let output = brew_read(&program, &["list", "--versions", "--formula"]).await?;
@@ -121,11 +130,18 @@ impl<const CASK: bool> BrewProvider<CASK> {
         // when the API is unavailable and the CLI fallback is needed.
         ctx.memo.get_or_try_init(key, || async {
             let response = if CASK {
-                ctx.net.brew_casks_json().await
+                ctx.net.brew_casks_bytes(ctx.refresh).await
             } else {
-                ctx.net.brew_formulae_json().await
+                ctx.net.brew_formulae_bytes(ctx.refresh).await
             };
-            Ok(response.ok().and_then(|value| build_api_index(&value, CASK)))
+            let Ok(bytes) = response else {
+                return Ok(None);
+            };
+            let index = tokio::task::spawn_blocking(move || build_api_index(&bytes, CASK))
+                .await
+                .ok()
+                .flatten();
+            Ok(index)
         }).await
     }
 
@@ -257,10 +273,14 @@ impl<const CASK: bool> BrewProvider<CASK> {
         };
         let mut args = vec![verb.into()];
         let mut privilege = Privilege::None;
+        let inventory = if CASK || kind != "remove" {
+            self.inventory(ctx).await.ok()
+        } else {
+            None
+        };
+        let installed = inventory.as_deref().and_then(|items| find_package(items, spec));
 
         if CASK {
-            let inventory = self.inventory(ctx).await?;
-            let installed = find_package(&inventory, spec);
             if kind == "update" {
                 if let Some(mut gated) = self.cask_gate(ctx, target, spec, installed).await? {
                     gated.lane = lane;
@@ -288,7 +308,16 @@ impl<const CASK: bool> BrewProvider<CASK> {
 
         let mut step = make_step(program, args, privilege, 1800, format!("Homebrew {kind} {spec}"));
         step.needs_tty = privilege == Privilege::HelperSudo && ctx.interactive;
-        step.env = if CASK || kind == "remove" { brew_env() } else { attestation_env(ctx).await? };
+        step.env = if kind == "remove" {
+            brew_env()
+        } else if CASK {
+            brew_mutate_env()
+        } else {
+            attestation_env(ctx).await?
+        };
+        if kind != "remove" && is_third_party_tap(spec, installed) {
+            allow_tap_update_once(ctx, spec, &mut step.env).await;
+        }
         Ok(single_step_action(target, kind, step, lane))
     }
 }
@@ -410,10 +439,14 @@ impl<const CASK: bool> Provider for BrewProvider<CASK> {
             }
             let mut args = vec!["fetch".to_owned(), self.flag().to_owned()];
             let mut seen = HashSet::new();
+            let inventory = self.inventory(ctx).await.ok();
+            let mut has_third_party_tap = false;
             // Prefetch receives the targets of actions that already have executable steps.
             for target in targets.iter().filter(|target| target.channel == self.name()) {
                 let spec = checked_spec(target)?;
                 if seen.insert(spec) {
+                    let installed = inventory.as_deref().and_then(|items| find_package(items, spec));
+                    has_third_party_tap |= is_third_party_tap(spec, installed);
                     args.push(spec.to_owned());
                 }
             }
@@ -421,7 +454,10 @@ impl<const CASK: bool> Provider for BrewProvider<CASK> {
                 return Ok(());
             }
             let (program, _) = brew_location()?;
-            let env = if CASK { brew_env() } else { attestation_env(ctx).await? };
+            if has_third_party_tap {
+                brew_update_taps_once(ctx, &program).await;
+            }
+            let env = if CASK { brew_mutate_env() } else { attestation_env(ctx).await? };
             let options = RunOptions {
                 env: env.into_iter().collect(),
                 timeout_secs: 900,
@@ -497,8 +533,72 @@ fn brew_env() -> BTreeMap<String, String> {
     ])
 }
 
-async fn attestation_env(ctx: &ProviderContext) -> Result<BTreeMap<String, String>> {
+fn brew_mutate_env() -> BTreeMap<String, String> {
     let mut env = brew_env();
+    // Refresh Homebrew's JSON API metadata via conditional ETag GET without
+    // triggering a slow git pull on every package.
+    env.insert("HOMEBREW_FORCE_API_AUTO_UPDATE".into(), "1".into());
+    env.insert("HOMEBREW_API_AUTO_UPDATE_SECS".into(), "60".into());
+    env
+}
+
+fn is_third_party_tap(spec: &str, installed: Option<&Package>) -> bool {
+    let tap = spec
+        .rsplit_once('/')
+        .map(|(tap, _)| tap)
+        .or_else(|| installed.map(|package| package.tap.as_str()))
+        .unwrap_or("");
+    !matches!(tap, "" | "homebrew/core" | "homebrew/cask")
+}
+
+async fn allow_tap_update_once(
+    ctx: &ProviderContext,
+    spec: &str,
+    env: &mut BTreeMap<String, String>,
+) {
+    if ctx.memo.get::<bool>("brew:self_update_planned").await.is_some()
+        || ctx.memo.get::<bool>("brew:tap_updated").await.is_some()
+    {
+        return;
+    }
+    if let Ok(owner) = ctx
+        .memo
+        .get_or_try_init("brew:tap_update_owner", || async { Ok(spec.to_owned()) })
+        .await
+    {
+        if owner.as_str() == spec {
+            // Clear any inherited HOMEBREW_NO_AUTO_UPDATE for this single step;
+            // Homebrew skips the update if FETCH_HEAD is already fresh.
+            env.insert("HOMEBREW_NO_AUTO_UPDATE".into(), String::new());
+            env.insert("HOMEBREW_AUTO_UPDATE_SECS".into(), "300".into());
+        }
+    }
+}
+
+async fn brew_update_taps_once(ctx: &ProviderContext, program: &str) {
+    if ctx.memo.get::<bool>("brew:self_update_planned").await.is_some() {
+        return;
+    }
+    let _ = ctx
+        .memo
+        .get_or_try_init("brew:tap_updated", || async {
+            let args = vec!["update".to_owned()];
+            let options = RunOptions {
+                env: vec![("HOMEBREW_NO_ENV_HINTS".into(), "1".into())],
+                timeout_secs: 180,
+                max_bytes: BREW_READ_LIMIT,
+                detach_tty: true,
+                detect_prompts: false,
+                ..RunOptions::default()
+            };
+            let _ = run_command(program, &args, &options, None).await;
+            Ok(true)
+        })
+        .await;
+}
+
+async fn attestation_env(ctx: &ProviderContext) -> Result<BTreeMap<String, String>> {
+    let mut env = brew_mutate_env();
     if ctx.dry_run || !ctx.config.brew_attestations
         || std::env::var_os("HOMEBREW_NO_VERIFY_ATTESTATIONS").is_some_and(|value| !value.is_empty())
     {
@@ -816,26 +916,76 @@ fn cask_apps(spec: &str, package: Option<&Package>, api: Option<&CaskArtifacts>)
     apps
 }
 
-async fn running_app_paths_cached(ctx: &ProviderContext) -> Arc<Vec<PathBuf>> {
-    let collect_paths = || {
-        platform::running_app_paths()
-            .into_iter()
-            .map(|path| path.canonicalize().unwrap_or(path))
-            .collect::<Vec<_>>()
+async fn running_exe_paths_cached(ctx: &ProviderContext) -> Arc<Vec<PathBuf>> {
+    let collect = || -> Vec<PathBuf> {
+        #[cfg(unix)]
+        {
+            platform::unix::running_exe_paths()
+        }
+        #[cfg(not(unix))]
+        {
+            Vec::new()
+        }
     };
     ctx.memo
-        .get_or_try_init("provider:brew-cask:running_apps", || async { Ok(collect_paths()) })
+        .get_or_try_init("platform:running_exe_paths", || async {
+            tokio::task::spawn_blocking(collect)
+                .await
+                .map_err(|err| AiupError::Other(format!("Could not inspect running processes: {err}")))
+        })
         .await
-        .unwrap_or_else(|_| Arc::new(collect_paths()))
+        .unwrap_or_else(|_| Arc::new(collect()))
+}
+
+pub(super) async fn running_app_paths_cached(ctx: &ProviderContext) -> Arc<Vec<PathBuf>> {
+    let derive = |exe_paths: &[PathBuf]| -> Vec<PathBuf> {
+        #[cfg(unix)]
+        let paths = platform::unix::app_paths_from_exe_paths(exe_paths);
+        #[cfg(not(unix))]
+        let paths = {
+            let _ = exe_paths;
+            platform::running_app_paths()
+        };
+        paths
+            .into_iter()
+            .map(|path| path.canonicalize().unwrap_or(path))
+            .collect()
+    };
+    let exe_paths = running_exe_paths_cached(ctx).await;
+    let exe_for_init = Arc::clone(&exe_paths);
+    ctx.memo
+        .get_or_try_init("platform:running_app_paths", || async move {
+            tokio::task::spawn_blocking(move || derive(&exe_for_init))
+                .await
+                .map_err(|err| AiupError::Other(format!("Could not resolve running apps: {err}")))
+        })
+        .await
+        .unwrap_or_else(|_| Arc::new(derive(&exe_paths)))
 }
 
 async fn running_process_names_cached(ctx: &ProviderContext) -> Arc<Vec<String>> {
-    ctx.memo
-        .get_or_try_init("provider:brew-cask:running_processes", || async {
-            Ok(platform::running_process_names())
-        })
-        .await
-        .unwrap_or_else(|_| Arc::new(platform::running_process_names()))
+    #[cfg(target_os = "macos")]
+    {
+        let exe_paths = running_exe_paths_cached(ctx).await;
+        let exe_for_init = Arc::clone(&exe_paths);
+        ctx.memo
+            .get_or_try_init("platform:running_process_names", || async move {
+                Ok(platform::unix::process_names_from_exe_paths(&exe_for_init))
+            })
+            .await
+            .unwrap_or_else(|_| Arc::new(platform::unix::process_names_from_exe_paths(&exe_paths)))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ctx.memo
+            .get_or_try_init("platform:running_process_names", || async {
+                tokio::task::spawn_blocking(platform::running_process_names)
+                    .await
+                    .map_err(|err| AiupError::Other(format!("Could not inspect running processes: {err}")))
+            })
+            .await
+            .unwrap_or_else(|_| Arc::new(platform::running_process_names()))
+    }
 }
 
 async fn app_is_open(ctx: &ProviderContext, apps: &[PathBuf], processes: &[String]) -> bool {
@@ -865,35 +1015,384 @@ fn cask_needs_admin(spec: &str, installed: Option<&Package>, entry: Option<&ApiP
         || entry.is_some_and(|package| package.artifacts.pkg_installer)
 }
 
-fn version_field(value: &Value) -> Option<&str> {
-    value.as_str().map(str::trim).filter(|value| {
-        !matches!(*value, "" | "-" | "latest") && value.bytes().any(|byte| byte.is_ascii_digit())
-    })
+fn version_str(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!matches!(value, "" | "-" | "latest") && value.bytes().any(|byte| byte.is_ascii_digit()))
+        .then_some(value)
 }
 
-fn build_api_index(value: &Value, cask: bool) -> Option<ApiIndex> {
-    let mut packages = HashMap::new();
-    for row in value.as_array()? {
-        let field = if cask { "token" } else { "name" };
-        let Some(name) = row[field].as_str() else { continue };
-        let version = if cask {
-            version_field(&row["version"]).map(str::to_owned)
-        } else {
-            version_field(&row["versions"]["stable"]).map(|version| {
-                let revision = row["revision"].as_u64().unwrap_or(0);
-                if revision == 0 { version.to_owned() } else { format!("{version}_{revision}") }
-            })
-        };
-        let entry = ApiPackage { version, artifacts: cask_artifacts(row) };
-        packages.insert(name.to_owned(), entry.clone());
-        let aliases = if cask { "old_tokens" } else { "aliases" };
-        if let Some(aliases) = row[aliases].as_array() {
-            for alias in aliases.iter().filter_map(Value::as_str) {
-                packages.entry(alias.into()).or_insert_with(|| entry.clone());
+fn version_field(value: &Value) -> Option<&str> {
+    value.as_str().and_then(version_str)
+}
+
+#[derive(Deserialize)]
+struct FormulaApiVersions {
+    #[serde(default)]
+    stable: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FormulaApiRow {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    versions: Option<FormulaApiVersions>,
+    #[serde(default)]
+    revision: Option<u64>,
+    #[serde(default)]
+    aliases: Option<Vec<String>>,
+}
+
+struct FormulaApiIndex(ApiIndex);
+
+impl<'de> Deserialize<'de> for FormulaApiIndex {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct IndexVisitor;
+
+        impl<'de> Visitor<'de> for IndexVisitor {
+            type Value = FormulaApiIndex;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a Homebrew formula API array")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut packages = HashMap::new();
+                while let Some(row) = seq.next_element::<FormulaApiRow>()? {
+                    let Some(name) = row.name else { continue };
+                    let revision = row.revision.unwrap_or(0);
+                    let version = row
+                        .versions
+                        .and_then(|versions| versions.stable)
+                        .and_then(|stable| {
+                            version_str(&stable).map(|version| {
+                                if revision == 0 {
+                                    version.to_owned()
+                                } else {
+                                    format!("{version}_{revision}")
+                                }
+                            })
+                        });
+                    let entry = ApiPackage {
+                        version,
+                        artifacts: CaskArtifacts::default(),
+                    };
+                    if let Some(aliases) = row.aliases {
+                        for alias in aliases {
+                            packages.entry(alias).or_insert_with(|| entry.clone());
+                        }
+                    }
+                    packages.insert(name, entry);
+                }
+                Ok(FormulaApiIndex(packages))
             }
         }
+
+        deserializer.deserialize_seq(IndexVisitor)
     }
-    Some(packages)
+}
+
+struct CaskAppEntry(Option<PathBuf>);
+
+impl<'de> Deserialize<'de> for CaskAppEntry {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct EntryVisitor;
+
+        impl<'de> Visitor<'de> for EntryVisitor {
+            type Value = CaskAppEntry;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a Homebrew cask app artifact argument")
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(CaskAppEntry(Some(PathBuf::from(value))))
+            }
+
+            fn visit_string<E>(self, value: String) -> std::result::Result<Self::Value, E> {
+                Ok(CaskAppEntry(Some(PathBuf::from(value))))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut target = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "target" {
+                        let value = map.next_value::<Value>()?;
+                        if let Some(path) = value.as_str() {
+                            target = Some(PathBuf::from(path));
+                        }
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(CaskAppEntry(target))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(CaskAppEntry(None))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> { Ok(CaskAppEntry(None)) }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> { Ok(CaskAppEntry(None)) }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> { Ok(CaskAppEntry(None)) }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> { Ok(CaskAppEntry(None)) }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> { Ok(CaskAppEntry(None)) }
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> { Ok(CaskAppEntry(None)) }
+        }
+
+        deserializer.deserialize_any(EntryVisitor)
+    }
+}
+
+fn deserialize_cask_app_paths<'de, D>(deserializer: D) -> std::result::Result<Vec<PathBuf>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct AppListVisitor;
+
+    impl<'de> Visitor<'de> for AppListVisitor {
+        type Value = Vec<PathBuf>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a Homebrew cask app artifact list")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut paths = Vec::new();
+            while let Some(CaskAppEntry(path)) = seq.next_element::<CaskAppEntry>()? {
+                if let Some(path) = path {
+                    paths.push(path);
+                }
+            }
+            Ok(paths)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(Vec::new())
+        }
+
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> { Ok(Vec::new()) }
+        fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> { Ok(Vec::new()) }
+        fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> { Ok(Vec::new()) }
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> { Ok(Vec::new()) }
+        fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> { Ok(Vec::new()) }
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> { Ok(Vec::new()) }
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> { Ok(Vec::new()) }
+    }
+
+    deserializer.deserialize_any(AppListVisitor)
+}
+
+struct UninstallPkgutilEntry(bool);
+
+impl<'de> Deserialize<'de> for UninstallPkgutilEntry {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct EntryVisitor;
+
+        impl<'de> Visitor<'de> for EntryVisitor {
+            type Value = UninstallPkgutilEntry;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a Homebrew cask uninstall artifact argument")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut found = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "pkgutil" {
+                        if map.next_value::<Option<IgnoredAny>>()?.is_some() {
+                            found = true;
+                        }
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(UninstallPkgutilEntry(found))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(UninstallPkgutilEntry(false))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> { Ok(UninstallPkgutilEntry(false)) }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> { Ok(UninstallPkgutilEntry(false)) }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> { Ok(UninstallPkgutilEntry(false)) }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> { Ok(UninstallPkgutilEntry(false)) }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> { Ok(UninstallPkgutilEntry(false)) }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> { Ok(UninstallPkgutilEntry(false)) }
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> { Ok(UninstallPkgutilEntry(false)) }
+        }
+
+        deserializer.deserialize_any(EntryVisitor)
+    }
+}
+
+fn deserialize_uninstall_pkgutil<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct UninstallVisitor;
+
+    impl<'de> Visitor<'de> for UninstallVisitor {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a Homebrew cask uninstall artifact list")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut found = false;
+            while let Some(UninstallPkgutilEntry(has_pkgutil)) =
+                seq.next_element::<UninstallPkgutilEntry>()?
+            {
+                found |= has_pkgutil;
+            }
+            Ok(found)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(false)
+        }
+
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> { Ok(false) }
+        fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> { Ok(false) }
+        fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> { Ok(false) }
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> { Ok(false) }
+        fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> { Ok(false) }
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> { Ok(false) }
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> { Ok(false) }
+    }
+
+    deserializer.deserialize_any(UninstallVisitor)
+}
+
+#[derive(Deserialize)]
+struct CaskArtifactRow {
+    #[serde(default, deserialize_with = "deserialize_cask_app_paths")]
+    app: Vec<PathBuf>,
+    #[serde(default)]
+    binary: Option<Value>,
+    #[serde(default)]
+    pkg: Option<IgnoredAny>,
+    #[serde(default)]
+    installer: Option<IgnoredAny>,
+    #[serde(default, deserialize_with = "deserialize_uninstall_pkgutil")]
+    uninstall: bool,
+}
+
+#[derive(Deserialize)]
+struct CaskApiRow {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    old_tokens: Option<Vec<String>>,
+    #[serde(default)]
+    artifacts: Option<Vec<Option<CaskArtifactRow>>>,
+}
+
+struct CaskApiIndex(ApiIndex);
+
+impl<'de> Deserialize<'de> for CaskApiIndex {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct IndexVisitor;
+
+        impl<'de> Visitor<'de> for IndexVisitor {
+            type Value = CaskApiIndex;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a Homebrew cask API array")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut packages = HashMap::new();
+                while let Some(row) = seq.next_element::<CaskApiRow>()? {
+                    let Some(token) = row.token else { continue };
+                    let version = row
+                        .version
+                        .as_deref()
+                        .and_then(version_str)
+                        .map(str::to_owned);
+                    let mut artifacts = CaskArtifacts::default();
+                    if let Some(items) = row.artifacts {
+                        for item in items.into_iter().flatten() {
+                            artifacts.apps.extend(item.app);
+                            if let Some(arguments) = item.binary.as_ref().and_then(Value::as_array) {
+                                extract_binary_commands(arguments, &mut artifacts.commands);
+                            }
+                            artifacts.pkg_installer |=
+                                item.pkg.is_some() || item.installer.is_some() || item.uninstall;
+                        }
+                    }
+                    let entry = ApiPackage { version, artifacts };
+                    if let Some(old_tokens) = row.old_tokens {
+                        for alias in old_tokens {
+                            packages.entry(alias).or_insert_with(|| entry.clone());
+                        }
+                    }
+                    packages.insert(token, entry);
+                }
+                Ok(CaskApiIndex(packages))
+            }
+        }
+
+        deserializer.deserialize_seq(IndexVisitor)
+    }
+}
+
+fn build_api_index(bytes: &[u8], cask: bool) -> Option<ApiIndex> {
+    if cask {
+        serde_json::from_slice::<CaskApiIndex>(bytes).ok().map(|index| index.0)
+    } else {
+        serde_json::from_slice::<FormulaApiIndex>(bytes).ok().map(|index| index.0)
+    }
 }
 
 fn api_package<'a>(api: &'a ApiIndex, spec: &str, cask: bool) -> Option<&'a ApiPackage> {

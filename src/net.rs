@@ -1,9 +1,10 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
+use std::future::Future;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -19,6 +20,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio::sync::OnceCell;
+use tokio::task::JoinSet;
 
 use crate::AIUP_VERSION;
 use crate::config::Config;
@@ -30,11 +33,18 @@ const MAX_REDIRECTS: usize = 5;
 const CONNECT_TIMEOUT_SECS: u64 = 10;
 const POOL_IDLE_TIMEOUT_SECS: u64 = 90;
 const POOL_MAX_IDLE_PER_HOST: usize = 8;
+const TCP_KEEPALIVE_SECS: u64 = 30;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_MAX_BYTES: usize = 4 * 1024 * 1024;
+const PYPI_API_MAX_BYTES: usize = 16 * 1024 * 1024;
+const PYPI_STREAM_INITIAL_CAP: usize = 32 * 1024;
+const STREAM_INITIAL_CAP_MAX: usize = 4 * 1024 * 1024;
+const CACHE_OFFLOAD_THRESHOLD: usize = 64 * 1024;
+const NOT_MODIFIED_META_SKIP_SECS: u64 = 60;
 const AUR_RPC_BATCH_SIZE: usize = 100;
 const AUR_RPC_MAX_BYTES: usize = 4 * 1024 * 1024;
+const AUR_RPC_MAX_CONCURRENT: usize = 4;
 const BREW_API_MAX_BYTES: usize = 32 * 1024 * 1024;
 const BREW_MIN_TIMEOUT_SECS: u64 = 30;
 const GITHUB_DEFAULT_RETRY_SECS: u64 = 3600;
@@ -65,13 +75,113 @@ struct CacheMeta {
 }
 
 #[derive(Clone)]
+enum SharedFetchOutcome {
+    Ok(Arc<Vec<u8>>),
+    NotFound,
+    ForbiddenOrRateLimited {
+        status: StatusCode,
+        headers: HeaderMap,
+    },
+}
+
+impl SharedFetchOutcome {
+    fn from_outcome(outcome: FetchOutcome) -> Self {
+        match outcome {
+            FetchOutcome::Ok(bytes) => Self::Ok(Arc::new(bytes)),
+            FetchOutcome::NotFound => Self::NotFound,
+            FetchOutcome::ForbiddenOrRateLimited { status, headers } => {
+                Self::ForbiddenOrRateLimited { status, headers }
+            }
+        }
+    }
+
+    fn into_outcome(self) -> FetchOutcome {
+        match self {
+            Self::Ok(arc) => {
+                let bytes = Arc::try_unwrap(arc).unwrap_or_else(|shared| (*shared).clone());
+                FetchOutcome::Ok(bytes)
+            }
+            Self::NotFound => FetchOutcome::NotFound,
+            Self::ForbiddenOrRateLimited { status, headers } => {
+                FetchOutcome::ForbiddenOrRateLimited { status, headers }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum SharedNetError {
+    Http(String),
+    Timeout(String),
+    Other(String),
+}
+
+impl SharedNetError {
+    fn from_aiup(err: &AiupError) -> Self {
+        match err {
+            AiupError::Timeout(msg) => Self::Timeout(msg.clone()),
+            AiupError::Http(msg) => Self::Http(msg.clone()),
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    fn into_aiup(self) -> AiupError {
+        match self {
+            Self::Http(msg) => AiupError::Http(msg),
+            Self::Timeout(msg) => AiupError::Timeout(msg),
+            Self::Other(msg) => AiupError::Other(msg),
+        }
+    }
+}
+
+type InFlightResult = std::result::Result<SharedFetchOutcome, SharedNetError>;
+type InFlightCell = Arc<OnceCell<InFlightResult>>;
+type InFlightMap = Arc<Mutex<HashMap<String, InFlightCell>>>;
+
+struct InFlightGuard<'a> {
+    map: &'a InFlightMap,
+    key: String,
+    cell: InFlightCell,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let finished = self.cell.get().is_some();
+        if !finished && Arc::strong_count(&self.cell) > 2 {
+            return;
+        }
+        let mut guard = self.map.lock().unwrap_or_else(|err| err.into_inner());
+        if guard
+            .get(&self.key)
+            .is_some_and(|stored| Arc::ptr_eq(stored, &self.cell))
+            && (finished || (self.cell.get().is_none() && Arc::strong_count(&self.cell) == 2))
+        {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PypiResp {
+    info: Option<PypiInfo>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PypiInfo {
+    version: Option<String>,
+}
+
+#[derive(Clone)]
 pub struct NetClient {
     client: Arc<Client>,
-    no_redirect_client: Arc<Client>,
+    no_redirect_client: Arc<OnceCell<Client>>,
     http_cache_dir: PathBuf,
     default_timeout_secs: u64,
     default_max_bytes: usize,
+    cache_ttl_secs: u64,
+    default_refresh: bool,
     github_blocked_until: Arc<AtomicU64>,
+    in_flight: InFlightMap,
 }
 
 enum FetchOutcome {
@@ -130,20 +240,7 @@ impl NetClient {
             attempt.follow()
         });
 
-        let build_client = |policy| {
-            Client::builder()
-                .user_agent(format!("aiup/{AIUP_VERSION}"))
-                .gzip(true)
-                .https_only(true)
-                .redirect(policy)
-                .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-                .pool_idle_timeout(Duration::from_secs(POOL_IDLE_TIMEOUT_SECS))
-                .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
-                .build()
-                .map_err(|err| AiupError::Http(format!("failed to build HTTP client: {err}")))
-        };
-        let client = build_client(redirect_policy)?;
-        let no_redirect_client = build_client(Policy::none())?;
+        let client = build_http_client(redirect_policy)?;
 
         let default_timeout_secs = if config.available_version_provider_timeout > 0 {
             config.available_version_provider_timeout
@@ -159,12 +256,30 @@ impl NetClient {
 
         Ok(Self {
             client: Arc::new(client),
-            no_redirect_client: Arc::new(no_redirect_client),
+            no_redirect_client: Arc::new(OnceCell::new()),
             http_cache_dir: paths.http_cache_dir.clone(),
             default_timeout_secs,
             default_max_bytes,
+            cache_ttl_secs: config.available_version_cache_ttl,
+            default_refresh: false,
             github_blocked_until: Arc::new(AtomicU64::new(0)),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    pub fn with_refresh(mut self, refresh: bool) -> Self {
+        self.default_refresh = refresh;
+        self
+    }
+
+    pub fn cache_ttl_secs(&self) -> u64 {
+        self.cache_ttl_secs
+    }
+
+    async fn no_redirect_client(&self) -> Result<&Client> {
+        self.no_redirect_client
+            .get_or_try_init(|| async { build_http_client(Policy::none()) })
+            .await
     }
 
     pub fn default_timeout_secs(&self) -> u64 {
@@ -185,8 +300,20 @@ impl NetClient {
         timeout_secs: u64,
         max_bytes: usize,
     ) -> Result<Vec<u8>> {
+        self.fetch_bytes_with_headers(url, None, timeout_secs, max_bytes, false)
+            .await
+    }
+
+    async fn fetch_bytes_with_headers(
+        &self,
+        url: &str,
+        extra_headers: Option<&HeaderMap>,
+        timeout_secs: u64,
+        max_bytes: usize,
+        refresh: bool,
+    ) -> Result<Vec<u8>> {
         match self
-            .fetch_cached_internal(url, None, timeout_secs, max_bytes, false)
+            .fetch_cached_internal(url, extra_headers, timeout_secs, max_bytes, false, refresh)
             .await?
         {
             FetchOutcome::Ok(bytes) => Ok(bytes),
@@ -220,19 +347,9 @@ impl NetClient {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
 
-        let bytes = match self
-            .fetch_cached_internal(url, Some(&headers), timeout_secs, max_bytes, false)
-            .await?
-        {
-            FetchOutcome::Ok(bytes) => bytes,
-            FetchOutcome::NotFound => return Err(AiupError::Http(format!("HTTP 404 for {url}"))),
-            FetchOutcome::ForbiddenOrRateLimited { status, .. } => {
-                return Err(AiupError::Http(format!(
-                    "HTTP {} for {url}",
-                    status.as_u16()
-                )));
-            }
-        };
+        let bytes = self
+            .fetch_bytes_with_headers(url, Some(&headers), timeout_secs, max_bytes, false)
+            .await?;
 
         let parsed = serde_json::from_slice(&bytes)?;
         Ok(parsed)
@@ -286,6 +403,7 @@ impl NetClient {
             let _ = Paths::ensure_private_dir(parent_dir)?;
         }
 
+        let no_redirect_client = self.no_redirect_client().await?;
         let effective_timeout = timeout_secs.max(1);
         let timeout = Duration::from_secs(effective_timeout);
         let start = Instant::now();
@@ -301,8 +419,7 @@ impl NetClient {
                         "download timed out after {effective_timeout}s for {url}"
                     ))
                 })?;
-            let response = self
-                .no_redirect_client
+            let response = no_redirect_client
                 .get(current_url.clone())
                 .timeout(remaining)
                 .send()
@@ -469,24 +586,17 @@ impl NetClient {
         let encoded = percent_encode_component(trimmed);
         let url = format!("https://pypi.org/pypi/{encoded}/json");
 
-        #[derive(Deserialize)]
-        struct PypiResp {
-            info: Option<PypiInfo>,
+        match self.fetch_pypi_cached(&url, false).await? {
+            FetchOutcome::Ok(bytes) => {
+                let parsed: PypiResp = serde_json::from_slice(&bytes)?;
+                Ok(parsed.info.and_then(|info| clean_nonempty(info.version)))
+            }
+            FetchOutcome::NotFound => Ok(None),
+            FetchOutcome::ForbiddenOrRateLimited { status, .. } => Err(AiupError::Http(format!(
+                "HTTP {} for {url}",
+                status.as_u16()
+            ))),
         }
-
-        #[derive(Deserialize)]
-        struct PypiInfo {
-            version: Option<String>,
-        }
-
-        let Some(parsed) = self
-            .get_json_cached_opt::<PypiResp>(&url, self.default_timeout_secs, self.default_max_bytes)
-            .await?
-        else {
-            return Ok(None);
-        };
-
-        Ok(parsed.info.and_then(|info| clean_nonempty(info.version)))
     }
 
     pub async fn crates_latest(&self, pkg: &str) -> Result<Option<String>> {
@@ -585,28 +695,70 @@ impl NetClient {
 
         let mut versions = HashMap::with_capacity(unique.len());
         let cap = self.default_max_bytes.max(AUR_RPC_MAX_BYTES);
-
-        for chunk in unique.chunks(AUR_RPC_BATCH_SIZE) {
-            let mut url = String::from("https://aur.archlinux.org/rpc/v5/info?");
-            for (idx, name) in chunk.iter().enumerate() {
-                if idx > 0 {
-                    url.push('&');
+        let urls: Vec<String> = unique
+            .chunks(AUR_RPC_BATCH_SIZE)
+            .map(|chunk| {
+                let mut url = String::from("https://aur.archlinux.org/rpc/v5/info?");
+                for (idx, name) in chunk.iter().enumerate() {
+                    if idx > 0 {
+                        url.push('&');
+                    }
+                    url.push_str("arg%5B%5D=");
+                    url.push_str(&percent_encode_component(name));
                 }
-                url.push_str("arg%5B%5D=");
-                url.push_str(&percent_encode_component(name));
-            }
+                url
+            })
+            .collect();
 
+        if urls.len() == 1 {
             let parsed: AurRpcResp = self
-                .get_json_cached(&url, self.default_timeout_secs, cap)
+                .get_json_cached(&urls[0], self.default_timeout_secs, cap)
                 .await?;
-
             if parsed.resp_type.as_deref() == Some("error") {
                 let reason = parsed
                     .error
                     .unwrap_or_else(|| "unknown AUR RPC error".to_string());
                 return Err(AiupError::Http(format!("AUR RPC error: {reason}")));
             }
+            for entry in parsed.results {
+                if let (Some(name), Some(version)) =
+                    (clean_nonempty(entry.name), clean_nonempty(entry.version))
+                {
+                    versions.insert(name, version);
+                }
+            }
+            return Ok(versions);
+        }
 
+        let mut tasks = JoinSet::new();
+        let mut iter = urls.into_iter();
+        let timeout = self.default_timeout_secs;
+
+        let spawn_next = |tasks: &mut JoinSet<Result<AurRpcResp>>, url: String| {
+            let net = self.clone();
+            tasks.spawn(async move {
+                net.get_json_cached::<AurRpcResp>(&url, timeout, cap).await
+            });
+        };
+
+        for _ in 0..AUR_RPC_MAX_CONCURRENT {
+            if let Some(url) = iter.next() {
+                spawn_next(&mut tasks, url);
+            }
+        }
+
+        while let Some(joined) = tasks.join_next().await {
+            if let Some(url) = iter.next() {
+                spawn_next(&mut tasks, url);
+            }
+            let parsed = joined
+                .map_err(|err| AiupError::Other(format!("AUR RPC task failed: {err}")))??;
+            if parsed.resp_type.as_deref() == Some("error") {
+                let reason = parsed
+                    .error
+                    .unwrap_or_else(|| "unknown AUR RPC error".to_string());
+                return Err(AiupError::Http(format!("AUR RPC error: {reason}")));
+            }
             for entry in parsed.results {
                 if let (Some(name), Some(version)) =
                     (clean_nonempty(entry.name), clean_nonempty(entry.version))
@@ -619,24 +771,42 @@ impl NetClient {
         Ok(versions)
     }
 
-    pub async fn brew_formulae_json(&self) -> Result<Value> {
+    pub async fn brew_formulae_bytes(&self, refresh: bool) -> Result<Vec<u8>> {
         let timeout = self.default_timeout_secs.max(BREW_MIN_TIMEOUT_SECS);
-        self.get_json_cached(
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        self.fetch_bytes_with_headers(
             "https://formulae.brew.sh/api/formula.json",
+            Some(&headers),
             timeout,
             BREW_API_MAX_BYTES,
+            refresh,
         )
         .await
     }
 
-    pub async fn brew_casks_json(&self) -> Result<Value> {
+    pub async fn brew_casks_bytes(&self, refresh: bool) -> Result<Vec<u8>> {
         let timeout = self.default_timeout_secs.max(BREW_MIN_TIMEOUT_SECS);
-        self.get_json_cached(
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        self.fetch_bytes_with_headers(
             "https://formulae.brew.sh/api/cask.json",
+            Some(&headers),
             timeout,
             BREW_API_MAX_BYTES,
+            refresh,
         )
         .await
+    }
+
+    pub async fn brew_formulae_json(&self) -> Result<Value> {
+        let bytes = self.brew_formulae_bytes(false).await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub async fn brew_casks_json(&self) -> Result<Value> {
+        let bytes = self.brew_casks_bytes(false).await?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     pub async fn github_latest_release(&self, owner_repo: &str) -> Result<Option<GithubRelease>> {
@@ -673,6 +843,7 @@ impl NetClient {
                 self.default_timeout_secs,
                 self.default_max_bytes,
                 true,
+                false,
             )
             .await?
         {
@@ -722,7 +893,7 @@ impl NetClient {
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
 
         match self
-            .fetch_cached_internal(url, Some(&headers), timeout_secs, max_bytes, true)
+            .fetch_cached_internal(url, Some(&headers), timeout_secs, max_bytes, true, false)
             .await?
         {
             FetchOutcome::Ok(bytes) => {
@@ -737,6 +908,198 @@ impl NetClient {
         }
     }
 
+    async fn singleflight<F, Fut>(&self, key: String, work: F) -> Result<FetchOutcome>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<FetchOutcome>>,
+    {
+        let cell = {
+            let mut guard = self.in_flight.lock().unwrap_or_else(|err| err.into_inner());
+            Arc::clone(
+                guard
+                    .entry(key.clone())
+                    .or_insert_with(|| Arc::new(OnceCell::new())),
+            )
+        };
+        let guard = InFlightGuard {
+            map: &self.in_flight,
+            key,
+            cell,
+        };
+        let shared = guard
+            .cell
+            .get_or_init(|| async {
+                match work().await {
+                    Ok(outcome) => Ok(SharedFetchOutcome::from_outcome(outcome)),
+                    Err(err) => Err(SharedNetError::from_aiup(&err)),
+                }
+            })
+            .await
+            .clone();
+        drop(guard);
+        match shared {
+            Ok(outcome) => Ok(outcome.into_outcome()),
+            Err(err) => Err(err.into_aiup()),
+        }
+    }
+
+    fn is_ttl_fresh(&self, meta: &CacheMeta) -> bool {
+        self.cache_ttl_secs > 0
+            && unix_secs().saturating_sub(meta.cached_at_secs) < self.cache_ttl_secs
+    }
+
+    fn maybe_refresh_not_modified_meta(
+        &self,
+        url: &str,
+        meta_path: &Path,
+        meta: CacheMeta,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    ) {
+        let new_etag = etag.or_else(|| meta.etag.clone());
+        let new_last_modified = last_modified.or_else(|| meta.last_modified.clone());
+        let now = unix_secs();
+        let validators_unchanged =
+            new_etag == meta.etag && new_last_modified == meta.last_modified;
+        let recently_updated = now >= meta.cached_at_secs
+            && now - meta.cached_at_secs < NOT_MODIFIED_META_SKIP_SECS;
+        if !(validators_unchanged && recently_updated) {
+            let updated_meta = CacheMeta {
+                url: url.to_string(),
+                etag: new_etag,
+                last_modified: new_last_modified,
+                cached_at_secs: now,
+                body_sha256: meta.body_sha256,
+            };
+            self.write_cache_meta_only(meta_path, &updated_meta);
+        }
+    }
+
+    async fn fetch_pypi_cached(&self, url: &str, refresh: bool) -> Result<FetchOutcome> {
+        let effective_refresh = refresh || self.default_refresh;
+        let sf_key = if effective_refresh {
+            format!("pypi:refresh:{url}")
+        } else {
+            format!("pypi:{url}")
+        };
+        let cap = self.default_max_bytes.max(PYPI_API_MAX_BYTES);
+        let timeout_secs = self.default_timeout_secs;
+
+        self.singleflight(sf_key, || async move {
+            let parsed_url = parse_https_url(url)?;
+            let cache_key = sha256_hex(url.as_bytes());
+            let meta_path = self.http_cache_dir.join(format!("{cache_key}.meta.json"));
+            let body_path = self.http_cache_dir.join(format!("{cache_key}.body"));
+
+            let cached = self.read_usable_cache_meta(url, &meta_path, &body_path, cap);
+
+            if let Some((meta, body_len)) = cached.as_ref() {
+                if !effective_refresh && self.is_ttl_fresh(meta) {
+                    if let Some(body) = self.read_cached_body_fast(&body_path, cap, *body_len).await
+                    {
+                        return Ok(FetchOutcome::Ok(body));
+                    }
+                }
+            }
+
+            let mut headers = HeaderMap::new();
+            headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+
+            if let Some((meta, body_len)) = cached {
+                if meta_has_validator(&meta) {
+                    let outcome = self
+                        .execute_pypi_get(
+                            url,
+                            parsed_url.clone(),
+                            &headers,
+                            Some(&meta),
+                            timeout_secs,
+                            cap,
+                        )
+                        .await?;
+
+                    match outcome {
+                        RawGetOutcome::NotModified {
+                            etag,
+                            last_modified,
+                        } => {
+                            if let Some(body) = self
+                                .read_cached_body_verified(
+                                    &body_path,
+                                    cap,
+                                    body_len,
+                                    &meta.body_sha256,
+                                )
+                                .await
+                            {
+                                self.maybe_refresh_not_modified_meta(
+                                    url,
+                                    &meta_path,
+                                    meta,
+                                    etag,
+                                    last_modified,
+                                );
+                                return Ok(FetchOutcome::Ok(body));
+                            }
+                        }
+                        RawGetOutcome::Ok {
+                            body,
+                            etag,
+                            last_modified,
+                        } => {
+                            let body = self
+                                .write_cache_entry_owned(
+                                    url,
+                                    &meta_path,
+                                    &body_path,
+                                    body,
+                                    etag,
+                                    last_modified,
+                                )
+                                .await;
+                            return Ok(FetchOutcome::Ok(body));
+                        }
+                        RawGetOutcome::NotFound => return Ok(FetchOutcome::NotFound),
+                        RawGetOutcome::ForbiddenOrRateLimited { status, headers } => {
+                            return Ok(FetchOutcome::ForbiddenOrRateLimited { status, headers });
+                        }
+                    }
+                }
+            }
+
+            match self
+                .execute_pypi_get(url, parsed_url, &headers, None, timeout_secs, cap)
+                .await?
+            {
+                RawGetOutcome::Ok {
+                    body,
+                    etag,
+                    last_modified,
+                } => {
+                    let body = self
+                        .write_cache_entry_owned(
+                            url,
+                            &meta_path,
+                            &body_path,
+                            body,
+                            etag,
+                            last_modified,
+                        )
+                        .await;
+                    Ok(FetchOutcome::Ok(body))
+                }
+                RawGetOutcome::NotModified { .. } => Err(AiupError::Http(format!(
+                    "unexpected HTTP 304 without conditional request for {url}"
+                ))),
+                RawGetOutcome::NotFound => Ok(FetchOutcome::NotFound),
+                RawGetOutcome::ForbiddenOrRateLimited { status, headers } => {
+                    Ok(FetchOutcome::ForbiddenOrRateLimited { status, headers })
+                }
+            }
+        })
+        .await
+    }
+
     async fn fetch_cached_internal(
         &self,
         url: &str,
@@ -744,97 +1107,250 @@ impl NetClient {
         timeout_secs: u64,
         max_bytes: usize,
         classify_404_403_429: bool,
+        refresh: bool,
     ) -> Result<FetchOutcome> {
-        let parsed_url = parse_https_url(url)?;
-        let cache_key = sha256_hex(url.as_bytes());
-        let meta_path = self.http_cache_dir.join(format!("{cache_key}.meta.json"));
-        let body_path = self.http_cache_dir.join(format!("{cache_key}.body"));
+        let effective_refresh = refresh || self.default_refresh;
+        let sf_key = if effective_refresh {
+            format!("refresh:{url}")
+        } else {
+            url.to_string()
+        };
 
-        let cached_meta = self.read_usable_cache_meta(url, &meta_path, &body_path, max_bytes);
+        self.singleflight(sf_key, || async move {
+            let parsed_url = parse_https_url(url)?;
+            let cache_key = sha256_hex(url.as_bytes());
+            let meta_path = self.http_cache_dir.join(format!("{cache_key}.meta.json"));
+            let body_path = self.http_cache_dir.join(format!("{cache_key}.body"));
 
-        if let Some(meta) = cached_meta {
-            let outcome = self
+            let cached = self.read_usable_cache_meta(url, &meta_path, &body_path, max_bytes);
+
+            if let Some((meta, body_len)) = cached.as_ref() {
+                if !effective_refresh && self.is_ttl_fresh(meta) {
+                    if let Some(body) =
+                        self.read_cached_body_fast(&body_path, max_bytes, *body_len).await
+                    {
+                        return Ok(FetchOutcome::Ok(body));
+                    }
+                }
+            }
+
+            if let Some((meta, body_len)) = cached {
+                if meta_has_validator(&meta) {
+                    let outcome = self
+                        .execute_get(
+                            url,
+                            parsed_url.clone(),
+                            extra_headers,
+                            Some(&meta),
+                            timeout_secs,
+                            max_bytes,
+                            classify_404_403_429,
+                        )
+                        .await?;
+
+                    match outcome {
+                        RawGetOutcome::NotModified {
+                            etag,
+                            last_modified,
+                        } => {
+                            if let Some(body) = self
+                                .read_cached_body_verified(
+                                    &body_path,
+                                    max_bytes,
+                                    body_len,
+                                    &meta.body_sha256,
+                                )
+                                .await
+                            {
+                                self.maybe_refresh_not_modified_meta(
+                                    url,
+                                    &meta_path,
+                                    meta,
+                                    etag,
+                                    last_modified,
+                                );
+                                return Ok(FetchOutcome::Ok(body));
+                            }
+                            // The body was unreadable or no longer matched its metadata.
+                        }
+                        RawGetOutcome::Ok {
+                            body,
+                            etag,
+                            last_modified,
+                        } => {
+                            let body = self
+                                .write_cache_entry_owned(
+                                    url,
+                                    &meta_path,
+                                    &body_path,
+                                    body,
+                                    etag,
+                                    last_modified,
+                                )
+                                .await;
+                            return Ok(FetchOutcome::Ok(body));
+                        }
+                        RawGetOutcome::NotFound => return Ok(FetchOutcome::NotFound),
+                        RawGetOutcome::ForbiddenOrRateLimited { status, headers } => {
+                            return Ok(FetchOutcome::ForbiddenOrRateLimited { status, headers });
+                        }
+                    }
+                }
+            }
+
+            match self
                 .execute_get(
                     url,
-                    parsed_url.clone(),
+                    parsed_url,
                     extra_headers,
-                    Some(&meta),
+                    None,
                     timeout_secs,
                     max_bytes,
                     classify_404_403_429,
                 )
-                .await?;
-
-            match outcome {
-                RawGetOutcome::NotModified {
-                    etag,
-                    last_modified,
-                } => {
-                    if let Some(body) =
-                        self.read_cached_body(&body_path, max_bytes, &meta.body_sha256)
-                    {
-                        let updated_meta = CacheMeta {
-                            url: url.to_string(),
-                            etag: etag.or(meta.etag),
-                            last_modified: last_modified.or(meta.last_modified),
-                            cached_at_secs: unix_secs(),
-                            body_sha256: meta.body_sha256,
-                        };
-                        self.write_cache_meta_only(&meta_path, &updated_meta);
-                        return Ok(FetchOutcome::Ok(body));
-                    }
-                    // The body was unreadable or no longer matched its metadata.
-                }
+                .await?
+            {
                 RawGetOutcome::Ok {
                     body,
                     etag,
                     last_modified,
                 } => {
-                    self.write_cache_entry(
-                        url,
-                        &meta_path,
-                        &body_path,
-                        &body,
-                        etag,
-                        last_modified,
-                    );
-                    return Ok(FetchOutcome::Ok(body));
+                    let body = self
+                        .write_cache_entry_owned(
+                            url,
+                            &meta_path,
+                            &body_path,
+                            body,
+                            etag,
+                            last_modified,
+                        )
+                        .await;
+                    Ok(FetchOutcome::Ok(body))
                 }
-                RawGetOutcome::NotFound => return Ok(FetchOutcome::NotFound),
+                RawGetOutcome::NotModified { .. } => Err(AiupError::Http(format!(
+                    "unexpected HTTP 304 without conditional request for {url}"
+                ))),
+                RawGetOutcome::NotFound => Ok(FetchOutcome::NotFound),
                 RawGetOutcome::ForbiddenOrRateLimited { status, headers } => {
-                    return Ok(FetchOutcome::ForbiddenOrRateLimited { status, headers });
+                    Ok(FetchOutcome::ForbiddenOrRateLimited { status, headers })
+                }
+            }
+        })
+        .await
+    }
+
+    async fn execute_pypi_get(
+        &self,
+        url: &str,
+        parsed_url: Url,
+        extra_headers: &HeaderMap,
+        conditional_meta: Option<&CacheMeta>,
+        timeout_secs: u64,
+        max_bytes: usize,
+    ) -> Result<RawGetOutcome> {
+        let effective_timeout = timeout_secs.max(1);
+        let deadline = Instant::now() + Duration::from_secs(effective_timeout);
+
+        let mut req_headers = extra_headers.clone();
+        if let Some(meta) = conditional_meta {
+            if let Some(etag) = meta.etag.as_deref() {
+                if let Ok(val) = HeaderValue::from_str(etag) {
+                    req_headers.insert(IF_NONE_MATCH, val);
+                }
+            }
+            if let Some(last_modified) = meta.last_modified.as_deref() {
+                if let Ok(val) = HeaderValue::from_str(last_modified) {
+                    req_headers.insert(IF_MODIFIED_SINCE, val);
                 }
             }
         }
 
-        match self
-            .execute_get(
-                url,
-                parsed_url,
-                extra_headers,
-                None,
-                timeout_secs,
-                max_bytes,
-                classify_404_403_429,
-            )
-            .await?
-        {
-            RawGetOutcome::Ok {
-                body,
+        let mut resp = self
+            .client
+            .get(parsed_url)
+            .headers(req_headers)
+            .timeout(Duration::from_secs(effective_timeout))
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(url, err))?;
+
+        let status = resp.status();
+
+        if status == StatusCode::NOT_MODIFIED {
+            let etag = header_string(resp.headers(), &ETAG);
+            let last_modified = header_string(resp.headers(), &LAST_MODIFIED);
+            return Ok(RawGetOutcome::NotModified {
                 etag,
                 last_modified,
-            } => {
-                self.write_cache_entry(url, &meta_path, &body_path, &body, etag, last_modified);
-                Ok(FetchOutcome::Ok(body))
+            });
+        }
+        if status == StatusCode::NOT_FOUND {
+            return Ok(RawGetOutcome::NotFound);
+        }
+        if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
+            return Ok(RawGetOutcome::ForbiddenOrRateLimited {
+                status,
+                headers: resp.headers().clone(),
+            });
+        }
+        if !status.is_success() {
+            return Err(AiupError::Http(format!(
+                "HTTP {} for {url}",
+                status.as_u16()
+            )));
+        }
+
+        let etag = header_string(resp.headers(), &ETAG);
+        let last_modified = header_string(resp.headers(), &LAST_MODIFIED);
+
+        let mut body = Vec::with_capacity(PYPI_STREAM_INITIAL_CAP.min(max_bytes));
+        let mut scanner = PypiInfoScanner::new();
+        let mut early_version: Option<Option<String>> = None;
+
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|err| map_reqwest_error(url, err))?
+        {
+            if Instant::now() > deadline {
+                return Err(AiupError::Timeout(format!(
+                    "response read timed out after {effective_timeout}s for {url}"
+                )));
             }
-            RawGetOutcome::NotModified { .. } => Err(AiupError::Http(format!(
-                "unexpected HTTP 304 without conditional request for {url}"
-            ))),
-            RawGetOutcome::NotFound => Ok(FetchOutcome::NotFound),
-            RawGetOutcome::ForbiddenOrRateLimited { status, headers } => {
-                Ok(FetchOutcome::ForbiddenOrRateLimited { status, headers })
+            let slice = &chunk[..];
+            if body.len().saturating_add(slice.len()) > max_bytes {
+                return Err(AiupError::Http(format!(
+                    "response for {url} exceeded max size of {max_bytes} bytes"
+                )));
+            }
+            let prev_len = body.len();
+            body.extend_from_slice(slice);
+            if let Some((start, end)) = scanner.feed(&body[prev_len..], prev_len) {
+                if let Ok(info) = serde_json::from_slice::<PypiInfo>(&body[start..end]) {
+                    early_version = Some(clean_nonempty(info.version));
+                    break;
+                }
             }
         }
+        drop(resp);
+
+        let version = match early_version {
+            Some(ver) => ver,
+            None => {
+                let parsed: PypiResp = serde_json::from_slice(&body)?;
+                parsed.info.and_then(|info| clean_nonempty(info.version))
+            }
+        };
+
+        let compact = serde_json::to_vec(&PypiResp {
+            info: Some(PypiInfo { version }),
+        })?;
+
+        Ok(RawGetOutcome::Ok {
+            body: compact,
+            etag,
+            last_modified,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -918,7 +1434,7 @@ impl NetClient {
         let initial_cap = resp
             .content_length()
             .and_then(|len| usize::try_from(len).ok())
-            .map(|len| len.min(max_bytes).min(64 * 1024))
+            .map(|len| len.min(max_bytes).min(STREAM_INITIAL_CAP_MAX))
             .unwrap_or(0);
         let mut body = Vec::with_capacity(initial_cap);
 
@@ -954,7 +1470,7 @@ impl NetClient {
         meta_path: &Path,
         body_path: &Path,
         max_bytes: usize,
-    ) -> Option<CacheMeta> {
+    ) -> Option<(CacheMeta, u64)> {
         if is_symlink_path(&self.http_cache_dir)
             || is_symlink_path(meta_path)
             || is_symlink_path(body_path)
@@ -963,7 +1479,8 @@ impl NetClient {
         }
 
         let body_meta = fs::symlink_metadata(body_path).ok()?;
-        if !body_meta.file_type().is_file() || body_meta.len() > max_bytes as u64 {
+        let body_len = body_meta.len();
+        if !body_meta.file_type().is_file() || body_len > max_bytes as u64 {
             return None;
         }
 
@@ -973,81 +1490,107 @@ impl NetClient {
             return None;
         }
 
-        let has_validator = meta
-            .etag
-            .as_deref()
-            .is_some_and(|v| !v.trim().is_empty())
-            || meta
-                .last_modified
-                .as_deref()
-                .is_some_and(|v| !v.trim().is_empty());
-        if !has_validator {
+        if !meta_has_validator(&meta) && !self.is_ttl_fresh(&meta) {
             return None;
         }
 
-        Some(meta)
+        Some((meta, body_len))
     }
 
-    fn read_cached_body(
+    async fn read_cached_body_fast(
         &self,
         body_path: &Path,
         max_bytes: usize,
+        body_len: u64,
+    ) -> Option<Vec<u8>> {
+        if is_symlink_path(&self.http_cache_dir) {
+            return None;
+        }
+        if body_len > CACHE_OFFLOAD_THRESHOLD as u64 {
+            let path = body_path.to_path_buf();
+            tokio::task::spawn_blocking(move || read_bounded_cache_file(&path, max_bytes))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            read_bounded_cache_file(body_path, max_bytes)
+        }
+    }
+
+    async fn read_cached_body_verified(
+        &self,
+        body_path: &Path,
+        max_bytes: usize,
+        body_len: u64,
         expected_sha256: &str,
     ) -> Option<Vec<u8>> {
         if is_symlink_path(&self.http_cache_dir) {
             return None;
         }
-        let bytes = read_bounded_cache_file(body_path, max_bytes)?;
-        (sha256_hex(&bytes) == expected_sha256).then_some(bytes)
+        if body_len > CACHE_OFFLOAD_THRESHOLD as u64 {
+            let path = body_path.to_path_buf();
+            let expected = expected_sha256.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let bytes = read_bounded_cache_file(&path, max_bytes)?;
+                (sha256_hex(&bytes) == expected).then_some(bytes)
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            let bytes = read_bounded_cache_file(body_path, max_bytes)?;
+            (sha256_hex(&bytes) == expected_sha256).then_some(bytes)
+        }
     }
 
-    fn write_cache_entry(
+    async fn write_cache_entry_owned(
         &self,
         url: &str,
         meta_path: &Path,
         body_path: &Path,
-        body: &[u8],
+        body: Vec<u8>,
         etag: Option<String>,
         last_modified: Option<String>,
-    ) {
-        if etag.is_none() && last_modified.is_none() {
-            return;
+    ) -> Vec<u8> {
+        if etag.is_none() && last_modified.is_none() && self.cache_ttl_secs == 0 {
+            return body;
         }
-        if is_symlink_path(&self.http_cache_dir)
-            || is_symlink_path(meta_path)
-            || is_symlink_path(body_path)
-        {
-            return;
+        if body.len() > CACHE_OFFLOAD_THRESHOLD {
+            let http_cache_dir = self.http_cache_dir.clone();
+            let url = url.to_string();
+            let meta_path = meta_path.to_path_buf();
+            let body_path = body_path.to_path_buf();
+            let shared_body = Arc::new(body);
+            let write_body = Arc::clone(&shared_body);
+            let _ = tokio::task::spawn_blocking(move || {
+                write_cache_entry_sync(
+                    &http_cache_dir,
+                    &url,
+                    &meta_path,
+                    &body_path,
+                    &write_body,
+                    etag,
+                    last_modified,
+                );
+            })
+            .await;
+            Arc::try_unwrap(shared_body).unwrap_or_else(|arc| (*arc).clone())
+        } else {
+            write_cache_entry_sync(
+                &self.http_cache_dir,
+                url,
+                meta_path,
+                body_path,
+                &body,
+                etag,
+                last_modified,
+            );
+            body
         }
-        if Paths::ensure_private_dir(self.http_cache_dir.as_path()).is_err() {
-            return;
-        }
-        if is_symlink_path(&self.http_cache_dir) {
-            return;
-        }
-
-        // Publish the body first. Readers verify the digest if the files are out of sync.
-        if Paths::write_private_atomic(body_path, body).is_err() {
-            return;
-        }
-
-        let meta = CacheMeta {
-            url: url.to_string(),
-            etag,
-            last_modified,
-            cached_at_secs: unix_secs(),
-            body_sha256: sha256_hex(body),
-        };
-        self.write_cache_meta_only(meta_path, &meta);
     }
 
     fn write_cache_meta_only(&self, meta_path: &Path, meta: &CacheMeta) {
-        if is_symlink_path(&self.http_cache_dir) || is_symlink_path(meta_path) {
-            return;
-        }
-        if let Ok(meta_bytes) = serde_json::to_vec(meta) {
-            let _ = Paths::write_private_atomic(meta_path, meta_bytes.as_slice());
-        }
+        write_cache_meta_only_sync(&self.http_cache_dir, meta_path, meta);
     }
 
     fn record_github_rate_limit(&self, headers: &HeaderMap) {
@@ -1075,6 +1618,306 @@ enum RawGetOutcome {
         status: StatusCode,
         headers: HeaderMap,
     },
+}
+
+fn build_http_client(policy: Policy) -> Result<Client> {
+    Client::builder()
+        .user_agent(format!("aiup/{AIUP_VERSION}"))
+        .gzip(true)
+        .https_only(true)
+        .redirect(policy)
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+        .pool_idle_timeout(Duration::from_secs(POOL_IDLE_TIMEOUT_SECS))
+        .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+        .tcp_keepalive(Duration::from_secs(TCP_KEEPALIVE_SECS))
+        .http2_adaptive_window(true)
+        .build()
+        .map_err(|err| AiupError::Http(format!("failed to build HTTP client: {err}")))
+}
+
+fn meta_has_validator(meta: &CacheMeta) -> bool {
+    meta.etag
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty())
+        || meta
+            .last_modified
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty())
+}
+
+fn write_cache_entry_sync(
+    http_cache_dir: &Path,
+    url: &str,
+    meta_path: &Path,
+    body_path: &Path,
+    body: &[u8],
+    etag: Option<String>,
+    last_modified: Option<String>,
+) {
+    if is_symlink_path(http_cache_dir)
+        || is_symlink_path(meta_path)
+        || is_symlink_path(body_path)
+    {
+        return;
+    }
+    if Paths::ensure_private_dir(http_cache_dir).is_err() {
+        return;
+    }
+    if is_symlink_path(http_cache_dir) {
+        return;
+    }
+
+    // Publish the body first. Readers verify the digest on conditional revalidation.
+    if Paths::write_private_atomic_nosync(body_path, body).is_err() {
+        return;
+    }
+
+    let meta = CacheMeta {
+        url: url.to_string(),
+        etag,
+        last_modified,
+        cached_at_secs: unix_secs(),
+        body_sha256: sha256_hex(body),
+    };
+    write_cache_meta_only_sync(http_cache_dir, meta_path, &meta);
+}
+
+fn write_cache_meta_only_sync(http_cache_dir: &Path, meta_path: &Path, meta: &CacheMeta) {
+    if is_symlink_path(http_cache_dir) || is_symlink_path(meta_path) {
+        return;
+    }
+    if let Ok(meta_bytes) = serde_json::to_vec(meta) {
+        let _ = Paths::write_private_atomic_nosync(meta_path, meta_bytes.as_slice());
+    }
+}
+
+enum PypiScanState {
+    Start,
+    ExpectKeyOrEnd,
+    InKey {
+        escape: bool,
+        len: usize,
+        matches_info: bool,
+    },
+    ExpectColon {
+        is_target: bool,
+    },
+    ExpectValue {
+        is_target: bool,
+    },
+    CaptureObject {
+        start: usize,
+        depth: usize,
+        in_string: bool,
+        escape: bool,
+    },
+    SkipContainer {
+        depth: usize,
+        in_string: bool,
+        escape: bool,
+    },
+    SkipString {
+        escape: bool,
+    },
+    SkipPrimitive,
+    ExpectCommaOrEnd,
+    Done,
+}
+
+struct PypiInfoScanner {
+    state: PypiScanState,
+}
+
+impl PypiInfoScanner {
+    fn new() -> Self {
+        Self {
+            state: PypiScanState::Start,
+        }
+    }
+
+    fn feed(&mut self, chunk: &[u8], base_offset: usize) -> Option<(usize, usize)> {
+        for (offset, &b) in chunk.iter().enumerate() {
+            let pos = base_offset + offset;
+            match &mut self.state {
+                PypiScanState::Start => {
+                    if is_json_ws(b) {
+                        continue;
+                    }
+                    if b == b'{' {
+                        self.state = PypiScanState::ExpectKeyOrEnd;
+                    } else {
+                        self.state = PypiScanState::Done;
+                        return None;
+                    }
+                }
+                PypiScanState::ExpectKeyOrEnd => {
+                    if is_json_ws(b) {
+                        continue;
+                    }
+                    if b == b'"' {
+                        self.state = PypiScanState::InKey {
+                            escape: false,
+                            len: 0,
+                            matches_info: true,
+                        };
+                    } else {
+                        self.state = PypiScanState::Done;
+                        return None;
+                    }
+                }
+                PypiScanState::InKey {
+                    escape,
+                    len,
+                    matches_info,
+                } => {
+                    if *escape {
+                        *escape = false;
+                        *matches_info = false;
+                        *len += 1;
+                    } else if b == b'\\' {
+                        *escape = true;
+                        *matches_info = false;
+                    } else if b == b'"' {
+                        let is_target = *matches_info && *len == 4;
+                        self.state = PypiScanState::ExpectColon { is_target };
+                    } else {
+                        if !(*matches_info && *len < 4 && b == b"info"[*len]) {
+                            *matches_info = false;
+                        }
+                        *len += 1;
+                    }
+                }
+                PypiScanState::ExpectColon { is_target } => {
+                    if is_json_ws(b) {
+                        continue;
+                    }
+                    if b == b':' {
+                        let is_target = *is_target;
+                        self.state = PypiScanState::ExpectValue { is_target };
+                    } else {
+                        self.state = PypiScanState::Done;
+                        return None;
+                    }
+                }
+                PypiScanState::ExpectValue { is_target } => {
+                    if is_json_ws(b) {
+                        continue;
+                    }
+                    let is_target = *is_target;
+                    if is_target {
+                        if b == b'{' {
+                            self.state = PypiScanState::CaptureObject {
+                                start: pos,
+                                depth: 1,
+                                in_string: false,
+                                escape: false,
+                            };
+                        } else {
+                            self.state = PypiScanState::Done;
+                            return None;
+                        }
+                    } else if b == b'{' || b == b'[' {
+                        self.state = PypiScanState::SkipContainer {
+                            depth: 1,
+                            in_string: false,
+                            escape: false,
+                        };
+                    } else if b == b'"' {
+                        self.state = PypiScanState::SkipString { escape: false };
+                    } else {
+                        self.state = PypiScanState::SkipPrimitive;
+                    }
+                }
+                PypiScanState::CaptureObject {
+                    start,
+                    depth,
+                    in_string,
+                    escape,
+                } => {
+                    if *in_string {
+                        if *escape {
+                            *escape = false;
+                        } else if b == b'\\' {
+                            *escape = true;
+                        } else if b == b'"' {
+                            *in_string = false;
+                        }
+                    } else if b == b'"' {
+                        *in_string = true;
+                    } else if b == b'{' {
+                        *depth += 1;
+                    } else if b == b'}' {
+                        *depth -= 1;
+                        if *depth == 0 {
+                            let obj_start = *start;
+                            self.state = PypiScanState::Done;
+                            return Some((obj_start, pos + 1));
+                        }
+                    }
+                }
+                PypiScanState::SkipContainer {
+                    depth,
+                    in_string,
+                    escape,
+                } => {
+                    if *in_string {
+                        if *escape {
+                            *escape = false;
+                        } else if b == b'\\' {
+                            *escape = true;
+                        } else if b == b'"' {
+                            *in_string = false;
+                        }
+                    } else if b == b'"' {
+                        *in_string = true;
+                    } else if b == b'{' || b == b'[' {
+                        *depth += 1;
+                    } else if b == b'}' || b == b']' {
+                        *depth -= 1;
+                        if *depth == 0 {
+                            self.state = PypiScanState::ExpectCommaOrEnd;
+                        }
+                    }
+                }
+                PypiScanState::SkipString { escape } => {
+                    if *escape {
+                        *escape = false;
+                    } else if b == b'\\' {
+                        *escape = true;
+                    } else if b == b'"' {
+                        self.state = PypiScanState::ExpectCommaOrEnd;
+                    }
+                }
+                PypiScanState::SkipPrimitive => {
+                    if b == b',' {
+                        self.state = PypiScanState::ExpectKeyOrEnd;
+                    } else if b == b'}' {
+                        self.state = PypiScanState::Done;
+                        return None;
+                    } else if is_json_ws(b) {
+                        self.state = PypiScanState::ExpectCommaOrEnd;
+                    }
+                }
+                PypiScanState::ExpectCommaOrEnd => {
+                    if is_json_ws(b) {
+                        continue;
+                    }
+                    if b == b',' {
+                        self.state = PypiScanState::ExpectKeyOrEnd;
+                    } else {
+                        self.state = PypiScanState::Done;
+                        return None;
+                    }
+                }
+                PypiScanState::Done => return None,
+            }
+        }
+        None
+    }
+}
+
+fn is_json_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
 }
 
 pub fn parse_github_owner_repo(url: &str) -> Option<String> {
