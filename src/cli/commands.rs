@@ -1201,6 +1201,13 @@ async fn fleet_command(config: &Config, paths: &Paths, flags: &Flags, args: &Fle
     let subcommand = match command {
         FleetCommand::List => {
             let hosts = fleet::list_hosts(config, paths)?;
+            if flags.json {
+                let payload = serde_json::json!({
+                    "schema": "aiup-fleet-list-v1",
+                    "hosts": hosts,
+                });
+                return output(&(serde_json::to_string_pretty(&payload)? + "\n"));
+            }
             if hosts.is_empty() {
                 return output("No saved fleet hosts.\n");
             }
@@ -1224,6 +1231,22 @@ async fn fleet_command(config: &Config, paths: &Paths, flags: &Flags, args: &Fle
         }
         FleetCommand::Discover => {
             let hosts = fleet::discover_tailscale_hosts(args.all_owners).await?;
+            if flags.json {
+                let mut added = Vec::new();
+                if !flags.dry_run && args.add {
+                    for host in &hosts {
+                        if fleet::add_host(config, paths, host)? {
+                            added.push(host.clone());
+                        }
+                    }
+                }
+                let payload = serde_json::json!({
+                    "schema": "aiup-fleet-discover-v1",
+                    "hosts": hosts,
+                    "added": added,
+                });
+                return output(&(serde_json::to_string_pretty(&payload)? + "\n"));
+            }
             if hosts.is_empty() {
                 return output("No matching Tailscale hosts found.\n");
             }
@@ -1239,7 +1262,31 @@ async fn fleet_command(config: &Config, paths: &Paths, flags: &Flags, args: &Fle
             }
             return Ok(());
         }
-        FleetCommand::Status => return output(&fleet::fleet_status(config, paths, &args.only, &args.exclude).await?),
+        FleetCommand::Status => {
+            let text = fleet::fleet_status(config, paths, &args.only, &args.exclude).await?;
+            if flags.json {
+                let rows: Vec<serde_json::Value> = text
+                    .lines()
+                    .filter_map(|line| {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() || trimmed == "No fleet hosts match the filters." {
+                            return None;
+                        }
+                        let (host, status) = trimmed.split_once("  ")?;
+                        Some(serde_json::json!({
+                            "host": host.trim(),
+                            "status": status.trim(),
+                        }))
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "schema": "aiup-fleet-status-v1",
+                    "hosts": rows,
+                });
+                return output(&(serde_json::to_string_pretty(&payload)? + "\n"));
+            }
+            return output(&text);
+        }
         FleetCommand::Tail { host } => return finish(fleet::fleet_tail(config, paths, host).await?, "fleet tail"),
         FleetCommand::Update => "update",
         FleetCommand::Check => "check",
@@ -1250,7 +1297,7 @@ async fn fleet_command(config: &Config, paths: &Paths, flags: &Flags, args: &Fle
         FleetCommand::Retry => "retry",
         FleetCommand::Version => "version",
     };
-    let dashboard = tui::available(flags.plain);
+    let dashboard = !flags.json && tui::available(flags.plain);
     let mut ctx = EngineContext::build(
         config.clone(), false, flags.no_sudo, flags.dry_run, flags.force, flags.refresh, true,
     )?;
@@ -1275,9 +1322,16 @@ async fn fleet_command(config: &Config, paths: &Paths, flags: &Flags, args: &Fle
         verbose: flags.verbose,
         refresh: flags.refresh,
         no_sudo: flags.no_sudo || config.no_sudo,
-        plain: !dashboard,
+        plain: !dashboard && !flags.json,
         yes: false,
     };
+    if flags.json {
+        let (sender, receiver) = watch::channel(Vec::new());
+        let code = fleet::run_fleet(&mut ctx, &options, Some(sender)).await?;
+        let hosts = receiver.borrow();
+        output(&fleet_drift_json(subcommand, flags.dry_run, code, paths, &hosts)?)?;
+        return finish(code, "fleet run");
+    }
     if !dashboard {
         return finish(fleet::run_fleet(&mut ctx, &options, None).await?, "fleet run");
     }
@@ -1386,4 +1440,105 @@ fn fleet_summary(paths: &Paths, hosts: &[fleet::FleetHostState]) -> String {
     }
     let _ = writeln!(text, "Full output: {}", safe(&paths.fleet_dir.display().to_string()));
     text
+}
+
+fn fleet_drift_json(
+    subcommand: &str,
+    dry_run: bool,
+    exit_code: i32,
+    paths: &Paths,
+    hosts: &[fleet::FleetHostState],
+) -> Result<String> {
+    use fleet::FleetHostPhase as Phase;
+
+    let mut done = 0usize;
+    let mut failed_hosts = 0usize;
+    let mut unreachable = 0usize;
+    let mut disconnected = 0usize;
+    let mut updated = 0usize;
+    let mut warnings = 0usize;
+    let mut failed_tools = 0usize;
+    let mut deferred = 0usize;
+    let mut reboot_needed = 0usize;
+    let mut drifted_hosts = 0usize;
+
+    let host_rows: Vec<serde_json::Value> = hosts
+        .iter()
+        .map(|host| {
+            let phase = match host.phase {
+                Phase::Connecting => "connecting",
+                Phase::Running => "running",
+                Phase::Waiting => "waiting",
+                Phase::Reconnecting => "reconnecting",
+                Phase::Done => "done",
+                Phase::Failed => "failed",
+                Phase::CouldNotConnect => "could_not_connect",
+                Phase::DisconnectedActive => "disconnected_active",
+            };
+            match host.phase {
+                Phase::Done => done += 1,
+                Phase::Failed => failed_hosts += 1,
+                Phase::CouldNotConnect => unreachable += 1,
+                Phase::DisconnectedActive => disconnected += 1,
+                _ => {}
+            }
+            updated += host.updated;
+            warnings += host.warnings;
+            failed_tools += host.failed;
+            deferred += host.deferred;
+            if host.reboot_needed {
+                reboot_needed += 1;
+            }
+            let drifted = host.phase != Phase::Done
+                || host.updated > 0
+                || host.warnings > 0
+                || host.failed > 0
+                || host.deferred > 0
+                || host.reboot_needed;
+            if drifted {
+                drifted_hosts += 1;
+            }
+            serde_json::json!({
+                "host": safe(&host.host),
+                "is_local": host.is_local,
+                "run_id": host.run_id,
+                "phase": phase,
+                "drifted": drifted,
+                "elapsed_secs": host.elapsed_secs,
+                "updated": host.updated,
+                "warnings": host.warnings,
+                "failed": host.failed,
+                "deferred": host.deferred,
+                "reconnected": host.reconnected,
+                "reboot_needed": host.reboot_needed,
+                "deferred_reasons": host.deferred_reasons.iter().map(|reason| safe(reason)).collect::<Vec<_>>(),
+                "summary_note": safe(&host.summary_note),
+                "exit_code": host.exit_code,
+            })
+        })
+        .collect();
+
+    let payload = serde_json::json!({
+        "schema": "aiup-fleet-v1",
+        "command": subcommand,
+        "dry_run": dry_run,
+        "exit_code": exit_code,
+        "fleet_dir": safe(&paths.fleet_dir.display().to_string()),
+        "summary": {
+            "total": hosts.len(),
+            "done": done,
+            "failed": failed_hosts,
+            "could_not_connect": unreachable,
+            "disconnected_active": disconnected,
+            "updated": updated,
+            "warnings": warnings,
+            "failed_tools": failed_tools,
+            "deferred": deferred,
+            "reboot_needed": reboot_needed,
+            "drifted_hosts": drifted_hosts,
+            "has_drift": drifted_hosts > 0 || exit_code != 0,
+        },
+        "hosts": host_rows,
+    });
+    Ok(serde_json::to_string_pretty(&payload)? + "\n")
 }

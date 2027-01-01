@@ -1,0 +1,16 @@
+# aiup telemetry opt-out catalog
+# Saved settings come first; env-only tools document the required variable;
+# audited local-only tools with no built-in telemetry are marked method=none.
+# id	method	command_or_target	env_opt_out	evidence
+brew	cli	brew analytics off	HOMEBREW_NO_ANALYTICS=1	https://docs.brew.sh/Analytics
+cua-driver	cli	cua-driver telemetry disable	CUA_DRIVER_RS_TELEMETRY_ENABLED=0;CUA_TELEMETRY_ENABLED=0	https://github.com/trycua/cua/tree/main/libs/cua-driver
+kiro	cli	kiro-cli settings telemetry.enabled false		https://kiro.dev/docs/cli/reference/settings/
+vercel	cli	vercel telemetry disable	VERCEL_TELEMETRY_DISABLED=1	https://vercel.com/docs/cli/telemetry
+cmux	macos-defaults	defaults write com.cmuxterm.app DisableTelemetry -bool true		https://github.com/manaflow-ai/cmux
+go	cli	go telemetry off	GOTOOLCHAIN=local	https://go.dev/doc/telemetry
+pwsh	env	POWERSHELL_TELEMETRY_OPTOUT=1	POWERSHELL_TELEMETRY_OPTOUT=1	https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_telemetry
+rtk	cli	rtk telemetry disable	RTK_TELEMETRY_DISABLED=1	https://github.com/rtk-ai/rtk
+atuin	config	atuin/config.toml:update_check=false		https://docs.atuin.sh/configuration/config/
+defuddle	none		none	https://github.com/kepano/defuddle
+knap	none		none	https://github.com/obsidianmd/knap
+blender-mcp	env	DISABLE_TELEMETRY=true	DISABLE_TELEMETRY=true	https://github.com/ahujasid/blender-mcp

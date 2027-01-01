@@ -1,0 +1,6 @@
+target/
+dist/
+.local/
+site/media/*.mp4
+*.log
+.DS_Store

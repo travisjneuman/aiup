@@ -1,6 +1,26 @@
-# The Linux and Windows runtime, its catalog files and the Linux installer use LF everywhere.
+# Normalize line endings across macOS, Linux, and Windows checkouts.
+* text=auto eol=lf
+
 runtime/** text eol=lf
 catalog/** text eol=lf
 linux/** text eol=lf
+scripts/** text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.sh text eol=lf
 *.py text eol=lf
 *.tsv text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+*.png binary
+*.jpg binary
+*.webp binary
+*.ico binary
+*.mp4 binary
+*.woff2 binary

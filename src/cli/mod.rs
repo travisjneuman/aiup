@@ -358,9 +358,21 @@ impl Cli {
                 | Command::Retry | Command::Check { .. } | Command::Plan { .. }
                 | Command::System { .. } | Command::Inventory | Command::Catalog { .. }
                 | Command::Group { command: GroupCommand::Run { .. } | GroupCommand::Check { .. } }
+                | Command::Fleet(FleetArgs {
+                    command: None | Some(
+                        FleetCommand::Update | FleetCommand::Check | FleetCommand::Plan
+                        | FleetCommand::Doctor | FleetCommand::Attention | FleetCommand::Resume
+                        | FleetCommand::Retry | FleetCommand::Version | FleetCommand::List
+                        | FleetCommand::Discover | FleetCommand::Status
+                    ),
+                    ..
+                })
             )
         );
-        let events_allowed = json_allowed && !matches!(self.command, Some(Command::Catalog { .. } | Command::Inventory))
+        let events_allowed = json_allowed && !matches!(
+            self.command,
+            Some(Command::Catalog { .. } | Command::Inventory | Command::Fleet(_))
+        )
             || matches!(self.command, Some(Command::Version | Command::Attention
                 | Command::Doctor { fix: false, sudo_setup: false, .. }));
         if self.flags.events_jsonl && !events_allowed {
@@ -368,7 +380,7 @@ impl Cli {
         }
         if self.flags.json && !json_allowed {
             return Err(AiupError::Usage(
-                "--json works with update runs, check, plan, system, inventory, and catalog".into(),
+                "--json works with update runs, check, plan, system, inventory, catalog, and fleet".into(),
             ));
         }
         if self.flags.json && self.flags.plain && matches!(self.command, Some(Command::Inventory)) {

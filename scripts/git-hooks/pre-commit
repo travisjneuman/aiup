@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Blocks commits that add secrets or private details (local paths, private
+# IPs, personal notes) to this public repository.
+#
+# Enable once per checkout:
+#   git config core.hooksPath scripts/git-hooks
+# Add optional private regex patterns in a file outside the repository:
+#   git config --add aiup.privatePatterns /path/to/patterns.txt
+# Bypass only after reviewing a false positive: git commit --no-verify
+set -euo pipefail
+
+builtin_patterns='-----BEGIN [A-Z ]*PRIVATE KEY-----
+sk-ant-[A-Za-z0-9_-]{10,}
+sk-(proj-)?[A-Za-z0-9_-]{20,}
+gh[pousr]_[A-Za-z0-9]{30,}
+github_pat_[A-Za-z0-9_]{30,}
+cfut_[A-Za-z0-9_-]{20,}
+re_[A-Za-z0-9_]{20,}
+sntrys_[A-Za-z0-9_=+-]{20,}
+xai-[A-Za-z0-9]{20,}
+AIza[0-9A-Za-z_-]{35}
+AKIA[0-9A-Z]{16}
+xox[abprs]-[A-Za-z0-9-]{10,}
+/Users/[A-Za-z0-9._-]+/
+/home/[a-z_][a-z0-9_-]*/
+[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\
+100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}
+(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3})
+_meta\.notes'
+
+private_patterns=''
+while IFS= read -r file; do
+  file="${file/#\~/$HOME}"
+  if [ -r "$file" ]; then
+    private_patterns+="$(cat "$file")"$'\n'
+  else
+    echo "pre-commit: pattern file not readable: $file" >&2
+  fi
+done < <(git config --get-all aiup.privatePatterns || true)
+
+patterns="$(printf '%s\n%s\n' "$builtin_patterns" "$private_patterns" |
+  grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' || true)"
+
+added="$(git diff --cached -U0 --no-color --no-ext-diff --diff-filter=ACMR | awk '
+  /^\+\+\+ / { file = substr($0, 7); next }
+  /^@@/      { split($3, start, ","); line = substr(start[1], 2) + 0; next }
+  /^\+/      { print file ":" line ": " substr($0, 2); line++ }
+')"
+
+[ -z "$added" ] && exit 0
+
+hits="$(printf '%s\n' "$added" | grep -E -f <(printf '%s\n' "$patterns") | cut -d: -f1,2 || true)"
+
+if [ -n "$hits" ]; then
+  echo "pre-commit: blocked. These added lines contain a secret or private detail:" >&2
+  printf '  %s\n' $hits >&2
+  echo "Remove them, or use generic examples. This repository is public." >&2
+  exit 1
+fi

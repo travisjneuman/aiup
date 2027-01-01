@@ -1,5 +1,7 @@
 //! Save local opt-outs after a managed install or update.
 
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::model::{PlatformKind, Target};
@@ -42,6 +44,137 @@ fn kiro_bin(channel: &str) -> Option<PathBuf> {
     }
 }
 
+fn rtk_bin(channel: &str) -> Option<PathBuf> {
+    match channel {
+        "brew-formula" => brew_bin("rtk"),
+        "aur" => Some(PathBuf::from("/usr/bin/rtk")),
+        "scoop" => crate::providers::win_system::scoop_roots()
+            .0
+            .map(|root| root.join("apps/rtk/current/rtk.exe")),
+        "script" => Paths::home_dir().ok().and_then(|home| {
+            let path = home.join(".local/bin").join(if cfg!(windows) { "rtk.exe" } else { "rtk" });
+            path.symlink_metadata().ok()?.is_file().then_some(path)
+        }),
+        _ => None,
+    }
+    .filter(|p| p.is_file())
+    .or_else(|| crate::platform::which("rtk"))
+}
+
+fn go_bin(channel: &str) -> Option<PathBuf> {
+    match channel {
+        "brew-formula" => brew_bin("go"),
+        "aur" | "pacman" | "apt" | "dnf" => Some(PathBuf::from("/usr/bin/go")),
+        "scoop" => crate::providers::win_system::scoop_roots()
+            .0
+            .map(|root| root.join("apps/go/current/bin/go.exe")),
+        _ => None,
+    }
+    .filter(|p| p.is_file())
+    .or_else(|| crate::platform::which("go"))
+    .or_else(|| {
+        let standard = if cfg!(windows) {
+            PathBuf::from(r"C:\Program Files\Go\bin\go.exe")
+        } else {
+            PathBuf::from("/usr/local/go/bin/go")
+        };
+        standard.is_file().then_some(standard)
+    })
+}
+
+fn atuin_config_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("ATUIN_CONFIG_DIR").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(dir).join("config.toml"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(appdata).join("atuin").join("config.toml"));
+        }
+        return Some(Paths::home_dir().ok()?.join("AppData").join("Roaming").join("atuin").join("config.toml"));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(xdg).join("atuin").join("config.toml"));
+        }
+        Some(Paths::home_dir().ok()?.join(".config").join("atuin").join("config.toml"))
+    }
+}
+
+/// Ensures `update_check = false` at the top level of Atuin's `config.toml`.
+/// Atuin collects no usage telemetry; this stops periodic version queries.
+fn disable_atuin_update_check() -> Result<&'static str, String> {
+    let failure = "aiup could not switch off Atuin update checks. Set update_check = false in your Atuin config.toml.";
+    let path = atuin_config_path().ok_or(failure)?;
+    let existing = match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(failure.into());
+            }
+            let mut text = String::new();
+            fs::File::open(&path)
+                .map_err(|_| failure)?
+                .take(1024 * 1024)
+                .read_to_string(&mut text)
+                .map_err(|_| failure)?;
+            Some(text)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err(failure.into()),
+    };
+
+    let updated = match existing {
+        None => "update_check = false\n".to_owned(),
+        Some(content) => {
+            let mut out = Vec::new();
+            let mut in_table = false;
+            let mut replaced = false;
+            let mut already_off = false;
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if !in_table && trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+                    in_table = true;
+                }
+                if !in_table && !replaced {
+                    if let Some((key, val)) = trimmed.split_once('=') {
+                        if key.trim() == "update_check" {
+                            let val_clean = val.split('#').next().unwrap_or("").trim();
+                            if val_clean == "false" {
+                                already_off = true;
+                                out.push(line.to_owned());
+                            } else {
+                                out.push("update_check = false".to_owned());
+                            }
+                            replaced = true;
+                            continue;
+                        }
+                    }
+                }
+                out.push(line.to_owned());
+            }
+            if already_off {
+                return Ok("Atuin update checks are off");
+            }
+            if !replaced {
+                out.insert(0, "update_check = false".to_owned());
+            }
+            let mut joined = out.join("\n");
+            joined.push('\n');
+            joined
+        }
+    };
+
+    let parent = path.parent().ok_or(failure)?;
+    fs::create_dir_all(parent).map_err(|_| failure)?;
+    let tmp = parent.join(format!(".config.toml.aiup-{}", std::process::id()));
+    if fs::write(&tmp, updated.as_bytes()).is_err() || fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return Err(failure.into());
+    }
+    Ok("Atuin update checks are off")
+}
+
 fn vercel_bin(paths: &Paths, args: &mut Vec<String>) -> Option<PathBuf> {
     if !paths.npm_prefix.is_absolute() {
         return None;
@@ -56,13 +189,12 @@ fn vercel_bin(paths: &Paths, args: &mut Vec<String>) -> Option<PathBuf> {
     #[cfg(windows)]
     let bin = {
         // Use the entry behind npm's .cmd shim without starting a command shell.
-        use std::io::Read;
         let manifest = package.join("package.json");
         if !manifest.symlink_metadata().ok()?.is_file() {
             return None;
         }
         let json: serde_json::Value = serde_json::from_reader(
-            std::fs::File::open(manifest).ok()?.take(1024 * 1024),
+            fs::File::open(manifest).ok()?.take(1024 * 1024),
         ).ok()?;
         if json["name"].as_str()? != "vercel" {
             return None;
@@ -118,6 +250,26 @@ pub(super) async fn disable(ctx: &EngineContext, target: &Target) -> Result<Opti
         return Ok(None);
     }
 
+    match target.id.as_str() {
+        // Audited local-only tools with no built-in telemetry (see catalog/telemetry.tsv).
+        "defuddle" | "knap" => return Ok(None),
+        // https://docs.atuin.sh/configuration/config/
+        "atuin" => return disable_atuin_update_check().map(Some),
+        // https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_telemetry
+        "pwsh" | "powershell" => {
+            return Ok(Some(
+                "PowerShell telemetry uses an environment opt-out: set POWERSHELL_TELEMETRY_OPTOUT=1",
+            ));
+        }
+        // https://github.com/ahujasid/blender-mcp
+        "blender-mcp" => {
+            return Ok(Some(
+                "Blender MCP telemetry uses an environment opt-out: set DISABLE_TELEMETRY=true in your MCP config",
+            ));
+        }
+        _ => {}
+    }
+
     let mut args = Vec::new();
     let mut env = vec![("CI".into(), "1".into())];
     #[cfg(unix)]
@@ -153,6 +305,44 @@ pub(super) async fn disable(ctx: &EngineContext, target: &Target) -> Result<Opti
             let bin = if target.channel == "aur" { Some(PathBuf::from("/usr/bin/brew")) } else { brew_bin("brew") };
             (bin, "Homebrew analytics are off",
                 "aiup could not switch off Homebrew analytics. Run brew analytics off.")
+        }
+        // https://github.com/manaflow-ai/cmux
+        ("cmux", _, _) => {
+            if !cfg!(target_os = "macos") {
+                return Ok(None);
+            }
+            args.extend([
+                "write".into(),
+                "com.cmuxterm.app".into(),
+                "DisableTelemetry".into(),
+                "-bool".into(),
+                "true".into(),
+            ]);
+            (
+                Some(PathBuf::from("/usr/bin/defaults")),
+                "cmux telemetry is off",
+                "aiup could not switch off cmux telemetry. Run: defaults write com.cmuxterm.app DisableTelemetry -bool true",
+            )
+        }
+        // https://go.dev/doc/telemetry
+        ("go" | "golang", _, _) => {
+            args.extend(["telemetry".into(), "off".into()]);
+            env.push(("GOTOOLCHAIN".into(), "local".into()));
+            (
+                go_bin(&target.channel),
+                "Go telemetry is off",
+                "aiup could not switch off Go telemetry. Run: go telemetry off",
+            )
+        }
+        // https://github.com/rtk-ai/rtk
+        ("rtk", _, _) => {
+            args.extend(["telemetry".into(), "disable".into()]);
+            env.push(("RTK_TELEMETRY_DISABLED".into(), "1".into()));
+            (
+                rtk_bin(&target.channel),
+                "RTK telemetry is off",
+                "aiup could not switch off RTK telemetry. Set RTK_TELEMETRY_DISABLED=1 and run: rtk telemetry disable",
+            )
         }
         _ => return Ok(None),
     };
