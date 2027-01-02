@@ -88,6 +88,27 @@ pub async fn run_check(
     Ok(report)
 }
 
+pub(crate) async fn run_check_background(
+    ctx: &EngineContext,
+    tools: &[String],
+) -> Result<CheckReport> {
+    let start = Instant::now();
+    let ctx = Arc::new(ctx.clone());
+    let (rows, system_updates) = check_work(&ctx, tools, false, false).await?;
+    let counts = tally(rows.iter().map(|row| row.result.as_str()));
+    Ok(CheckReport {
+        schema: CHECK_SCHEMA.into(),
+        mode: "check".into(),
+        platform: ctx.provider_ctx.platform.to_string(),
+        duration: start.elapsed().as_secs(),
+        interrupted: false,
+        counts,
+        checked: true,
+        tools: rows,
+        system_updates,
+    })
+}
+
 async fn check_work(
     ctx: &Arc<EngineContext>,
     tools: &[String],
@@ -293,9 +314,9 @@ async fn check_work(
             }
             guard.1 = true;
         }
-        if guard.1 && !guard.0.is_empty() {
+        if guard.1 {
             if let Ok(data) = serde_json::to_vec(&guard.0) {
-                let _ = Paths::write_private_atomic(&cache_path, &data);
+                let _ = Paths::write_private_atomic_nosync(&cache_path, &data);
             }
         }
     }

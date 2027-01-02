@@ -1,13 +1,14 @@
 //! Save local opt-outs after a managed install or update.
 
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::model::{PlatformKind, Target};
 use crate::paths::Paths;
 use crate::platform::proc::{RunOptions, run_command};
 use crate::providers::{cua_driver, lang_js::npm_modules};
+use crate::timeutil::random_hex;
 
 use super::EngineContext;
 
@@ -133,7 +134,7 @@ fn disable_atuin_update_check() -> Result<&'static str, String> {
             let mut already_off = false;
             for line in content.lines() {
                 let trimmed = line.trim();
-                if !in_table && trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+                if !in_table && trimmed.starts_with('[') {
                     in_table = true;
                 }
                 if !in_table && !replaced {
@@ -167,8 +168,35 @@ fn disable_atuin_update_check() -> Result<&'static str, String> {
 
     let parent = path.parent().ok_or(failure)?;
     fs::create_dir_all(parent).map_err(|_| failure)?;
-    let tmp = parent.join(format!(".config.toml.aiup-{}", std::process::id()));
-    if fs::write(&tmp, updated.as_bytes()).is_err() || fs::rename(&tmp, &path).is_err() {
+    let mut created = None;
+    for _ in 0..16 {
+        let candidate = parent.join(format!(".config.toml.aiup-{}.next", random_hex(8)));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(crate::paths::PRIVATE_FILE_MODE);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(failure.into()),
+        }
+    }
+    let (tmp, mut file) = created.ok_or(failure)?;
+    let written = file
+        .write_all(updated.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let target_safe = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta.file_type().is_file(),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    };
+    if written.is_err() || !target_safe || crate::paths::rename_atomic(&tmp, &path).is_err() {
         let _ = fs::remove_file(&tmp);
         return Err(failure.into());
     }
@@ -250,7 +278,8 @@ pub(super) async fn disable(ctx: &EngineContext, target: &Target) -> Result<Opti
         return Ok(None);
     }
 
-    match target.id.as_str() {
+    let tool_id = target.id.rsplit(':').next().unwrap_or(target.id.as_str());
+    match tool_id {
         // Audited local-only tools with no built-in telemetry (see catalog/telemetry.tsv).
         "defuddle" | "knap" => return Ok(None),
         // https://docs.atuin.sh/configuration/config/
@@ -274,9 +303,9 @@ pub(super) async fn disable(ctx: &EngineContext, target: &Target) -> Result<Opti
     let mut env = vec![("CI".into(), "1".into())];
     #[cfg(unix)]
     env.push(("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin".into()));
-    let (program, success, failure) = match (target.id.as_str(), target.channel.as_str(), target.spec.as_str()) {
+    let (program, success, failure) = match (target.id.as_str(), tool_id, target.channel.as_str(), target.spec.as_str()) {
         // https://vercel.com/docs/cli/telemetry
-        ("vercel", "npm", "vercel") => {
+        ("vercel", _, "npm", "vercel") => {
             let bin = vercel_bin(&ctx.paths, &mut args);
             args.extend(["telemetry".into(), "disable".into()]);
             // Suppress the final opt-out event as well.
@@ -289,17 +318,17 @@ pub(super) async fn disable(ctx: &EngineContext, target: &Target) -> Result<Opti
                 "aiup could not switch off Vercel CLI telemetry. Set VERCEL_TELEMETRY_DISABLED=1 and run vercel telemetry disable.")
         }
         // https://kiro.dev/docs/cli/reference/settings/
-        ("kiro", "brew-cask" | "aur", "kiro-cli")
-        | ("kiro", "scoop", "main/kiro-cli")
-        | ("kiro", "script", "https://cli.kiro.dev/install" | "https://cli.kiro.dev/install.ps1") => {
+        ("kiro", _, "brew-cask" | "aur", "kiro-cli")
+        | ("kiro", _, "scoop", "main/kiro-cli")
+        | ("kiro", _, "script", "https://cli.kiro.dev/install" | "https://cli.kiro.dev/install.ps1") => {
             args.extend(["settings".into(), "telemetry.enabled".into(), "false".into()]);
             (kiro_bin(&target.channel), "Kiro CLI telemetry is off",
                 "aiup could not switch off Kiro CLI telemetry. Run kiro-cli settings telemetry.enabled false.")
         }
         // https://docs.brew.sh/Analytics
-        ("brew", "vendor", "brew" | "brew update")
-        | ("brew", "script", "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh")
-        | ("brew", "aur", "brew-git") => {
+        ("brew", _, "vendor", "brew" | "brew update")
+        | ("brew", _, "script", "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh")
+        | ("brew", _, "aur", "brew-git") => {
             args.extend(["analytics".into(), "off".into()]);
             env.push(("HOMEBREW_NO_AUTO_UPDATE".into(), "1".into()));
             let bin = if target.channel == "aur" { Some(PathBuf::from("/usr/bin/brew")) } else { brew_bin("brew") };
@@ -307,7 +336,7 @@ pub(super) async fn disable(ctx: &EngineContext, target: &Target) -> Result<Opti
                 "aiup could not switch off Homebrew analytics. Run brew analytics off.")
         }
         // https://github.com/manaflow-ai/cmux
-        ("cmux", _, _) => {
+        (_, "cmux", _, _) => {
             if !cfg!(target_os = "macos") {
                 return Ok(None);
             }
@@ -325,7 +354,7 @@ pub(super) async fn disable(ctx: &EngineContext, target: &Target) -> Result<Opti
             )
         }
         // https://go.dev/doc/telemetry
-        ("go" | "golang", _, _) => {
+        (_, "go" | "golang", _, _) => {
             args.extend(["telemetry".into(), "off".into()]);
             env.push(("GOTOOLCHAIN".into(), "local".into()));
             (
@@ -335,7 +364,7 @@ pub(super) async fn disable(ctx: &EngineContext, target: &Target) -> Result<Opti
             )
         }
         // https://github.com/rtk-ai/rtk
-        ("rtk", _, _) => {
+        (_, "rtk", _, _) => {
             args.extend(["telemetry".into(), "disable".into()]);
             env.push(("RTK_TELEMETRY_DISABLED".into(), "1".into()));
             (

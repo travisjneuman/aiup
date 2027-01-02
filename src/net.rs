@@ -276,7 +276,7 @@ impl NetClient {
         self.cache_ttl_secs
     }
 
-    async fn no_redirect_client(&self) -> Result<&Client> {
+    pub(crate) async fn no_redirect_client(&self) -> Result<&Client> {
         self.no_redirect_client
             .get_or_try_init(|| async { build_http_client(Policy::none()) })
             .await
@@ -509,16 +509,26 @@ impl NetClient {
         let mut hasher = Sha256::new();
         let mut total_bytes: usize = 0;
 
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|err| map_reqwest_error(url, err.without_url()))?
-        {
-            if start.elapsed() >= timeout {
-                return Err(AiupError::Timeout(format!(
-                    "download timed out after {effective_timeout}s for {url}"
-                )));
-            }
+        loop {
+            let remaining = timeout
+                .checked_sub(start.elapsed())
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or_else(|| {
+                    AiupError::Timeout(format!(
+                        "download timed out after {effective_timeout}s for {url}"
+                    ))
+                })?;
+            let next_chunk = tokio::time::timeout(remaining, resp.chunk())
+                .await
+                .map_err(|_| {
+                    AiupError::Timeout(format!(
+                        "download timed out after {effective_timeout}s for {url}"
+                    ))
+                })?
+                .map_err(|err| map_reqwest_error(url, err.without_url()))?;
+            let Some(chunk) = next_chunk else {
+                break;
+            };
             let slice = &chunk[..];
             let next_total = total_bytes.saturating_add(slice.len());
             if next_total > max_bytes {
@@ -548,7 +558,7 @@ impl NetClient {
             )));
         }
 
-        fs::rename(&temp_path, dest)?;
+        crate::paths::rename_atomic(&temp_path, dest)?;
         guard.disarm();
 
         let digest = hasher.finalize();
@@ -1307,16 +1317,26 @@ impl NetClient {
         let mut scanner = PypiInfoScanner::new();
         let mut early_version: Option<Option<String>> = None;
 
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|err| map_reqwest_error(url, err))?
-        {
-            if Instant::now() > deadline {
-                return Err(AiupError::Timeout(format!(
-                    "response read timed out after {effective_timeout}s for {url}"
-                )));
-            }
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or_else(|| {
+                    AiupError::Timeout(format!(
+                        "response read timed out after {effective_timeout}s for {url}"
+                    ))
+                })?;
+            let next_chunk = tokio::time::timeout(remaining, resp.chunk())
+                .await
+                .map_err(|_| {
+                    AiupError::Timeout(format!(
+                        "response read timed out after {effective_timeout}s for {url}"
+                    ))
+                })?
+                .map_err(|err| map_reqwest_error(url, err))?;
+            let Some(chunk) = next_chunk else {
+                break;
+            };
             let slice = &chunk[..];
             if body.len().saturating_add(slice.len()) > max_bytes {
                 return Err(AiupError::Http(format!(
@@ -1438,16 +1458,26 @@ impl NetClient {
             .unwrap_or(0);
         let mut body = Vec::with_capacity(initial_cap);
 
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|err| map_reqwest_error(url, err))?
-        {
-            if Instant::now() > deadline {
-                return Err(AiupError::Timeout(format!(
-                    "response read timed out after {effective_timeout}s for {url}"
-                )));
-            }
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or_else(|| {
+                    AiupError::Timeout(format!(
+                        "response read timed out after {effective_timeout}s for {url}"
+                    ))
+                })?;
+            let next_chunk = tokio::time::timeout(remaining, resp.chunk())
+                .await
+                .map_err(|_| {
+                    AiupError::Timeout(format!(
+                        "response read timed out after {effective_timeout}s for {url}"
+                    ))
+                })?
+                .map_err(|err| map_reqwest_error(url, err))?;
+            let Some(chunk) = next_chunk else {
+                break;
+            };
             let slice = &chunk[..];
             if body.len().saturating_add(slice.len()) > max_bytes {
                 return Err(AiupError::Http(format!(

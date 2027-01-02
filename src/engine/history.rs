@@ -440,7 +440,11 @@ pub fn cleanup_history(paths: &Paths) -> Result<String> {
         let Some(report) = load_report(&entry.log) else { continue };
         let file = log_name(&entry.log);
         if report.freed_bytes > 0 {
-            let _ = writeln!(text, "{file}  Freed {} bytes from caches.", report.freed_bytes);
+            let _ = writeln!(
+                text,
+                "{file}  Freed {} from caches.",
+                super::report::format_bytes(report.freed_bytes)
+            );
         }
         for row in &report.tools {
             if row.result.result == "cleaned" {

@@ -1,6 +1,7 @@
 //! Async process runner with streaming line callbacks, total and idle timeouts,
 //! cross-platform process-tree termination, and interactive prompt/stall detection.
 
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -182,7 +183,6 @@ pub async fn run_read(
     timeout_secs: u64,
     max_bytes: usize,
 ) -> Result<RunOutput> {
-    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
     let opts = RunOptions {
         cwd: None,
         env: Vec::new(),
@@ -194,7 +194,7 @@ pub async fn run_read(
         detect_prompts: false,
         capture_combined: false,
     };
-    run_command(program, &owned_args, &opts, None).await
+    run_command_inner(program, args, &opts, None).await
 }
 
 /// Runs a child command asynchronously, streaming stdout/stderr line-by-line to
@@ -203,6 +203,15 @@ pub async fn run_read(
 pub async fn run_command(
     program: &str,
     args: &[String],
+    opts: &RunOptions,
+    on_line: Option<Arc<dyn Fn(&str, bool) + Send + Sync>>,
+) -> Result<RunOutput> {
+    run_command_inner(program, args, opts, on_line).await
+}
+
+async fn run_command_inner<S: AsRef<OsStr>>(
+    program: &str,
+    args: &[S],
     opts: &RunOptions,
     on_line: Option<Arc<dyn Fn(&str, bool) + Send + Sync>>,
 ) -> Result<RunOutput> {
@@ -260,9 +269,35 @@ pub async fn run_command(
     for (key, value) in &opts.env {
         cmd.env(key, value);
     }
-    // Cover reads and updates too, before brew has saved its analytics setting.
-    if resolved.file_name().is_some_and(|name| name == "brew") {
-        cmd.env("HOMEBREW_NO_ANALYTICS", "1");
+    // Enforce documented environment opt-outs before any read or update runs.
+    if let Some(name) = resolved.file_name().and_then(|name| name.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        let stem = lower
+            .strip_suffix(".exe")
+            .or_else(|| lower.strip_suffix(".cmd"))
+            .unwrap_or(&lower);
+        match stem {
+            "brew" => {
+                cmd.env("HOMEBREW_NO_ANALYTICS", "1");
+            }
+            "pwsh" | "powershell" => {
+                cmd.env("POWERSHELL_TELEMETRY_OPTOUT", "1");
+            }
+            "vercel" => {
+                cmd.env("VERCEL_TELEMETRY_DISABLED", "1");
+            }
+            "rtk" => {
+                cmd.env("RTK_TELEMETRY_DISABLED", "1");
+            }
+            "cua-driver" => {
+                cmd.env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
+                    .env("CUA_TELEMETRY_ENABLED", "0");
+            }
+            "blender-mcp" => {
+                cmd.env("DISABLE_TELEMETRY", "true");
+            }
+            _ => {}
+        }
     }
 
     let mut child = cmd.spawn()?;
@@ -319,6 +354,7 @@ pub async fn run_command(
 
     let mut out_buf = [0u8; 16384];
     let mut err_buf = [0u8; 16384];
+    let track_lines = on_line.is_some() || opts.detect_prompts;
     let mut out_pending = Vec::new();
     let mut err_pending = Vec::new();
 
@@ -371,7 +407,9 @@ pub async fn run_command(
             res = read_pipe(&mut stdout_pipe, &mut out_buf), if stdout_pipe.is_some() => {
                 match res {
                     Ok(0) | Err(_) => {
-                        flush_pending_line(&mut out_pending, false, &on_line);
+                        if track_lines {
+                            flush_pending_line(&mut out_pending, false, &on_line);
+                        }
                         out_prompt = None;
                         stdout_pipe = None;
                     }
@@ -384,23 +422,27 @@ pub async fn run_command(
                         if opts.capture_combined {
                             append_capped(&mut combined_acc, chunk, opts.max_bytes);
                         }
-                        process_stream_chunk(
-                            chunk,
-                            false,
-                            &mut out_pending,
-                            &on_line,
-                            opts.detect_prompts,
-                            &mut out_prompt,
-                            &mut err_prompt,
-                            &mut hard_prompt,
-                        );
+                        if track_lines {
+                            process_stream_chunk(
+                                chunk,
+                                false,
+                                &mut out_pending,
+                                &on_line,
+                                opts.detect_prompts,
+                                &mut out_prompt,
+                                &mut err_prompt,
+                                &mut hard_prompt,
+                            );
+                        }
                     }
                 }
             }
             res = read_pipe(&mut stderr_pipe, &mut err_buf), if stderr_pipe.is_some() => {
                 match res {
                     Ok(0) | Err(_) => {
-                        flush_pending_line(&mut err_pending, true, &on_line);
+                        if track_lines {
+                            flush_pending_line(&mut err_pending, true, &on_line);
+                        }
                         err_prompt = None;
                         stderr_pipe = None;
                     }
@@ -413,16 +455,18 @@ pub async fn run_command(
                         if opts.capture_combined {
                             append_capped(&mut combined_acc, chunk, opts.max_bytes);
                         }
-                        process_stream_chunk(
-                            chunk,
-                            true,
-                            &mut err_pending,
-                            &on_line,
-                            opts.detect_prompts,
-                            &mut err_prompt,
-                            &mut out_prompt,
-                            &mut hard_prompt,
-                        );
+                        if track_lines {
+                            process_stream_chunk(
+                                chunk,
+                                true,
+                                &mut err_pending,
+                                &on_line,
+                                opts.detect_prompts,
+                                &mut err_prompt,
+                                &mut out_prompt,
+                                &mut hard_prompt,
+                            );
+                        }
                     }
                 }
             }
@@ -457,8 +501,10 @@ pub async fn run_command(
         }
     }
 
-    flush_pending_line(&mut out_pending, false, &on_line);
-    flush_pending_line(&mut err_pending, true, &on_line);
+    if track_lines {
+        flush_pending_line(&mut out_pending, false, &on_line);
+        flush_pending_line(&mut err_pending, true, &on_line);
+    }
     drop(stdout_pipe);
     drop(stderr_pipe);
 

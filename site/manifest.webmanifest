@@ -2,7 +2,7 @@
   "id": "/",
   "name": "aiup | AI and developer tool manager",
   "short_name": "aiup",
-  "description": "Single native Rust binary for scanning, updating, installing, removing, and browsing AI and developer tools on macOS, Linux, and Windows, with SSH fleet coordination.",
+  "description": "Single native Rust binary for macOS, Linux, and Windows. Update AI and developer tools, run fleet updates over SSH, and browse the catalog locally.",
   "start_url": "/",
   "scope": "/",
   "display": "browser",

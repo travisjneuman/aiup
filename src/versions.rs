@@ -18,17 +18,18 @@ const RELEASE_RANK: u8 = 4;
 const UNKNOWN_TAG_RANK: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum TagPart {
-    Num(String),
-    Str(String),
+enum TagPart<'a> {
+    Num(&'a str),
+    Str(&'a str),
+    Letter(char),
 }
 
 #[derive(Debug, Clone)]
-struct VersionKey {
-    main: Vec<String>,
-    pre: Option<Vec<TagPart>>,
-    tail: Vec<String>,
-    build: Option<Vec<String>>,
+struct VersionKey<'a> {
+    main: &'a str,
+    pre: Option<Vec<TagPart<'a>>>,
+    tail: Option<&'a str>,
+    build: Option<&'a str>,
 }
 
 fn cmp_uint_str(a: &str, b: &str) -> Ordering {
@@ -37,11 +38,45 @@ fn cmp_uint_str(a: &str, b: &str) -> Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
 
-fn pad_cmp(left: &[String], right: &[String]) -> Ordering {
+fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
+}
+
+fn cmp_dotted_slices(a: &str, b: &str) -> Ordering {
+    let mut ia = a.split('.');
+    let mut ib = b.split('.');
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(sa), Some(sb)) => {
+                let ord = cmp_uint_str(sa, sb);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(sa), None) => {
+                let ord = cmp_uint_str(sa, "0");
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, Some(sb)) => {
+                let ord = cmp_uint_str("0", sb);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, None) => return Ordering::Equal,
+        }
+    }
+}
+
+fn pad_cmp(left: &[&str], right: &[&str]) -> Ordering {
     let width = left.len().max(right.len());
     for i in 0..width {
-        let a = left.get(i).map_or("0", String::as_str);
-        let b = right.get(i).map_or("0", String::as_str);
+        let a = left.get(i).copied().unwrap_or("0");
+        let b = right.get(i).copied().unwrap_or("0");
         let ord = cmp_uint_str(a, b);
         if ord != Ordering::Equal {
             return ord;
@@ -50,31 +85,52 @@ fn pad_cmp(left: &[String], right: &[String]) -> Ordering {
     Ordering::Equal
 }
 
-fn tag_rank(pre: Option<&[TagPart]>) -> u8 {
+fn tag_rank(pre: Option<&[TagPart<'_>]>) -> u8 {
     let Some(parts) = pre else {
         return RELEASE_RANK;
     };
     if let Some(TagPart::Str(first)) = parts.first() {
-        match first.as_str() {
-            "dev" => 0,
-            "a" | "alpha" => 1,
-            "b" | "beta" => 2,
-            "c" | "rc" | "pre" | "preview" => 3,
-            "post" | "rev" | LETTER_PATCH_MARKER => 5,
-            _ => UNKNOWN_TAG_RANK,
+        if first.eq_ignore_ascii_case("dev") {
+            0
+        } else if first.eq_ignore_ascii_case("a") || first.eq_ignore_ascii_case("alpha") {
+            1
+        } else if first.eq_ignore_ascii_case("b") || first.eq_ignore_ascii_case("beta") {
+            2
+        } else if first.eq_ignore_ascii_case("c")
+            || first.eq_ignore_ascii_case("rc")
+            || first.eq_ignore_ascii_case("pre")
+            || first.eq_ignore_ascii_case("preview")
+        {
+            3
+        } else if first.eq_ignore_ascii_case("post")
+            || first.eq_ignore_ascii_case("rev")
+            || *first == LETTER_PATCH_MARKER
+        {
+            5
+        } else {
+            UNKNOWN_TAG_RANK
         }
     } else {
         UNKNOWN_TAG_RANK
     }
 }
 
-fn tag_cmp(pa: &[TagPart], pb: &[TagPart]) -> Ordering {
+fn tag_cmp(pa: &[TagPart<'_>], pb: &[TagPart<'_>]) -> Ordering {
     for (x, y) in pa.iter().zip(pb.iter()) {
         let ord = match (x, y) {
             (TagPart::Num(a), TagPart::Num(b)) => cmp_uint_str(a, b),
-            (TagPart::Str(a), TagPart::Str(b)) => a.cmp(b),
-            (TagPart::Num(_), TagPart::Str(_)) => Ordering::Less,
-            (TagPart::Str(_), TagPart::Num(_)) => Ordering::Greater,
+            (TagPart::Str(a), TagPart::Str(b)) => cmp_ascii_ci(a, b),
+            (TagPart::Letter(a), TagPart::Letter(b)) => a.cmp(b),
+            (TagPart::Letter(a), TagPart::Str(b)) => {
+                let mut buf = [0u8; 4];
+                cmp_ascii_ci(a.encode_utf8(&mut buf), b)
+            }
+            (TagPart::Str(a), TagPart::Letter(b)) => {
+                let mut buf = [0u8; 4];
+                cmp_ascii_ci(a, b.encode_utf8(&mut buf))
+            }
+            (TagPart::Num(_), TagPart::Str(_) | TagPart::Letter(_)) => Ordering::Less,
+            (TagPart::Str(_) | TagPart::Letter(_), TagPart::Num(_)) => Ordering::Greater,
         };
         if ord != Ordering::Equal {
             return ord;
@@ -176,7 +232,7 @@ fn match_tag(rest: &str) -> Option<&str> {
     Some(&rest[start..end])
 }
 
-fn split_tag_parts(tag: &str) -> Vec<TagPart> {
+fn split_tag_parts(tag: &str) -> Vec<TagPart<'_>> {
     let bytes = tag.as_bytes();
     let mut parts = Vec::new();
     let mut i = 0;
@@ -186,13 +242,13 @@ fn split_tag_parts(tag: &str) -> Vec<TagPart> {
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            parts.push(TagPart::Num(tag[start..i].to_string()));
+            parts.push(TagPart::Num(&tag[start..i]));
         } else if bytes[i].is_ascii_alphabetic() {
             let start = i;
             while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
                 i += 1;
             }
-            parts.push(TagPart::Str(tag[start..i].to_ascii_lowercase()));
+            parts.push(TagPart::Str(&tag[start..i]));
         } else {
             i += 1;
         }
@@ -213,7 +269,7 @@ fn match_revision(s: &str) -> Option<&str> {
     Some(&s[1..end])
 }
 
-fn extract_all_numbers(s: &str) -> Vec<String> {
+fn extract_all_numbers(s: &str) -> Vec<&str> {
     let bytes = s.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -223,7 +279,7 @@ fn extract_all_numbers(s: &str) -> Vec<String> {
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            out.push(s[start..i].to_string());
+            out.push(&s[start..i]);
         } else {
             i += 1;
         }
@@ -268,17 +324,19 @@ fn strip_tailscale_commit_tag(text: &str) -> &str {
     }
 }
 
-fn parse_version_key(value: &str) -> Option<VersionKey> {
+fn simple_dotted_version(value: &str) -> Option<&str> {
+    let text = strip_leading_v(value.trim());
+    is_dotted_numbers_full(text).then_some(text)
+}
+
+fn parse_version_key(value: &str) -> Option<VersionKey<'_>> {
     let text = strip_leading_v(value.trim());
     let (main_text, suffix) = match text.split_once(',') {
         Some((head, tail)) => (head, Some(tail)),
         None => (text, None),
     };
     let (start, end) = find_first_dotted_numbers(main_text)?;
-    let main = main_text[start..end]
-        .split('.')
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
+    let main = &main_text[start..end];
     let rest_full = &main_text[end..];
     let rest = match rest_full.split_once('+') {
         Some((head, _)) => head,
@@ -290,12 +348,12 @@ fn parse_version_key(value: &str) -> Option<VersionKey> {
         rest
     };
 
-    let (pre, revision) = if let Some(letter) = match_letter_patch(rest) {
+    let (pre, tail) = if let Some(letter) = match_letter_patch(rest) {
         let rev = match_revision(&rest[1..]);
         (
             Some(vec![
-                TagPart::Str(LETTER_PATCH_MARKER.to_string()),
-                TagPart::Str(letter.to_string()),
+                TagPart::Str(LETTER_PATCH_MARKER),
+                TagPart::Letter(letter),
             ]),
             rev,
         )
@@ -305,10 +363,7 @@ fn parse_version_key(value: &str) -> Option<VersionKey> {
         (None, match_revision(rest))
     };
 
-    let tail = revision.map(|r| vec![r.to_string()]).unwrap_or_default();
-    let build = suffix
-        .filter(|s| is_dotted_numbers_full(s))
-        .map(|s| s.split('.').map(ToString::to_string).collect::<Vec<_>>());
+    let build = suffix.filter(|s| is_dotted_numbers_full(s));
 
     Some(VersionKey {
         main,
@@ -320,13 +375,17 @@ fn parse_version_key(value: &str) -> Option<VersionKey> {
 
 /// Generic version comparison matching macOS and Python `aiup` behavior.
 pub fn version_cmp(a: &str, b: &str) -> Ordering {
+    if let (Some(ta), Some(tb)) = (simple_dotted_version(a), simple_dotted_version(b)) {
+        return cmp_dotted_slices(ta, tb);
+    }
+
     let (Some(ka), Some(kb)) = (parse_version_key(a), parse_version_key(b)) else {
         let na = extract_all_numbers(a);
         let nb = extract_all_numbers(b);
         return pad_cmp(&na, &nb);
     };
 
-    let ord = pad_cmp(&ka.main, &kb.main);
+    let ord = cmp_dotted_slices(ka.main, kb.main);
     if ord != Ordering::Equal {
         return ord;
     }
@@ -344,13 +403,13 @@ pub fn version_cmp(a: &str, b: &str) -> Ordering {
         }
     }
 
-    let ord = pad_cmp(&ka.tail, &kb.tail);
+    let ord = cmp_uint_str(ka.tail.unwrap_or("0"), kb.tail.unwrap_or("0"));
     if ord != Ordering::Equal {
         return ord;
     }
 
-    if let (Some(ba), Some(bb)) = (ka.build.as_deref(), kb.build.as_deref()) {
-        return pad_cmp(ba, bb);
+    if let (Some(ba), Some(bb)) = (ka.build, kb.build) {
+        return cmp_dotted_slices(ba, bb);
     }
 
     Ordering::Equal

@@ -123,7 +123,7 @@ pub fn render_run_table(report: &RunReport, color: bool, show_unchanged: bool) -
         let _ = writeln!(text, "{}", sanitize_and_redact(&report.note));
     }
     if report.freed_bytes > 0 {
-        let _ = writeln!(text, "Freed {} bytes from caches.", report.freed_bytes);
+        let _ = writeln!(text, "Freed {} from caches.", format_bytes(report.freed_bytes));
     }
     if let Some(status) = &report.reboot {
         if status.needed {
@@ -214,6 +214,23 @@ fn system_lines(text: &mut String, summaries: &[crate::model::SystemUpdateSummar
         }
         let _ = writeln!(text, "{}: {} system updates. {}",
             sanitize_and_redact(&summary.manager), summary.count, sanitize_and_redact(&summary.note));
+    }
+}
+
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else if bytes == 1 {
+        "1 byte".into()
+    } else {
+        format!("{bytes} bytes")
     }
 }
 

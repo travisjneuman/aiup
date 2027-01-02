@@ -550,7 +550,7 @@ fn write_private_atomic_impl(path: &Path, data: &[u8], sync: bool) -> Result<()>
     Ok(())
 }
 
-fn rename_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         const ERROR_SHARING_VIOLATION: i32 = 32;

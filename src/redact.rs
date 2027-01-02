@@ -1,5 +1,6 @@
 //! Secret scrubbing and terminal text sanitization.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use regex_lite::{Captures, Regex};
@@ -7,7 +8,6 @@ use regex_lite::{Captures, Regex};
 pub const MASK: &str = "***";
 
 const HINTS: &[&str] = &[
-    "://",
     "authorization",
     "ghp_",
     "gho_",
@@ -76,13 +76,13 @@ fn is_sk_preceding_blocked(b: u8) -> bool {
     is_ident_byte(b) || matches!(b, b'.' | b'/' | b'-')
 }
 
-fn redact_tokens(input: &str) -> String {
+fn redact_tokens(input: Cow<'_, str>) -> String {
     let re = token_candidate_re();
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::new();
     let mut last = 0usize;
 
-    for m in re.find_iter(input) {
+    for m in re.find_iter(&input) {
         let start = m.start();
         let end = m.end();
         let text = m.as_str();
@@ -105,6 +105,9 @@ fn redact_tokens(input: &str) -> String {
         };
 
         if should_mask {
+            if last == 0 {
+                out.reserve(input.len());
+            }
             out.push_str(&input[last..start]);
             out.push_str(MASK);
             last = end;
@@ -112,7 +115,7 @@ fn redact_tokens(input: &str) -> String {
     }
 
     if last == 0 {
-        return input.to_string();
+        return input.into_owned();
     }
     out.push_str(&input[last..]);
     out
@@ -141,6 +144,9 @@ fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
 
 fn has_secret_hint(input: &str) -> bool {
     let bytes = input.as_bytes();
+    if bytes.contains(&b'@') && input.contains("://") {
+        return true;
+    }
     HINTS
         .iter()
         .any(|hint| contains_ascii_ci(bytes, hint.as_bytes()))
@@ -153,17 +159,25 @@ pub fn redact_secrets(input: &str) -> String {
         return input.to_string();
     }
 
-    let step1 = url_userinfo_re().replace_all(input, "${1}***@");
-    let step2 = authorization_re().replace_all(&step1, |caps: &Captures<'_>| {
-        let prefix = caps.get(1).map_or("", |m| m.as_str());
-        if caps.get(2).is_some() {
-            format!("{prefix}\"{MASK}\"")
-        } else if caps.get(3).is_some() {
-            format!("{prefix}'{MASK}'")
-        } else {
-            format!("{prefix}{MASK}")
-        }
-    });
+    let step1 = if input.as_bytes().contains(&b'@') && input.contains("://") {
+        url_userinfo_re().replace_all(input, "${1}***@")
+    } else {
+        Cow::Borrowed(input)
+    };
+    let step2 = if contains_ascii_ci(step1.as_bytes(), b"authorization") {
+        authorization_re().replace_all(&step1, |caps: &Captures<'_>| {
+            let prefix = caps.get(1).map_or("", |m| m.as_str());
+            if caps.get(2).is_some() {
+                format!("{prefix}\"{MASK}\"")
+            } else if caps.get(3).is_some() {
+                format!("{prefix}'{MASK}'")
+            } else {
+                format!("{prefix}{MASK}")
+            }
+        })
+    } else {
+        Cow::Borrowed(step1.as_ref())
+    };
     let step3 = kv_secret_re().replace_all(&step2, |caps: &Captures<'_>| {
         let prefix = caps.get(1).map_or("", |m| m.as_str());
         if caps.get(2).is_some() {
@@ -174,7 +188,7 @@ pub fn redact_secrets(input: &str) -> String {
             format!("{prefix}{MASK}")
         }
     });
-    redact_tokens(&step3)
+    redact_tokens(step3)
 }
 
 fn is_forbidden_bidi_or_bom(ch: char) -> bool {

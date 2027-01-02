@@ -274,7 +274,6 @@ async fn check(ctx: &EngineContext, flags: &Flags, tools: &[String], plan: bool,
 }
 
 fn catalog_command(config: &Config, flags: &Flags, markdown: bool, contracts: bool, sync: bool) -> Result<()> {
-    let source = catalog::load(config)?;
     if sync {
         let current = std::env::current_dir()?;
         let repo = current.ancestors().find(|dir| {
@@ -290,6 +289,7 @@ fn catalog_command(config: &Config, flags: &Flags, markdown: bool, contracts: bo
         }
         return Ok(());
     }
+    let source = catalog::load_arc(config)?;
     let platform = flags.platform.map_or_else(|| {
         let current = PlatformKind::current();
         (current != PlatformKind::MacOs).then_some(current)
@@ -350,7 +350,7 @@ fn preferences(config: &Config, paths: &Paths, dry_run: bool, command: &Command)
         }
         Command::Exclude { tool } | Command::Include { tool }
         | Command::Hold { tool, .. } | Command::Unhold { tool } => {
-            let catalog = catalog::load(config)?;
+            let catalog = catalog::load_arc(config)?;
             let id = catalog.resolve_id(tool).unwrap_or(tool);
             match command {
                 Command::Exclude { .. } => prefs::exclude_tool(&mut preferences, id)?,
@@ -361,7 +361,7 @@ fn preferences(config: &Config, paths: &Paths, dry_run: bool, command: &Command)
             }
         }
         Command::Group { command: GroupCommand::Set { name, tools } } => {
-            let catalog = catalog::load(config)?;
+            let catalog = catalog::load_arc(config)?;
             let tools: Vec<_> = tools.iter().map(|tool| catalog.resolve_id(tool).unwrap_or(tool).to_owned()).collect();
             prefs::set_group(&mut preferences, name, &tools)?;
         }
@@ -370,7 +370,7 @@ fn preferences(config: &Config, paths: &Paths, dry_run: bool, command: &Command)
             let (Some(tool), Some(path)) = (tool, path) else {
                 return output(&prefs::format_preferences(&preferences));
             };
-            let catalog = catalog::load(config)?;
+            let catalog = catalog::load_arc(config)?;
             let Some(id) = catalog.resolve_id(tool) else {
                 return Err(AiupError::Usage(format!("unknown catalog tool '{tool}'")));
             };
@@ -880,7 +880,7 @@ async fn stream_catalog_updates(mut ctx: EngineContext, tools: Vec<String>, send
         for id in tools.by_ref().take(ctx.config.tui_prefetch_workers.saturating_sub(pending.len())) {
             let ctx = ctx.clone();
             pending.spawn(async move {
-                engine::run_check(&ctx, &[id], false, false).await
+                engine::check::run_check_background(&ctx, &[id]).await
             });
         }
         match pending.join_next().await {
@@ -958,12 +958,28 @@ async fn channel_command(ctx: &EngineContext, policy: Option<&str>, tool: Option
     let mut text = format!("{}\n", entry.label);
     let pick = ctx.channels.picks.get(&entry.id).map_or("default", String::as_str);
     let _ = writeln!(text, "Selected: {pick}");
-    for target in targets {
-        let latest = match ctx.registry.get(&target.channel) {
-            Some(provider) => provider.latest(&ctx.provider_ctx, &target).await
-                .ok().flatten().map(|value| safe(&value.version)),
-            None => None,
-        };
+    let mut tasks = tokio::task::JoinSet::new();
+    for (index, target) in targets.iter().enumerate() {
+        let Some(provider) = ctx.registry.get(&target.channel) else { continue };
+        let provider_ctx = ctx.provider_ctx.clone();
+        let target = target.clone();
+        tasks.spawn(async move {
+            let latest = provider
+                .latest(&provider_ctx, &target)
+                .await
+                .ok()
+                .flatten()
+                .map(|value| safe(&value.version));
+            (index, latest)
+        });
+    }
+    let mut versions: Vec<Option<String>> = vec![None; targets.len()];
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok((index, latest)) = joined {
+            versions[index] = latest;
+        }
+    }
+    for (target, latest) in targets.into_iter().zip(versions) {
         let _ = writeln!(text, "  {}  {}  {}", target.channel, target.spec, latest.as_deref().unwrap_or("-"));
     }
     output(&text)
@@ -1067,6 +1083,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 "#;
         let mut command = tokio::process::Command::new("powershell.exe");
         command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+            .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
             .env("AIUP_TOAST_TITLE", title)
             .env("AIUP_TOAST_BODY", body);
         notification_status(command).await
@@ -1494,7 +1511,8 @@ fn fleet_drift_json(
                 || host.warnings > 0
                 || host.failed > 0
                 || host.deferred > 0
-                || host.reboot_needed;
+                || host.reboot_needed
+                || host.exit_code.is_some_and(|code| code != 0);
             if drifted {
                 drifted_hosts += 1;
             }

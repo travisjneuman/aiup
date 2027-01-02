@@ -41,15 +41,7 @@ const UPDATER_IDLE_TIMEOUT: u64 = 20 * 60;
 const OWN_UPDATER_TIMEOUT: u64 = 2 * 60 * 60;
 
 fn embedded_catalog() -> Result<Arc<Catalog>> {
-    static EMBEDDED: OnceLock<std::result::Result<Arc<Catalog>, String>> = OnceLock::new();
-    match EMBEDDED.get_or_init(|| {
-        catalog::load_embedded()
-            .map(Arc::new)
-            .map_err(|err| err.to_string())
-    }) {
-        Ok(catalog) => Ok(Arc::clone(catalog)),
-        Err(msg) => Err(AiupError::Catalog(msg.clone())),
-    }
+    catalog::load_embedded_arc()
 }
 
 async fn provider_catalog(ctx: &ProviderContext) -> Result<Arc<Catalog>> {

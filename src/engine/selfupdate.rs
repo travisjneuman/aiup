@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use reqwest::header::LOCATION;
-use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -27,7 +26,6 @@ const MAX_METADATA_BYTES: usize = 256 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BINARY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
-const CONNECT_TIMEOUT_SECS: u64 = 10;
 
 #[derive(Deserialize)]
 struct Release {
@@ -58,13 +56,14 @@ pub async fn run_self_update(config: &Config, paths: &Paths, check_only: bool) -
     } else {
         vec![initial_host.as_str()]
     };
-    let client = build_release_client()?;
+    let net = NetClient::new(config, paths)?;
+    let client = net.no_redirect_client().await?;
     let timeout = config.run_provider_timeout.max(1);
     let manifest_name = final_path_segment(&root)
         .filter(|name| !name.is_empty())
         .unwrap_or("release-v2.json");
     let (manifest, pinned_root) = fetch_release_bytes(
-        &client,
+        client,
         &root,
         &allowed,
         timeout,
@@ -74,8 +73,8 @@ pub async fn run_self_update(config: &Config, paths: &Paths, check_only: bool) -
     let sums_url = asset_url(&pinned_root, "SHA256SUMS")?;
     let signature_url = asset_url(&pinned_root, "SHA256SUMS.sig")?;
     let ((sums, _), (signature, _)) = tokio::try_join!(
-        fetch_release_bytes(&client, &sums_url, &allowed, timeout, MAX_METADATA_BYTES, None),
-        fetch_release_bytes(&client, &signature_url, &allowed, timeout, 1024, None),
+        fetch_release_bytes(client, &sums_url, &allowed, timeout, MAX_METADATA_BYTES, None),
+        fetch_release_bytes(client, &signature_url, &allowed, timeout, 1024, None),
     )?;
     let signature = parse_signature(&signature)?;
     key.verify_strict(&sums, &signature)
@@ -115,7 +114,6 @@ pub async fn run_self_update(config: &Config, paths: &Paths, check_only: bool) -
     let stage = Stage::create(parent)?;
     let archive = stage.0.join(&archive_name);
     let archive_url = asset_url(&pinned_root, &archive_name)?;
-    let net = NetClient::new(config, paths)?;
     let digest = net.download_to_file(archive_url.as_str(), &archive, &allowed, timeout, MAX_ARCHIVE_BYTES).await?;
     if !digest.eq_ignore_ascii_case(&expected_hash) {
         return Err(AiupError::Other("Release archive checksum verification failed.".into()));
@@ -128,19 +126,6 @@ pub async fn run_self_update(config: &Config, paths: &Paths, check_only: bool) -
 
 fn asset_url(root: &Url, name: &str) -> Result<Url> {
     root.join(name).map_err(|err| AiupError::Config(format!("Invalid release asset URL. {err}")))
-}
-
-fn build_release_client() -> Result<Client> {
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    Client::builder()
-        .user_agent(format!("aiup/{}", crate::AIUP_VERSION))
-        .gzip(true)
-        .https_only(true)
-        .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-        .build()
-        .map_err(|err| AiupError::Http(format!("failed to build HTTP client: {err}")))
 }
 
 async fn fetch_release_bytes(

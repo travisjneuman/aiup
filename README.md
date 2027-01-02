@@ -127,7 +127,7 @@ aiup import my-setup.json           # on another computer: show what it adds, as
 aiup check --json                   # results as JSON for your own scripts
 ```
 
-`--json` prints JSON on stdout for update runs, `check`, `plan`, `group run`, `group check`, `system`, `inventory`, and `catalog`. Exit status is 0 when everything worked, 1 when something failed, 2 for a mistyped command, and 130 after Ctrl-C. A mistyped command prints one line pointing to `aiup help`. See [scripting and moving to another computer](docs/scripting.md).
+`--json` prints JSON on stdout for update runs, `check`, `plan`, `group run`, `group check`, `system`, `inventory`, `catalog`, and `fleet`. Exit status is 0 when everything worked, 1 when something failed, 2 for a mistyped command, and 130 after Ctrl-C. A mistyped command prints one line pointing to `aiup help`. See [scripting and moving to another computer](docs/scripting.md).
 
 Preferences are stored locally in `preferences.json` (`~/.local/share/aiup/preferences.json` on macOS, `${XDG_CONFIG_HOME:-~/.config}/aiup/preferences.json` on Linux, `%LOCALAPPDATA%\aiup\config\preferences.json` on Windows). Exclusions and holds apply to individual update jobs, including with `--force`. On Linux and Windows, full system upgrades follow the package manager's own rules for holds and exclusions. aiup holds expire after the indicated local calendar date. Named groups leave absent members alone by default. `--dry-run` prevents preference writes. Use `--no-install retry` to keep `retry` from installing a missing tool.
 
@@ -145,7 +145,7 @@ Normal runs do not fetch self-updates automatically. Run `aiup self-update --che
 
 ### Several computers
 
-`aiup fleet` runs on this computer and on the remote hosts in your fleet list over SSH. Its live dashboard shows progress, phase, and a per-host log drawer. Use `--only` or `--exclude` to filter hosts, or `--plain` for line-by-line output. `aiup fleet status` shows the latest saved state, and `aiup fleet tail HOST` shows the end of that computer's saved log.
+`aiup fleet` runs on this computer and on the remote hosts in your fleet list over SSH. Its live dashboard shows progress, phase, and a per-host log drawer. Use `--only` or `--exclude` to filter hosts, `--plain` for line-by-line output, or `--json` for structured output (including drift summaries). `aiup fleet status` shows the latest saved state, and `aiup fleet tail HOST` shows the end of that computer's saved log.
 
 If SSH drops, fleet tries to reattach to the remote run and resume its event stream. On v1 hosts it looks for a recent history entry instead. If `aiup fleet status` shows separate latest history, check the log ID before relying on it. Another update may have run since. Tailscale updates run last so connections stay up for the rest of the work. See the [fleet guide](docs/fleet.md).
 
@@ -189,7 +189,7 @@ On macOS, `aiup list` shows installed Homebrew casks (`homebrew/casks`) and form
 <td>
 
 ### 🔒 Inventory stays local
-aiup never uploads PATH, app bundles, or package inventory. Package updates and release checks still use the network. aiup also tries to turn off telemetry for supported installs of Vercel CLI, Kiro CLI, Homebrew, and Cua Driver. [Privacy →](docs/privacy.md)
+aiup never uploads PATH, app bundles, or package inventory. Package updates and release checks still use the network. aiup also tries to turn off telemetry for supported installs of Vercel CLI, Kiro CLI, Homebrew, Cua Driver, cmux, Go, RTK, and Atuin update checks. [Privacy →](docs/privacy.md)
 
 </td>
 </tr>
@@ -215,6 +215,7 @@ The managed catalog is curated around reviewed install, update, and remove contr
 | <kbd>↑</kbd> / <kbd>↓</kbd> or <kbd>ctrl</kbd>+<kbd>k</kbd> / <kbd>ctrl</kbd>+<kbd>j</kbd> | Move up or down |
 | <kbd>←</kbd> / <kbd>→</kbd> | Collapse / expand this category |
 | <kbd>pgup</kbd> / <kbd>pgdn</kbd> | Move ten rows at a time |
+| <kbd>ctrl</kbd>+<kbd>w</kbd> | Delete the last word in the search query |
 | <kbd>ctrl</kbd>+<kbd>u</kbd> | Clear search query |
 | <kbd>ctrl</kbd>+<kbd>g</kbd> | Jump to a category |
 | <kbd>ctrl</kbd>+<kbd>v</kbd> | Cycle through list views (`overview`, `all`, `installed`, `managed`, `detected`, `available`) |
@@ -343,6 +344,7 @@ Cleanup on macOS stays preview-first and narrowly scoped:
 | Fleet updates across SSH hosts | [docs/fleet.md](docs/fleet.md) |
 | Your own recipes for tools outside the catalog | [docs/recipes.md](docs/recipes.md) |
 | Update notifications and scheduling | [docs/notify.md](docs/notify.md) |
+| Architecture and design system | [ARCHITECTURE.md](ARCHITECTURE.md) · [DESIGN.md](DESIGN.md) |
 | Contribute, report a bug, security | [CONTRIBUTING.md](CONTRIBUTING.md) · [SUPPORT.md](SUPPORT.md) · [SECURITY.md](SECURITY.md) |
 | Release history | [CHANGELOG.md](CHANGELOG.md) |
 
@@ -353,6 +355,7 @@ graph LR
   RD --> CT[catalog]
   RD --> PV[privacy]
   RD --> ST[status]
+  RD --> AR[ARCHITECTURE / DESIGN]
   DX --> SC[scripting]
   DX --> FL[fleet]
   DX --> HB[homebrew]

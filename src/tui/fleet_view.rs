@@ -384,6 +384,9 @@ fn fleet_title(hosts: &[FleetHostState], width: u16) -> String {
         }
     }
     if width < 52 {
+        if disconnected > 0 {
+            return format!(" Fleet | {active}a {done}d {failed}f {disconnected}! ");
+        }
         return format!(" Fleet | {active}a {done}d {failed}f ");
     }
     let mut parts = Vec::new();

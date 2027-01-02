@@ -503,7 +503,7 @@ pub fn sync_public_docs(catalog: &Catalog, repo_root: &Path) -> Result<SyncRepor
             staged.push((tmp, dest.clone()));
         }
         for (tmp, dest) in &staged {
-            fs::rename(tmp, dest)?;
+            crate::paths::rename_atomic(tmp, dest)?;
         }
         Ok(())
     })();

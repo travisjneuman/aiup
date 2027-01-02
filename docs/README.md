@@ -23,6 +23,7 @@ Front door for `docs/`: find the right aiup document in one read. Up: [README](.
 | catalog policy, candidates, managed vs detected | [catalog-research.md](catalog-research.md) | Standing catalog policy and candidate notebook |
 | TUI navigation design | [tui-research.md](tui-research.md) | Historical picker and navigation research |
 | product media, GIF, screenshots, provenance | [media/README.md](media/README.md) | Canonical media source and provenance |
+| architecture, modules, design system, palette | [../ARCHITECTURE.md](../ARCHITECTURE.md) · [../DESIGN.md](../DESIGN.md) | Codebase boundaries, security architecture, and UI tokens |
 | contributing (docs path) | [contributing.md](contributing.md) | Pointer to the root guide |
 
 ## Map
@@ -99,6 +100,8 @@ Point-in-time records; they keep their original text. Newer runtime facts live i
 
 | Path | What it is |
 | --- | --- |
+| [`../ARCHITECTURE.md`](../ARCHITECTURE.md) | Rust module boundaries, execution flow, and security architecture |
+| [`../DESIGN.md`](../DESIGN.md) | Website and terminal UI design tokens, contrast, and copy rules |
 | [`../site/README.md`](../site/README.md) | Public site at aiup.neuman.dev |
 | [`../site/brand/README.md`](../site/brand/README.md) | Brand assets and provenance |
 | [`../linux/README.md`](../linux/README.md), [`../windows/README.md`](../windows/README.md) | Linux and Windows install guides |

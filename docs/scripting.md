@@ -24,6 +24,7 @@ How to use aiup from your own scripts across macOS, Linux, and Windows: JSON out
 - Update runs: `aiup`, `aiup update`, `aiup full`, `aiup core`, `aiup only`, `aiup npm-update`, `aiup resume`, `aiup retry`, `aiup group run`
 - Read-only checks and plans: `aiup check`, `aiup group check`, `aiup plan`
 - System lane: `aiup system`
+- Fleet commands: `aiup fleet` (`update`, `check`, `plan`, `doctor`, `attention`, `resume`, `retry`, `version` use schema `aiup-fleet-v1`; `list`, `discover`, and `status` use `aiup-fleet-list-v1`, `aiup-fleet-discover-v1`, and `aiup-fleet-status-v1`)
 - Inventory and catalog exports: `aiup inventory`, `aiup catalog`
 
 The JSON document goes to stdout. Progress, notes, and prompts go to stderr so a pipe receives only JSON. Other commands (including `aiup coverage`) reject `--json` with exit status 2.
@@ -98,6 +99,55 @@ aiup only wrangler --json | python3 -c 'import json,sys; print(json.load(sys.std
 `result` is one of `updated`, `installed`, `removed`, `unchanged`, `downgraded`, `failed`, `deferred` (for example an open app, missing sudo/elevation, or an npm release that needs provenance confirmation), `cancelled`, `pending`, `skipped`, `cleaned`, `self-updated`, `unverified`, or `planned` (with `--dry-run`). `warning` is true when provider output contained a warning worth reviewing.
 
 The saved run record beside each update log (`<log>.json`) uses the same structure.
+
+### Fleet runs (`aiup-fleet-v1`)
+
+`aiup fleet --json` supports `update`, `check`, `plan`, `doctor`, `attention`, `resume`, `retry`, and `version` using schema `aiup-fleet-v1`. `summary.drifted_hosts` counts hosts with updates, warnings, failures, deferrals, reboot requirements, or non-zero exits, and `summary.has_drift` is `true` when any host drifted or the fleet exited non-zero.
+
+```json
+{
+  "schema": "aiup-fleet-v1",
+  "command": "check",
+  "dry_run": false,
+  "exit_code": 0,
+  "fleet_dir": "/path/to/aiup/fleet",
+  "summary": {
+    "total": 2,
+    "done": 2,
+    "failed": 0,
+    "could_not_connect": 0,
+    "disconnected_active": 0,
+    "updated": 1,
+    "warnings": 0,
+    "failed_tools": 0,
+    "deferred": 0,
+    "reboot_needed": 0,
+    "drifted_hosts": 1,
+    "has_drift": true
+  },
+  "hosts": [
+    {
+      "host": "laptop",
+      "is_local": true,
+      "run_id": "20261212-090000-abc123",
+      "phase": "done",
+      "drifted": true,
+      "elapsed_secs": 6,
+      "updated": 1,
+      "warnings": 0,
+      "failed": 0,
+      "deferred": 0,
+      "reconnected": false,
+      "reboot_needed": false,
+      "deferred_reasons": [],
+      "summary_note": "",
+      "exit_code": 0
+    }
+  ]
+}
+```
+
+`aiup fleet list --json`, `aiup fleet discover --json`, and `aiup fleet status --json` use `aiup-fleet-list-v1`, `aiup-fleet-discover-v1`, and `aiup-fleet-status-v1`.
 
 ### User recipes
 

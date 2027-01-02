@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>aiup | Native AI and developer tool manager for macOS, Linux, and Windows</title>
-  <meta name="description" content="aiup is a single native Rust binary for macOS, Linux, and Windows. Update installed AI and developer tools, run updates across your fleet over SSH, and browse the built-in terminal catalog while your inventory stays local." />
+  <meta name="description" content="Single native Rust binary for macOS, Linux, and Windows. Update AI and developer tools, run fleet updates over SSH, and browse the catalog locally." />
   <meta name="robots" content="index, follow, max-image-preview:large" />
   <meta name="author" content="Travis J. Neuman" />
   <meta name="theme-color" content="#0b0c23" />
@@ -26,7 +26,7 @@
   <meta property="og:site_name" content="aiup" />
   <meta property="og:locale" content="en_US" />
   <meta property="og:title" content="aiup | Native AI and developer tool manager for macOS, Linux, and Windows" />
-  <meta property="og:description" content="Single native Rust binary for updating AI and developer tools, coordinating fleet updates over SSH, and browsing the built-in terminal catalog with local-only inventory." />
+  <meta property="og:description" content="Single native Rust binary for macOS, Linux, and Windows. Update AI and developer tools, run fleet updates over SSH, and browse the catalog locally." />
   <meta property="og:url" content="https://aiup.neuman.dev/" />
   <meta property="og:image" content="https://aiup.neuman.dev/brand/derived/og.png?v=20261014-04" />
   <meta property="og:image:secure_url" content="https://aiup.neuman.dev/brand/derived/og.png?v=20261014-04" />
@@ -38,10 +38,11 @@
 
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="aiup | Native AI and developer tool manager for macOS, Linux, and Windows" />
-  <meta name="twitter:description" content="Single native Rust binary for updating AI and developer tools, coordinating fleet updates over SSH, and browsing the built-in terminal catalog with local-only inventory." />
+  <meta name="twitter:description" content="Single native Rust binary for macOS, Linux, and Windows. Update AI and developer tools, run fleet updates over SSH, and browse the catalog locally." />
   <meta name="twitter:image" content="https://aiup.neuman.dev/brand/derived/og.png?v=20261014-04" />
   <meta name="twitter:image:alt" content="aiup logo and the words Your tool stack. One list. next to the aiup catalog list in macOS Terminal." />
 
+  <link rel="preload" as="image" href="/media/aiup-brag-poster.jpg?v=20261014-04" fetchpriority="high" />
   <link rel="stylesheet" href="/styles.css" />
 
   <script type="application/ld+json">
@@ -71,6 +72,15 @@
         "applicationSubCategory": "Software management",
         "operatingSystem": "macOS 14 or later, Linux (glibc 2.31 or later), Windows x64",
         "requirements": "Single native binary with a built-in terminal catalog. Uses existing platform package managers for updates and SSH for fleet runs.",
+        "keywords": "aiup, developer tools, AI CLI, package manager, Rust CLI, SSH fleet updates, macOS, Linux, Windows, terminal catalog",
+        "featureList": [
+          "Single native Rust binary for macOS, Linux, and Windows",
+          "Built-in Ratatui terminal catalog with fuzzy search",
+          "Multi-host SSH fleet updates with live dashboard and reconnect",
+          "Ed25519-signed release verification for self-updates",
+          "Local-only inventory with no telemetry or background daemon",
+          "Structured JSON output for scripts and automation"
+        ],
         "isAccessibleForFree": true,
         "license": "https://github.com/travisjneuman/aiup/blob/main/LICENSE",
         "codeRepository": "https://github.com/travisjneuman/aiup",
@@ -84,6 +94,17 @@
           "price": "0",
           "priceCurrency": "USD"
         }
+      },
+      {
+        "@type": "VideoObject",
+        "@id": "https://aiup.neuman.dev/#overview-video",
+        "name": "aiup 32-second terminal overview",
+        "description": "A 32-second overview showing aiup replacing separate update commands, printing an update summary report, and browsing the interactive terminal catalog.",
+        "thumbnailUrl": "https://aiup.neuman.dev/media/aiup-brag-poster.jpg?v=20261014-04",
+        "contentUrl": "https://aiup.neuman.dev/media/aiup-brag.mp4?v=20261014-04",
+        "duration": "PT32S",
+        "uploadDate": "2026-10-14",
+        "inLanguage": "en-US"
       },
       {
         "@type": "Person",
@@ -100,13 +121,14 @@
 
   <header class="site-header">
     <div class="container header-inner">
-      <a class="brand-home" href="/">
+      <a class="brand-home" href="/" aria-current="page">
         <img src="/brand/derived/mark.svg?v=20261014-04" width="32" height="32" alt="" aria-hidden="true" />
         <span>aiup</span>
       </a>
       <nav class="site-nav" aria-label="Primary">
         <a href="#install">Install</a>
         <a href="#commands">Commands</a>
+        <a href="#boundaries">Privacy</a>
         <a href="#preview">Catalog</a>
         <a href="https://github.com/travisjneuman/aiup/blob/main/docs/README.md">Docs</a>
         <a href="https://github.com/travisjneuman/aiup">GitHub</a>
@@ -114,12 +136,12 @@
     </div>
   </header>
 
-  <main id="main-content">
-    <section class="hero">
+  <main id="main-content" tabindex="-1">
+    <section class="hero" aria-labelledby="hero-heading">
       <div class="container hero-grid">
         <div class="hero-copy">
           <img class="lockup" src="/brand/derived/lockup.svg?v=20261014-04" width="1280" height="480" alt="aiup terminal mark and wordmark" />
-          <h1>Update your developer tools from the terminal</h1>
+          <h1 id="hero-heading">Update your developer tools from the terminal</h1>
           <p class="lead">
             aiup is a single native Rust binary for macOS, Linux, and Windows. It updates your installed AI and developer tools, coordinates updates across your computers over SSH, and includes a built-in terminal catalog. Your inventory stays on your computer.
           </p>
@@ -140,7 +162,7 @@
             <source src="/media/aiup-brag.mp4?v=20261014-04" type="video/mp4" />
           </video>
           <figcaption class="media-caption">
-            32-second overview with audio (press play to start). Recorded on macOS in October 2026, before the Rust v2 release.
+            32-second overview with music (press play to start): running <code>aiup</code> in place of separate update commands, the summary table, and browsing <code>aiup list</code>. Recorded on macOS in October 2026, before the Rust v2 release.
           </figcaption>
         </figure>
       </div>
@@ -157,22 +179,31 @@
 
         <div class="install-grid">
           <article class="card install-card">
-            <h3>macOS</h3>
-            <pre tabindex="0"><code>curl -fsSL https://raw.githubusercontent.com/travisjneuman/aiup/main/macos/install-aiup | sh
+            <div class="install-card-head">
+              <h3>macOS</h3>
+              <span class="shell-tag">sh</span>
+            </div>
+            <pre tabindex="0" role="region" aria-label="macOS install command"><code>curl -fsSL https://raw.githubusercontent.com/travisjneuman/aiup/main/macos/install-aiup | sh
 export PATH="$HOME/.local/bin:$PATH"</code></pre>
             <p class="card-note">Apple silicon and Intel builds for macOS 14 or newer.</p>
           </article>
 
           <article class="card install-card">
-            <h3>Linux</h3>
-            <pre tabindex="0"><code>curl -fsSL https://raw.githubusercontent.com/travisjneuman/aiup/main/linux/install-aiup | sh
+            <div class="install-card-head">
+              <h3>Linux</h3>
+              <span class="shell-tag">sh</span>
+            </div>
+            <pre tabindex="0" role="region" aria-label="Linux install command"><code>curl -fsSL https://raw.githubusercontent.com/travisjneuman/aiup/main/linux/install-aiup | sh
 export PATH="$HOME/.local/bin:$PATH"</code></pre>
             <p class="card-note">ARM64 and x86-64 builds for Linux with glibc 2.31 or newer.</p>
           </article>
 
           <article class="card install-card">
-            <h3>Windows (PowerShell)</h3>
-            <pre tabindex="0"><code>irm https://raw.githubusercontent.com/travisjneuman/aiup/main/windows/install-aiup.ps1 | iex</code></pre>
+            <div class="install-card-head">
+              <h3>Windows</h3>
+              <span class="shell-tag">PowerShell</span>
+            </div>
+            <pre tabindex="0" role="region" aria-label="Windows PowerShell install command"><code>irm https://raw.githubusercontent.com/travisjneuman/aiup/main/windows/install-aiup.ps1 | iex</code></pre>
             <p class="card-note">Open a new terminal after install so the user PATH update takes effect.</p>
           </article>
         </div>
@@ -207,7 +238,7 @@ export PATH="$HOME/.local/bin:$PATH"</code></pre>
           </div>
           <div class="card command-card">
             <dt><code>aiup fleet update</code></dt>
-            <dd>Run updates across your computers over SSH with a live dashboard, detached remote runs, and automatic reconnect.</dd>
+            <dd>Run updates across your computers over SSH with a live dashboard, detached remote runs, automatic reconnect, and <code>--json</code> output.</dd>
           </div>
           <div class="card command-card">
             <dt><code>aiup doctor</code></dt>
@@ -231,7 +262,7 @@ export PATH="$HOME/.local/bin:$PATH"</code></pre>
           <article class="card">
             <h3>Inventory stays local</h3>
             <p>
-              PATH scans, installed package lists, and run logs stay on your computer. aiup has no telemetry, no user account, and no background daemon.
+              PATH scans, installed package lists, and run logs stay on your computer. aiup has no telemetry, no user account, and no background daemon, and turns off telemetry for supported tools it installs.
             </p>
             <p class="card-link">
               <a href="https://github.com/travisjneuman/aiup/blob/main/docs/privacy.md">Privacy and network boundaries</a>

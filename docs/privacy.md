@@ -23,16 +23,22 @@ Inventory data is used only to render `aiup list`, `aiup inventory`, `aiup owner
 
 ## Telemetry in other tools
 
-aiup collects no usage analytics. After a managed install, update, or channel switch, it tries to save the following settings for your user account. If aiup warns that it couldn't save a setting, use the command below with the intended copy of the tool.
+aiup collects no usage analytics. When aiup invokes `brew`, `pwsh`/`powershell`, `vercel`, `rtk`, `cua-driver`, or `blender-mcp`, it sets each tool's documented telemetry opt-out environment variable for that child process. After a managed install, update, or channel switch, it also tries to save the following settings for your user account (tracked in [`catalog/telemetry.tsv`](../catalog/telemetry.tsv)). If aiup warns that it couldn't save a setting, use the command below with the intended copy of the tool.
 
 | Tool | Supported channel | Manual opt-out |
 | --- | --- | --- |
 | [Vercel CLI](https://vercel.com/docs/cli/telemetry) | aiup's npm prefix | Set `VERCEL_TELEMETRY_DISABLED=1` in your environment and run `vercel telemetry disable` |
 | [Kiro CLI](https://kiro.dev/docs/cli/reference/settings/) | Homebrew cask, AUR, Scoop, or official install script | `kiro-cli settings telemetry.enabled false` |
-| [Homebrew](https://docs.brew.sh/Analytics) | Homebrew's own update, official installer, or AUR `brew-git` | `brew analytics off` |
-| Cua Driver | Any managed channel | `cua-driver telemetry disable` |
+| [Homebrew](https://docs.brew.sh/Analytics) | Homebrew's own update, official installer, or AUR `brew-git` | `brew analytics off` (or `HOMEBREW_NO_ANALYTICS=1`) |
+| [Cua Driver](https://github.com/trycua/cua/tree/main/libs/cua-driver) | Any managed channel | `cua-driver telemetry disable` |
+| [cmux](https://github.com/manaflow-ai/cmux) | Any managed channel (macOS) | `defaults write com.cmuxterm.app DisableTelemetry -bool true` |
+| [Go](https://go.dev/doc/telemetry) | Any managed channel | `go telemetry off` |
+| [RTK](https://github.com/rtk-ai/rtk) | Any managed channel | Set `RTK_TELEMETRY_DISABLED=1` and run `rtk telemetry disable` |
+| [Atuin](https://docs.atuin.sh/configuration/config/) | Any managed channel | Set `update_check = false` at the top level of Atuin's `config.toml` |
 
-For Vercel, Kiro, and Homebrew, aiup skips bulk upgrades, system updates, and custom updaters. It can also fail to locate the expected executable, for example with multiple Homebrew installations. A failed opt-out raises a warning even if the package installed. These settings don't cover other tools or guarantee what an installer sends before the setting takes effect.
+For tools that only support environment opt-outs ([PowerShell](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_telemetry) `POWERSHELL_TELEMETRY_OPTOUT=1` and [Blender MCP](https://github.com/ahujasid/blender-mcp) `DISABLE_TELEMETRY=true`), aiup logs the variable to set in your shell or MCP configuration.
+
+Except for Cua Driver, aiup skips bulk upgrades and system updates; for Vercel, Kiro, and Homebrew, it also skips unlisted channels and custom updaters. It can also fail to locate the expected executable, for example with multiple Homebrew installations. A failed opt-out raises a warning even if the package installed. These settings don't cover other tools or guarantee what an installer sends before the setting takes effect.
 
 ## Network requests
 

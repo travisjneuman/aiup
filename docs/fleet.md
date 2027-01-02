@@ -68,7 +68,7 @@ aiup fleet tail HOST
 
 `update` (the default) runs a plain `aiup` update on each targeted host, using that host's own preferences and settings. Use `--only HOST,...` or `--exclude HOST,...` to filter hosts. Global flags `--dry-run`, `--force`, `--show-unchanged`, `--verbose`, `--refresh`, `--no-sudo`, `--no-install`, `--timings`, and `--heartbeat-seconds N` pass through where applicable.
 
-In an interactive terminal, `aiup fleet` opens a live Ratatui dashboard showing each host's state, current phase or tool, progress bar, elapsed time, and `Upd / Warn / Fail / Defer` counts. Dashboard keys:
+In an interactive terminal, `aiup fleet` opens a live Ratatui dashboard showing each host's state, current phase or tool, progress bar, elapsed time, and `Upd / Warn / Fail / Defer` counts. While remote hosts are still running, the local computer pauses its `transport-last` step (such as Tailscale) in a `Waiting` state so SSH connections stay up. Dashboard keys:
 
 - `Up` / `Down`: select a host (or scroll when the log drawer is open)
 - `Enter`: open or close the selected host's live log drawer
@@ -78,6 +78,19 @@ In an interactive terminal, `aiup fleet` opens a live Ratatui dashboard showing 
 If a local run is active, aiup waits for it to finish. Detaching while remote runs are still unfinished returns exit code 1. Use `aiup fleet status` to check their progress.
 
 Pass `--plain` (or run without a terminal) for line-by-line prefixed output instead of the dashboard.
+
+## Machine-readable JSON output
+
+Pass `--json` to emit structured JSON on stdout (progress and status notes stay off stdout):
+
+```bash
+aiup fleet check --json             # schema aiup-fleet-v1 (includes summary.drifted_hosts and summary.has_drift)
+aiup fleet status --json            # schema aiup-fleet-status-v1
+aiup fleet list --json              # schema aiup-fleet-list-v1
+aiup fleet discover --json          # schema aiup-fleet-discover-v1
+```
+
+See [scripting.md](scripting.md#fleet-runs-aiup-fleet-v1) for the `aiup-fleet-v1` schema and field list.
 
 Fleet streams line-delimited JSON (NDJSON) events (`--events-jsonl`). Each detached remote run has a persistent ID (`--run-id`). If SSH drops, fleet waits between reconnect attempts and calls `aiup attach RUN_ID --from-seq N --wait` to resume the stream. On Windows, aiup warns if the worker could not detach from the SSH job. In that case, disconnecting may stop the worker. Fleet schedules Tailscale updates last to reduce interruptions.
 

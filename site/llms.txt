@@ -4,7 +4,9 @@
 
 aiup is a single native Rust binary with a built-in Ratatui and nucleo-matcher terminal catalog. It updates supported system packages and installed tools on one computer or across a fleet over SSH, previews updates with `aiup check` and `aiup plan`, checks PATH and setup health with `aiup doctor`, and updates itself with Ed25519-signed releases via `aiup self-update`. No Bash runtime, Python, or `fzf` is needed to run aiup.
 
-Local inventory is never uploaded, and aiup runs no background daemon or telemetry. Normal runs do not fetch self-updates automatically; `aiup self-update` verifies the Ed25519 signature on `SHA256SUMS` and the SHA-256 digest of the matching release archive from GitHub Releases before replacing the binary. Update checks and package operations contact the relevant platform package managers, registries, or vendor endpoints.
+Local inventory is never uploaded, and aiup runs no background daemon or telemetry. For supported tools it installs or updates (tracked in `catalog/telemetry.tsv`), aiup also applies documented telemetry opt-outs. Normal runs do not fetch self-updates automatically; `aiup self-update` verifies the Ed25519 signature on `SHA256SUMS` and the SHA-256 digest of the matching release archive from GitHub Releases before replacing the binary. Update checks and package operations contact the relevant platform package managers, registries, or vendor endpoints.
+
+Scripting and automation: `--json` emits structured JSON on stdout for update runs, `check`, `plan`, `system`, `fleet`, `group run`, `group check`, `inventory`, and `catalog`.
 
 Interactive macOS and Linux runs can request `sudo` up front when privileged system steps are needed (`--no-sudo` skips them, and remote fleet runs use `sudo -n`). Windows runs never elevate silently. On macOS, `aiup cleanup homebrew` previews missing Homebrew casks, applying cleanup is limited to a single `bc:<name> --apply`, and aiup never passes `--zap` or deletes files in `~/Library`.
 
@@ -19,7 +21,10 @@ For the current catalog entries, platform targets, and release versions, read `c
 - Windows install: https://github.com/travisjneuman/aiup/blob/main/windows/README.md
 - Catalog: https://github.com/travisjneuman/aiup/blob/main/docs/catalog.md
 - Fleet: https://github.com/travisjneuman/aiup/blob/main/docs/fleet.md
+- Scripting and JSON: https://github.com/travisjneuman/aiup/blob/main/docs/scripting.md
 - Status: https://github.com/travisjneuman/aiup/blob/main/docs/status.md
 - Privacy: https://github.com/travisjneuman/aiup/blob/main/docs/privacy.md
+- Architecture: https://github.com/travisjneuman/aiup/blob/main/ARCHITECTURE.md
+- Design system: https://github.com/travisjneuman/aiup/blob/main/DESIGN.md
 - Security: https://github.com/travisjneuman/aiup/blob/main/SECURITY.md
 - License: MIT

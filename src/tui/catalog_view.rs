@@ -144,6 +144,7 @@ enum Row {
 struct Picker {
     options: CatalogOptions,
     categories: Vec<CategoryDef>,
+    category_indices: BTreeMap<String, usize>,
     items: Vec<CatalogItem>,
     ids: BTreeMap<String, usize>,
     search_text: Vec<Utf32String>,
@@ -152,6 +153,8 @@ struct Picker {
     groups: Vec<Vec<usize>>,
     category_order: Vec<usize>,
     rows: Vec<Row>,
+    visible_row_items: BTreeSet<usize>,
+    visible_tool_count: usize,
     cursor: Option<usize>,
     scroll_top: usize,
     collapsed: BTreeSet<usize>,
@@ -297,6 +300,11 @@ impl Picker {
             }
         }
         categories.sort_by_key(|category| (category.id != "updates", category.order));
+        let category_indices = categories
+            .iter()
+            .enumerate()
+            .map(|(i, category)| (category.id.clone(), i))
+            .collect();
         let collapsed = categories
             .iter()
             .enumerate()
@@ -326,6 +334,7 @@ impl Picker {
         let mut picker = Self {
             options,
             categories,
+            category_indices,
             items,
             ids,
             search_text,
@@ -334,6 +343,8 @@ impl Picker {
             groups: Vec::new(),
             category_order: Vec::new(),
             rows: Vec::new(),
+            visible_row_items: BTreeSet::new(),
+            visible_tool_count: 0,
             cursor: None,
             scroll_top: 0,
             collapsed,
@@ -403,13 +414,7 @@ impl Picker {
 
     fn rebuild(&mut self, focus_best: bool) {
         let previous = if focus_best { None } else { self.selected_row() };
-        let categories: BTreeMap<_, _> = self
-            .categories
-            .iter()
-            .enumerate()
-            .map(|(i, category)| (category.id.as_str(), i))
-            .collect();
-        let updates = categories.get("updates").copied();
+        let updates = self.category_indices.get("updates").copied();
         let view_allows_updates = !matches!(self.options.view, View::Available | View::Detected);
         let query: Vec<Utf32String> = self
             .query
@@ -423,6 +428,7 @@ impl Picker {
             })
             .collect();
         let mut groups = vec![Vec::new(); self.categories.len()];
+        let mut visible_tools = 0usize;
         for (index, item) in self.items.iter().enumerate() {
             if !visible(&self.options, item) {
                 continue;
@@ -439,9 +445,11 @@ impl Picker {
                 let Some(score) = score else { continue };
                 score
             };
-            if let Some(&category) = categories.get(item.category.as_str()) {
+            let mut shown = false;
+            if let Some(&category) = self.category_indices.get(item.category.as_str()) {
                 if category_matches(self.options.category.as_deref(), &item.category) {
                     groups[category].push((index, score));
+                    shown = true;
                 }
             }
             if let Some(updates) = updates {
@@ -451,9 +459,14 @@ impl Picker {
                     && category_matches(self.options.category.as_deref(), "updates")
                 {
                     groups[updates].push((index, score));
+                    shown = true;
                 }
             }
+            if shown {
+                visible_tools += 1;
+            }
         }
+        self.visible_tool_count = visible_tools;
         self.category_order = (0..groups.len()).collect();
         if !query.is_empty() {
             self.category_order.sort_by_key(|&index| {
@@ -489,6 +502,7 @@ impl Picker {
     fn refresh_rows(&mut self, previous: Option<Row>, searching: bool) {
         let before = self.selected_row();
         self.rows.clear();
+        self.visible_row_items.clear();
         let view_allows_updates = !matches!(self.options.view, View::Available | View::Detected);
         for &category in &self.category_order {
             let group = &self.groups[category];
@@ -505,6 +519,7 @@ impl Picker {
             if searching || !self.collapsed.contains(&category) {
                 self.rows
                     .extend(group.iter().map(|&item| Row::Tool { category, item }));
+                self.visible_row_items.extend(group.iter().copied());
             }
         }
         self.cursor = previous
@@ -556,26 +571,14 @@ impl Picker {
         if self.selected.is_empty() {
             return 0;
         }
-        let visible_items: BTreeSet<usize> = self
-            .rows
-            .iter()
-            .filter_map(|row| match *row {
-                Row::Tool { item, .. } => Some(item),
-                Row::Category(_) => None,
-            })
-            .collect();
         self.selected
             .iter()
-            .filter(|id| !visible_items.contains(id))
+            .filter(|id| !self.visible_row_items.contains(id))
             .count()
     }
 
     fn visible_tool_count(&self) -> usize {
-        let mut seen = BTreeSet::new();
-        for group in &self.groups {
-            seen.extend(group.iter().copied());
-        }
-        seen.len()
+        self.visible_tool_count
     }
 
     fn on_key(&mut self, key: KeyEvent) -> Result<KeyOutcome> {
@@ -672,6 +675,17 @@ impl Picker {
             if !self.query.is_empty() {
                 self.query.clear();
                 self.rebuild(false);
+                changed = true;
+            }
+        } else if ctrl(key, 'w') {
+            if !self.query.is_empty() {
+                while self.query.ends_with(char::is_whitespace) {
+                    self.query.pop();
+                }
+                while !self.query.is_empty() && !self.query.ends_with(char::is_whitespace) {
+                    self.query.pop();
+                }
+                self.rebuild(!self.query.is_empty());
                 changed = true;
             }
         } else if ctrl(key, 'x') {
@@ -781,7 +795,7 @@ impl Picker {
                 KeyCode::Esc => return Ok(KeyOutcome::Exit(CatalogAction::None)),
                 KeyCode::Backspace => {
                     if self.query.pop().is_some() {
-                        self.rebuild(true);
+                        self.rebuild(!self.query.is_empty());
                         changed = true;
                     }
                 }
@@ -1084,7 +1098,7 @@ impl Picker {
                 "Badges: ↑ Update | ✓ Installed | ~ Detected | + Available | ! Held/Excluded"
             };
             let help_lines: Vec<Line<'_>> = vec![
-                Line::from("Type to search | Backspace Delete | Ctrl+U Clear search"),
+                Line::from("Type to search | Backspace Delete | Ctrl+W Word | Ctrl+U Clear"),
                 Line::from("Up/Down or Ctrl+J/K Move | PgUp/PgDn Page | Home/End Jump"),
                 Line::from("Tab Select | Ctrl+X Clear selection | Enter Act or expand"),
                 Line::from("Left/Right Collapse or expand | Ctrl+G Jump to category"),
@@ -1389,10 +1403,9 @@ impl Picker {
             Some(Row::Tool { category, item }) => {
                 let item = &self.items[item];
                 let name = self
-                    .categories
-                    .iter()
-                    .find(|def| def.id == item.category)
-                    .map_or(item.category.as_str(), |def| def.name.as_str());
+                    .category_indices
+                    .get(item.category.as_str())
+                    .map_or(item.category.as_str(), |&idx| self.categories[idx].name.as_str());
                 let (badge, badge_style) =
                     status_badge(item, self.options.ascii, self.options.color);
                 let mut lines = vec![

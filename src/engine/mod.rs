@@ -72,7 +72,7 @@ impl EngineContext {
             memo: Arc::new(ReadMemo::new()),
         };
         Ok(Self {
-            catalog: Arc::new(catalog::load(&config)?),
+            catalog: catalog::load_arc(&config)?,
             registry: Arc::new(ProviderRegistry::for_platform(platform)),
             config,
             paths,

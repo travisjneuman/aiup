@@ -33,11 +33,12 @@ The six GIF states, 10,780 ms in total:
 5. the `[y/N]` adoption prompt, which I answered `n` (2,300 ms);
 6. the collapsed overview again (1,500 ms).
 
-The poster is the same image as the search still. The site and README show it
-only to visitors who ask for reduced motion. On the site the GIF sits small under
-the logo, next to the video. The animation runs longer than five
-seconds with no playback control, which is a known WCAG 2.2.2 limitation, so the
-site does not claim full WCAG conformance.
+The poster is the same image as the search still. The README uses `<picture>`
+so visitors who ask for reduced motion get the static poster instead of the GIF.
+On the public site (`site/index.html`), the catalog section displays the static
+collapsed screenshot by default and puts the looping GIF inside an opt-in
+`<details>` disclosure (which also swaps to the static poster under
+`prefers-reduced-motion: reduce`), avoiding uncontrolled looping motion.
 
 ## What is real and what is fixture data
 
@@ -99,8 +100,8 @@ are no stock or licensed sounds. Its README has the scene plan and settings.
 - Frame 0 is the poster frame (the finished run report), so every player shows
   the same still before the video starts. `aiup-brag-poster.jpg` is that frame
   as a JPEG.
-- The homepage plays it on load, muted, with controls so you can pause it or
-  turn the sound on. It does not loop.
+- The homepage displays the poster frame and plays the video only when a visitor
+  presses play in the native browser controls (no `autoplay` and no `loop`).
 
 | Asset | Bytes | SHA-256 |
 | --- | ---: | --- |

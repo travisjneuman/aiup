@@ -262,7 +262,7 @@ impl FleetLog {
         let header = format!("{RUN_HEADER}{run_id}\n");
         let result = file.write_all(header.as_bytes()).and_then(|()| file.flush());
         drop(file);
-        if let Err(err) = result.and_then(|()| fs::rename(&next, path)) {
+        if let Err(err) = result.and_then(|()| crate::paths::rename_atomic(&next, path)) {
             let _ = fs::remove_file(next);
             return Err(err.into());
         }
